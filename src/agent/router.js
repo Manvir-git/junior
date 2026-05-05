@@ -6,13 +6,26 @@ const MODEL_MAP = {
   complex: 'groq',
 }
 
+const COMPLEX_KEYWORDS = [
+  'analyze', 'analyse', 'pattern', 'trend', 'compare', 'comparison',
+  'investigate', 'cross-reference', 'suspicious', 'anomaly', 'anomalies',
+  'what should i', 'should i', 'advise', 'recommend', 'across multiple',
+  'over the past', 'over the last', 'this month vs', 'this week vs',
+]
+
 async function classifyMessage(userMessage) {
   const t0 = Date.now()
   const preview = userMessage.slice(0, 40)
+  const lower = userMessage.toLowerCase()
 
   if (userMessage.length < 15) {
     console.log(`[router] "${preview}" → normal (${Date.now() - t0}ms)`)
     return 'normal'
+  }
+
+  if (COMPLEX_KEYWORDS.some(kw => lower.includes(kw))) {
+    console.log(`[router] "${preview}" → complex (keyword match, ${Date.now() - t0}ms)`)
+    return 'complex'
   }
 
   const messages = [
@@ -24,13 +37,14 @@ async function classifyMessage(userMessage) {
       role: 'user',
       content: `Classify this message into exactly one tier:
 
-- normal: ONLY greetings and confirmations. Examples: "hey", "hi", "yes", "no", "ok", "thanks", "send it", "go ahead", "confirm"
+- normal: ONLY greetings and simple confirmations. Examples: "hey", "hi", "yes", "no", "ok", "thanks", "send it", "go ahead", "confirm"
 
-- thinking: ANY request that requires doing something — fetching emails, setting reminders, reading files, looking up memory, writing emails or messages, summarizing, searching, composing anything
+- thinking: A single action or lookup — fetch emails, set a reminder, read a file, search, summarize today's emails, compose a message, look up memory
 
-- complex: deeply ambiguous or multi-source reasoning tasks
+- complex: Requires reasoning across multiple sources or steps. Examples: "analyze patterns across my emails", "compare X and Y", "what should I do about...", "find trends in...", "cross-reference...", "investigate whether..."
 
-When in doubt between normal and thinking, always pick thinking.
+When in doubt between thinking and complex, pick complex.
+When in doubt between normal and thinking, pick thinking.
 
 Message: "${userMessage}"
 

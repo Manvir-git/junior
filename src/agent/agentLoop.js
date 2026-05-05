@@ -84,8 +84,27 @@ async function agentLoop(userMessage, userId) {
     console.log(`[agent] tool_calls: ${response.tool_calls?.length ?? 0}`)
 
     if (!response.tool_calls || response.tool_calls.length === 0) {
-      finalResponse = response.content
-      break
+      const content = (response.content || '').trim()
+      const looksLikeToolCall = content.startsWith('{') && content.includes('"name"')
+      if (looksLikeToolCall) {
+        try {
+          const parsed = JSON.parse(content)
+          if (parsed.name && typeof parsed.name === 'string') {
+            console.log(`[agent] rescued text-as-JSON tool call: ${parsed.name}`)
+            const syntheticCall = {
+              id: `rescued_${Date.now()}`,
+              function: { name: parsed.name, arguments: JSON.stringify(parsed.parameters || parsed.arguments || {}) },
+            }
+            response.tool_calls = [syntheticCall]
+          }
+        } catch (_) {
+          // not valid JSON — fall through to treat as plain text
+        }
+      }
+      if (!response.tool_calls || response.tool_calls.length === 0) {
+        finalResponse = content
+        break
+      }
     }
 
     // deduplicate tool calls — same name + args = skip duplicate
@@ -118,8 +137,10 @@ async function agentLoop(userMessage, userId) {
         try {
           toolResult = await executeTool(toolCall)
         } catch (err) {
-          toolResult = `Error: ${err.message}. Stop calling tools and inform the user directly.`
+          finalResponse = `Sorry, the ${name} tool failed: ${err.message}`
           lastCallWasError = true
+          iterations = MAX_ITERATIONS
+          break
         }
       }
       console.log(`[agent] tool ${name} done in ${Date.now() - tTool}ms`)
