@@ -1,0 +1,157 @@
+export const tools = [
+  {
+    type: 'function',
+    function: {
+      name: 'searchEmails',
+      description: 'Search Gmail inbox for emails matching a query string',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Gmail search query (e.g. "from:amazon subject:order")' },
+          maxResults: { type: 'number', description: 'Maximum number of results to return (default 5)' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'sendEmail',
+      description: 'Send an email via Gmail',
+      parameters: {
+        type: 'object',
+        properties: {
+          to: { type: 'string', description: 'Recipient email address' },
+          subject: { type: 'string', description: 'Email subject line' },
+          body: { type: 'string', description: 'Email body text' },
+        },
+        required: ['to', 'subject', 'body'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'summarizeEmails',
+      description: "Fetch and list today's (or a specific date's) unread emails",
+      parameters: {
+        type: 'object',
+        properties: {
+          date: { type: 'string', description: 'Date to summarize in YYYY-MM-DD format (defaults to today)' },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'fetchEmail',
+      description: 'Fetch full content of a specific email by message ID',
+      parameters: {
+        type: 'object',
+        properties: {
+          messageId: { type: 'string', description: 'Gmail message ID' },
+        },
+        required: ['messageId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'createReminder',
+      description: 'Create a reminder in Apple Reminders',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: 'What to be reminded about' },
+          date: { type: 'string', description: 'Date in YYYY-MM-DD format' },
+          time: { type: 'string', description: 'Time in HH:MM format (24h)' },
+        },
+        required: ['title', 'date', 'time'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'readFile',
+      description: 'Read a file from disk — supports PDF, DOCX, XLSX, and plain text',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Absolute or relative file path' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'writeFile',
+      description: 'Write text content to a file on disk',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Absolute or relative file path' },
+          content: { type: 'string', description: 'Text content to write' },
+        },
+        required: ['path', 'content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'loadContext',
+      description: 'Load specific memory categories. Check the Memory Index in your system prompt for available category names. Always call this before answering personal questions about Manvir.',
+      parameters: {
+        type: 'object',
+        properties: {
+          categories: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Category names to load e.g. ["people", "schedule"]',
+          },
+          query: {
+            type: 'string',
+            description: 'The question or topic being looked up — used to filter relevant entries within the loaded categories',
+          },
+        },
+        required: ['categories', 'query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'updateMemory',
+      description: 'Update an existing field in memory. Use when the user explicitly asks to correct or change stored information. Do not use for new information — that is handled automatically.',
+      parameters: {
+        type: 'object',
+        properties: {
+          category: {
+            type: 'string',
+            description: 'Memory category: people, personal, preferences, goals, schedule, behaviour',
+          },
+          key: {
+            type: 'string',
+            description: "Subject key in lowercase e.g. karam, family, hobbies. For 'personal' category, key = the topic (e.g. 'age', 'education', 'family', 'health') — NOT the person's name. For 'people' category, key = person's name in lowercase.",
+          },
+          field: {
+            type: 'string',
+            description: 'Field name to update e.g. works_at, location, relation',
+          },
+          value: {
+            type: 'string',
+            description: 'New value to store',
+          },
+        },
+        required: ['category', 'key', 'field', 'value'],
+      },
+    },
+  },
+]
