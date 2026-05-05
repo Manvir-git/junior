@@ -156,37 +156,50 @@ async function deleteMemory(category, key, field = null) {
   }
 }
 
+function fuzzyMatchKey(existingKeys, newKey) {
+  const n = newKey.toLowerCase()
+  for (const k of existingKeys) {
+    const e = k.toLowerCase()
+    if (e === n) return k
+    if (e.includes(n) || n.includes(e)) return k
+    // word overlap — if they share 2+ words, treat as same topic
+    const eWords = e.split('_')
+    const nWords = n.split('_')
+    const shared = eWords.filter(w => w.length > 2 && nWords.includes(w))
+    if (shared.length >= 2) return k
+  }
+  return null
+}
+
 async function extractAndSaveMemory(userMessage) {
   const ops = []
   try {
     const messages = [
       {
         role: 'system',
-        content: 'You are a fact extractor. Return ONLY a valid JSON array. No explanation, no markdown.',
+        content: 'You are a fact extractor. Return ONLY a valid JSON array. No explanation, no markdown, no extra text.',
       },
       {
         role: 'user',
         content: `Extract facts from this message: "${userMessage}"
 
-Return a JSON array like:
-[{"category":"people","key":"karam","field":"works_at","value":"Myntra","source":"user"}]
+Return a JSON array of objects. Each object must have all four fields: category, key, field, value.
+Example: [{"category":"people","key":"karam","field":"works_at","value":"Myntra","source":"user"}]
 
-Category rules:
-- Facts about Manvir himself → category "personal", key describes the topic e.g. "family", "health", "education"
-- Facts about another person → category "people", key = their name in lowercase
-- Manvir's preferences, hobbies, likes → category "preferences", key describes topic
-- Manvir's career goals, targets → category "goals", key describes topic
-- Dates, events, deadlines → category "schedule", key describes event
-- Manvir's habits, patterns, behaviour → category "behaviour", key describes pattern
+Category rules and canonical key names:
+- Facts about Manvir himself → category "personal", key = topic like "family", "health", "education", "age", "location"
+- Facts about another person → category "people", key = their first name in lowercase e.g. "karam", "priya"
+- Manvir's preferences, hobbies, likes/dislikes → category "preferences", key = topic like "sport", "food", "colour", "music"
+- Manvir's career goals, targets → category "goals", key = topic like "career", "fitness", "finance"
+- Dates, events, deadlines → category "schedule", key = event name like "interview", "exam", "meeting"
+- Manvir's habits, patterns, behaviour → category "behaviour", key = pattern like "sleep_pattern", "work_habit", "exercise_habit"
 
-Field and key must be lowercase with underscores.
-Value must be a plain string.
-Return [] if message is any of these:
-- A question ("where does X work?", "who is X?")
-- A greeting ("hi", "hello", "hey")
-- A correction instruction ("change it", "update that", "fix it", "change it back", "i was testing")
-- A task request ("fetch my emails", "set a reminder")
-Only extract clearly stated facts.`,
+Rules:
+- key and field must be lowercase with underscores, kept short and stable (2-3 words max)
+- value must be a plain string
+- source must be "user"
+- Return [] if message is a question, greeting, confirmation, task request, or correction instruction
+- Only extract clearly stated facts — do not infer`,
       },
     ]
 
@@ -202,8 +215,15 @@ Only extract clearly stated facts.`,
     console.log('[memory] extractor raw:', response.content?.slice(0, 200))
     let raw = response.content || '[]'
     raw = raw.replace(/```json|```/g, '').trim()
-    const facts = JSON.parse(raw)
-    if (!Array.isArray(facts)) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+
+    // Fix A: validate each fact has required shape before using it
+    const facts = parsed.filter(f => {
+      const valid = f && typeof f === 'object' && f.category && f.key && f.field && f.value
+      if (!valid) console.log('[memory] dropped malformed fact:', JSON.stringify(f))
+      return valid
+    })
 
     console.log(`[memory] extracted facts: ${facts.length}`)
 
@@ -234,9 +254,12 @@ Only extract clearly stated facts.`,
       const filePath = path.join(PROJECT_ROOT, index[fact.category].file)
       const existing = await readMemoryFile(filePath)
 
-      const existingKey = Object.keys(existing).find(
-        k => k.toLowerCase() === normalizedKey
-      )
+      // Fix B: fuzzy key match — catches near-duplicates like testing_activity vs testing_activities
+      const exactKey = Object.keys(existing).find(k => k.toLowerCase() === normalizedKey)
+      const existingKey = exactKey || fuzzyMatchKey(Object.keys(existing), normalizedKey)
+      if (existingKey && existingKey !== normalizedKey) {
+        console.log(`[memory] fuzzy matched "${normalizedKey}" → "${existingKey}"`)
+      }
 
       // handle explicit delete
       if (fact.delete === true) {
