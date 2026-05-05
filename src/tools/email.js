@@ -3,7 +3,7 @@ import dotenv from 'dotenv'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
-import { extractBody } from '../extractBody.js'
+import { extractBody, detectAttachments } from '../extractBody.js'
 import { extractDocumentText } from './files.js'
 
 dotenv.config()
@@ -54,6 +54,12 @@ async function searchEmails({ query, maxResults = 5 }) {
   return results
 }
 
+async function downloadAttachment(messageId, attachmentId) {
+  const gmail = google.gmail({ version: 'v1', auth: oauth2Client })
+  const res = await gmail.users.messages.attachments.get({ userId: 'me', messageId, id: attachmentId })
+  return Buffer.from(res.data.data, 'base64url')
+}
+
 async function fetchEmail({ messageId }) {
   ensureAuth()
   const gmail = google.gmail({ version: 'v1', auth: oauth2Client })
@@ -62,6 +68,19 @@ async function fetchEmail({ messageId }) {
   const headers = msgRes.data.payload.headers
   const body = extractBody(msgRes.data.payload)
 
+  // extract attachments
+  const attMeta = detectAttachments(msgRes.data.payload)
+  const attachments = []
+  for (const att of attMeta) {
+    try {
+      const buffer = await downloadAttachment(messageId, att.attachmentId)
+      const text = await extractDocumentText(buffer, att.mimeType)
+      if (text) attachments.push({ filename: att.filename, text })
+    } catch (err) {
+      console.error(`[email] failed to extract ${att.filename}:`, err.message)
+    }
+  }
+
   return {
     id: messageId,
     thread_id: msgRes.data.threadId,
@@ -69,6 +88,7 @@ async function fetchEmail({ messageId }) {
     sender: headers.find(h => h.name === 'From')?.value ?? '(unknown)',
     snippet: msgRes.data.snippet ?? '',
     body,
+    ...(attachments.length ? { attachments } : {}),
   }
 }
 
@@ -173,7 +193,7 @@ async function summarizeEmails({ date } = {}) {
     `${i + 1}. [id:${e.id}] ${e.sender} — "${e.subject}"\n   ${e.snippet?.slice(0, 100)}`
   ).join('\n')
 
-  return `${emails.length} emails on ${after}:\n${formatted}`
+  return `${emails.length} unread emails:\n${formatted}\n\nReply with a number to act on that email, or say "summarize 2", "full content 3", or "reply to 1".`
 }
 
 async function getLatestEmails({ count = 1, from = null } = {}) {

@@ -3,6 +3,7 @@ import mammoth from 'mammoth'
 import ExcelJS from 'exceljs'
 import fs from 'fs'
 import path from 'path'
+import { execSync } from 'child_process'
 
 const require = createRequire(import.meta.url)
 
@@ -72,4 +73,29 @@ async function writeFile({ path: filePath, content }) {
   fs.writeFileSync(abs, content, 'utf8')
 }
 
-export { readFile, writeFile, extractDocumentText }
+const DOC_EXTS = new Set(['.pdf', '.doc', '.docx', '.pages', '.txt', '.rtf', '.odt', '.xlsx', '.xls', '.csv', '.jpg', '.jpeg', '.png'])
+
+async function findFile({ description }) {
+  try {
+    const escaped = description.replace(/'/g, "'\\''")
+    // search by filename first (fastest, most precise)
+    const raw = execSync(`mdfind -name '${escaped}'`, { timeout: 5000, encoding: 'utf8' })
+    const lines = raw.split('\n').filter(Boolean)
+
+    const isDoc = p => DOC_EXTS.has(path.extname(p).toLowerCase())
+    const notSystem = p =>
+      !p.startsWith('/System') && !p.startsWith('/private/var') &&
+      !p.includes('node_modules') && !p.includes('/.Trash') &&
+      !p.includes('/Library/Caches')
+
+    const docs = lines.filter(p => isDoc(p) && notSystem(p))
+    const all = lines.filter(notSystem)
+
+    const results = (docs.length ? docs : all).slice(0, 5)
+    return results
+  } catch (err) {
+    throw new Error(`File search failed: ${err.message}`)
+  }
+}
+
+export { readFile, writeFile, extractDocumentText, findFile }

@@ -175,6 +175,20 @@ export const tools = [
   {
     type: 'function',
     function: {
+      name: 'findFile',
+      description: 'Search for a file on this Mac by name or description using Spotlight. Returns up to 5 matching file paths. Use when the user asks to attach "my resume", "cover letter", etc. Show the list to the user and ask which one to attach.',
+      parameters: {
+        type: 'object',
+        properties: {
+          description: { type: 'string', description: 'File name or keyword to search for e.g. "resume", "cover letter", "CV"' },
+        },
+        required: ['description'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'deleteMemory',
       description: 'Delete a specific field or entire entry from memory. ALWAYS call loadContext first to find the exact category and key before calling this tool. Use only when the user explicitly asks to forget, remove, or delete something.',
       parameters: {

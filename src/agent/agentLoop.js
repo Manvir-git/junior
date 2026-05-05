@@ -53,9 +53,23 @@ async function agentLoop(userMessage, userId) {
   const calledTools = new Set()
 
   const pendingEmail = state.pendingEmails?.[userId] ?? null
+  const pendingAttachmentList = state.pendingAttachmentList?.[userId] ?? null
   const confirmations = ['yes', 'send', 'send it', 'go ahead', 'confirm', 'ok send']
   const msgNorm = userMessage.trim().toLowerCase()
   const isConfirmation = confirmations.some(c => msgNorm === c || msgNorm.startsWith(c))
+
+  // intercept file selection (user replies with a number after findFile)
+  if (pendingAttachmentList) {
+    const num = parseInt(userMessage.trim(), 10)
+    if (!isNaN(num) && num >= 1 && num <= pendingAttachmentList.length) {
+      const chosen = pendingAttachmentList[num - 1]
+      if (!state.pendingAttachments) state.pendingAttachments = {}
+      state.pendingAttachments[userId] = chosen
+      delete state.pendingAttachmentList[userId]
+      saveState(state)
+      return `Got it — I'll attach \`${chosen.split('/').pop()}\` to your next email.`
+    }
+  }
 
   if (pendingEmail && isConfirmation) {
     console.log('[agent] confirmation intercepted — sending pending email')
@@ -161,18 +175,34 @@ async function agentLoop(userMessage, userId) {
       messages.push({ role: 'tool', tool_call_id: toolCall.id, content: truncated })
     }
 
+    // capture findFile result → save as pendingAttachmentList
+    for (const tc of uniqueToolCalls) {
+      if ((tc.function?.name || tc.name) === 'findFile') {
+        const r = toolResults[uniqueToolCalls.indexOf(tc)]
+        const paths = String(r).split('\n').filter(l => /^\d+\./.test(l)).map(l => l.replace(/^\d+\.\s*/, '').trim())
+        if (paths.length) {
+          if (!state.pendingAttachmentList) state.pendingAttachmentList = {}
+          state.pendingAttachmentList[userId] = paths
+        }
+      }
+    }
+
     const previewResult = toolResults.find(r => String(r).includes('📧 Ready to send:'))
     if (previewResult) {
       const lines = String(previewResult).split('\n')
       const to = lines.find(l => l.trim().startsWith('To:'))?.replace(/.*To:\s*/, '').trim()
       const subject = lines.find(l => l.trim().startsWith('Subject:'))?.replace(/.*Subject:\s*/, '').trim()
       const threadId = lines.find(l => l.trim().startsWith('Thread:'))?.replace(/.*Thread:\s*/, '').trim() || null
-      const attachmentPath = lines.find(l => l.trim().startsWith('Attachment:'))?.replace(/.*Attachment:\s*/, '').trim() || null
+      // use pendingAttachment from file selection if not already set by LLM
+      const attachmentFromState = state.pendingAttachments?.[userId] ?? null
+      const attachmentPath = lines.find(l => l.trim().startsWith('Attachment:'))?.replace(/.*Attachment:\s*/, '').trim() || attachmentFromState || null
       const dashes = lines.reduce((acc, l, i) => l.trim() === '---' ? [...acc, i] : acc, [])
       const body = dashes.length >= 2 ? lines.slice(dashes[0]+1, dashes[1]).join('\n').trim() : ''
       if (!state.pendingEmails) state.pendingEmails = {}
       state.pendingEmails[userId] = { to, subject, body, threadId, attachmentPath }
-      console.log('[agent] pending email saved for', userId, ':', to)
+      // clear pending attachment once consumed
+      if (attachmentFromState && state.pendingAttachments) delete state.pendingAttachments[userId]
+      console.log('[agent] pending email saved for', userId, ':', to, '| attachment:', attachmentPath)
       finalResponse = String(previewResult)
       iterations = MAX_ITERATIONS
       break
