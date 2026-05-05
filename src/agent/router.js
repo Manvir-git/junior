@@ -13,6 +13,8 @@ const COMPLEX_KEYWORDS = [
   'over the past', 'over the last', 'this month vs', 'this week vs',
   // memory delete ops need multi-step load→delete, require Groq
   'forget', 'remove from memory', 'delete from memory', 'remove it from memory',
+  // email reply needs fetch→reply two steps
+  'reply to', 'reply back', 'respond to',
 ]
 
 async function classifyMessage(userMessage) {

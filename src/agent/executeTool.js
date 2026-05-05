@@ -1,4 +1,4 @@
-import { searchEmails, fetchEmail, sendEmail, summarizeEmails } from '../tools/email.js'
+import { searchEmails, fetchEmail, sendEmail, summarizeEmails, getLatestEmails } from '../tools/email.js'
 import { createReminder } from '../tools/reminders.js'
 import { readFile, writeFile } from '../tools/files.js'
 import { addMemory, updateMemory, deleteMemory, loadContext } from './memory.js'
@@ -19,9 +19,14 @@ async function executeTool(toolCall) {
         return JSON.stringify(await fetchEmail(args))
 
       case 'sendEmail': {
-        const { to, subject, body } = args
-        return `📧 Ready to send:\n To: ${to}\n Subject: ${subject}\n---\n${body}\n---\nReply 'yes' to send.`
+        const { to, subject, body, threadId, replyToId, attachmentPath } = args
+        const replyLine = threadId ? `\n Thread: ${threadId}` : ''
+        const attachLine = attachmentPath ? `\n Attachment: ${attachmentPath}` : ''
+        return `📧 Ready to send:\n To: ${to}\n Subject: ${subject}${replyLine}${attachLine}\n---\n${body}\n---\nReply 'yes' to send.`
       }
+
+      case 'getLatestEmails':
+        return JSON.stringify(await getLatestEmails(args))
 
       case 'summarizeEmails':
         return await summarizeEmails(args)

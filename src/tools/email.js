@@ -176,4 +176,31 @@ async function summarizeEmails({ date } = {}) {
   return `${emails.length} emails on ${after}:\n${formatted}`
 }
 
-export { searchEmails, fetchEmail, sendEmail, summarizeEmails }
+async function getLatestEmails({ count = 1, from = null } = {}) {
+  ensureAuth()
+  const gmail = google.gmail({ version: 'v1', auth: oauth2Client })
+
+  const q = from ? `from:${from}` : 'in:inbox'
+  const listRes = await gmail.users.messages.list({ userId: 'me', q, maxResults: count })
+  const messages = listRes.data.messages
+  if (!messages || messages.length === 0) return []
+
+  const results = []
+  for (const msg of messages) {
+    const msgRes = await gmail.users.messages.get({ userId: 'me', id: msg.id, format: 'full' })
+    const headers = msgRes.data.payload.headers
+    results.push({
+      id: msg.id,
+      thread_id: msgRes.data.threadId,
+      subject: headers.find(h => h.name === 'Subject')?.value ?? '(no subject)',
+      sender: headers.find(h => h.name === 'From')?.value ?? '(unknown)',
+      date: headers.find(h => h.name === 'Date')?.value ?? '',
+      message_id_header: headers.find(h => h.name === 'Message-ID')?.value ?? '',
+      snippet: msgRes.data.snippet ?? '',
+      body: extractBody(msgRes.data.payload),
+    })
+  }
+  return results
+}
+
+export { searchEmails, fetchEmail, sendEmail, summarizeEmails, getLatestEmails }

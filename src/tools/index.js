@@ -18,13 +18,16 @@ export const tools = [
     type: 'function',
     function: {
       name: 'sendEmail',
-      description: 'Send an email via Gmail',
+      description: 'Draft an email for user confirmation. Always call this to show a preview — never send directly. For replies, include threadId from fetchEmail or getLatestEmails. For attachments, include the absolute file path.',
       parameters: {
         type: 'object',
         properties: {
           to: { type: 'string', description: 'Recipient email address' },
-          subject: { type: 'string', description: 'Email subject line' },
+          subject: { type: 'string', description: 'Email subject line. For replies prefix with "Re: "' },
           body: { type: 'string', description: 'Email body text' },
+          threadId: { type: 'string', description: 'Gmail thread ID for replies — keeps email in the same thread' },
+          replyToId: { type: 'string', description: 'Message-ID header value of the email being replied to' },
+          attachmentPath: { type: 'string', description: 'Absolute file path to attach e.g. /Users/manvir/resume.pdf' },
         },
         required: ['to', 'subject', 'body'],
       },
@@ -55,6 +58,21 @@ export const tools = [
           messageId: { type: 'string', description: 'Gmail message ID' },
         },
         required: ['messageId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'getLatestEmails',
+      description: 'Fetch the most recent email(s) from inbox. Use this when user says "last email", "latest email", "most recent email", or "reply to the last email from X".',
+      parameters: {
+        type: 'object',
+        properties: {
+          count: { type: 'number', description: 'Number of latest emails to fetch (default 1)' },
+          from: { type: 'string', description: 'Filter by sender name or email address e.g. "karam" or "karam@gmail.com"' },
+        },
+        required: [],
       },
     },
   },

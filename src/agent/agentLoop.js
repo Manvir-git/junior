@@ -60,7 +60,13 @@ async function agentLoop(userMessage, userId) {
   if (pendingEmail && isConfirmation) {
     console.log('[agent] confirmation intercepted — sending pending email')
     try {
-      await sendEmail(pendingEmail)
+      await sendEmail({
+        to: pendingEmail.to,
+        subject: pendingEmail.subject,
+        body: pendingEmail.body,
+        threadId: pendingEmail.threadId || null,
+        attachmentPath: pendingEmail.attachmentPath || null,
+      })
       finalResponse = '✅ Email sent to ' + pendingEmail.to
     } catch (err) {
       finalResponse = `❌ Failed to send email: ${err.message}`
@@ -160,10 +166,12 @@ async function agentLoop(userMessage, userId) {
       const lines = String(previewResult).split('\n')
       const to = lines.find(l => l.trim().startsWith('To:'))?.replace(/.*To:\s*/, '').trim()
       const subject = lines.find(l => l.trim().startsWith('Subject:'))?.replace(/.*Subject:\s*/, '').trim()
+      const threadId = lines.find(l => l.trim().startsWith('Thread:'))?.replace(/.*Thread:\s*/, '').trim() || null
+      const attachmentPath = lines.find(l => l.trim().startsWith('Attachment:'))?.replace(/.*Attachment:\s*/, '').trim() || null
       const dashes = lines.reduce((acc, l, i) => l.trim() === '---' ? [...acc, i] : acc, [])
       const body = dashes.length >= 2 ? lines.slice(dashes[0]+1, dashes[1]).join('\n').trim() : ''
       if (!state.pendingEmails) state.pendingEmails = {}
-      state.pendingEmails[userId] = { to, subject, body }
+      state.pendingEmails[userId] = { to, subject, body, threadId, attachmentPath }
       console.log('[agent] pending email saved for', userId, ':', to)
       finalResponse = String(previewResult)
       iterations = MAX_ITERATIONS
