@@ -1,0 +1,2 @@
+# junior
+Personal ai os
