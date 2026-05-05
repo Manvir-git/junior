@@ -41,7 +41,7 @@ EMAIL SENDING RULES:
 - Use memory (loadContext) to personalize the draft with known context (name, university, etc.) before showing the preview.`
 
   const memorySection = memoryIndex
-    ? `\n\n## Memory\nYou have access to personal memory. Categories available:\n${memoryIndex}\n\nTo access memory, call loadContext with relevant category names. Example: loadContext({"categories": ["people"]})`
+    ? `\n\n## Memory\nYou have access to personal memory. Categories available:\n${memoryIndex}\n\nCategory guide: personal = facts about Manvir (age, work, education, family) | people = other people by name | preferences = likes/dislikes (sport, food, colour, movie, music) | behaviour = habits (sleep_pattern, work_habit) | goals = career/life goals | schedule = events and deadlines\n\nTo read memory: call loadContext with the relevant category names BEFORE answering any personal question.\nTo delete from memory: first call loadContext to confirm the exact category and key, then call deleteMemory with those parameters.\nTo correct a value: call updateMemory with the new value.`
     : ''
 
   const contextSection = memoryContext

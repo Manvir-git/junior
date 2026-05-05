@@ -11,6 +11,8 @@ const COMPLEX_KEYWORDS = [
   'investigate', 'cross-reference', 'suspicious', 'anomaly', 'anomalies',
   'what should i', 'should i', 'advise', 'recommend', 'across multiple',
   'over the past', 'over the last', 'this month vs', 'this week vs',
+  // memory delete ops need multi-step load→delete, require Groq
+  'forget', 'remove from memory', 'delete from memory', 'remove it from memory',
 ]
 
 async function classifyMessage(userMessage) {

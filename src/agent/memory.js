@@ -183,23 +183,28 @@ async function extractAndSaveMemory(userMessage) {
         role: 'user',
         content: `Extract facts from this message: "${userMessage}"
 
-Return a JSON array of objects. Each object must have all four fields: category, key, field, value.
-Example: [{"category":"people","key":"karam","field":"works_at","value":"Myntra","source":"user"}]
+Return a JSON array. Each object must have: category, key, field, value, source (always "user").
 
-Category rules and canonical key names:
-- Facts about Manvir himself → category "personal", key = topic like "family", "health", "education", "age", "location"
-- Facts about another person → category "people", key = their first name in lowercase e.g. "karam", "priya"
-- Manvir's preferences, hobbies, likes/dislikes → category "preferences", key = topic like "sport", "food", "colour", "music"
-- Manvir's career goals, targets → category "goals", key = topic like "career", "fitness", "finance"
-- Dates, events, deadlines → category "schedule", key = event name like "interview", "exam", "meeting"
-- Manvir's habits, patterns, behaviour → category "behaviour", key = pattern like "sleep_pattern", "work_habit", "exercise_habit"
+Examples of correct extraction:
+"karam moved to Delhi" → [{"category":"people","key":"karam","field":"lives_in","value":"Delhi","source":"user"}]
+"my favourite movie is Interstellar" → [{"category":"preferences","key":"movie","field":"favourite","value":"Interstellar","source":"user"}]
+"Priya is my college friend" → [{"category":"people","key":"priya","field":"relation","value":"college friend","source":"user"}]
+"I now sleep at 11pm" → [{"category":"behaviour","key":"sleep_pattern","field":"bedtime","value":"11pm","source":"user"}]
+"I now work at Google" → [{"category":"personal","key":"work","field":"employer","value":"Google","source":"user"}]
+"my favourite sport is tennis" → [{"category":"preferences","key":"sport","field":"favourite","value":"tennis","source":"user"}]
+
+Category rules:
+- Facts about Manvir → category "personal", key = topic like "work", "family", "health", "education", "age"
+- Facts about another person → category "people", key = their first name in lowercase
+- Manvir's preferences, likes/dislikes → category "preferences", key = topic like "sport", "food", "colour", "music", "movie"
+- Manvir's habits/patterns → category "behaviour", key like "sleep_pattern", "work_habit"
+- Goals/targets → category "goals"; events/deadlines → category "schedule"
 
 Rules:
-- key and field must be lowercase with underscores, kept short and stable (2-3 words max)
-- value must be a plain string
-- source must be "user"
-- Return [] if message is a question, greeting, confirmation, task request, or correction instruction
-- Only extract clearly stated facts — do not infer`,
+- key and field: lowercase with underscores, short (1-3 words)
+- source must always be "user"
+- "I now X", "X moved to Y", "actually X", "I got a new X" are facts — extract them
+- Return [] ONLY for: questions, greetings, task requests ("fetch emails", "set reminder"), or messages with no concrete fact`,
       },
     ]
 
@@ -272,7 +277,7 @@ Rules:
         continue
       }
 
-      const newPriority = SOURCE_PRIORITY[fact.source] ?? 0
+      const newPriority = SOURCE_PRIORITY[fact.source || 'user'] ?? 0
 
       if (!existingKey) {
         // key doesn't exist — add entire entry

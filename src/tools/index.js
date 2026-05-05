@@ -154,4 +154,29 @@ export const tools = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'deleteMemory',
+      description: 'Delete a specific field or entire entry from memory. ALWAYS call loadContext first to find the exact category and key before calling this tool. Use only when the user explicitly asks to forget, remove, or delete something.',
+      parameters: {
+        type: 'object',
+        properties: {
+          category: {
+            type: 'string',
+            description: 'Memory category: people, personal, preferences, goals, schedule, behaviour',
+          },
+          key: {
+            type: 'string',
+            description: 'Subject key in lowercase e.g. karam, sport, sleep_pattern',
+          },
+          field: {
+            type: 'string',
+            description: 'Field to delete. Omit to delete the entire key entry.',
+          },
+        },
+        required: ['category', 'key'],
+      },
+    },
+  },
 ]
