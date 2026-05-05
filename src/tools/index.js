@@ -107,21 +107,21 @@ export const tools = [
     type: 'function',
     function: {
       name: 'loadContext',
-      description: 'Load specific memory categories. Check the Memory Index in your system prompt for available category names. Always call this before answering personal questions about Manvir.',
+      description: 'Load memory. Use slash syntax for a single entry (most efficient): ["people/karam"] returns only karam. ["people"] with no query returns key names only (browse). ["people"] with query filters by relevance. Always call this before answering personal questions.',
       parameters: {
         type: 'object',
         properties: {
           categories: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Category names to load e.g. ["people", "schedule"]',
+            description: 'Categories or slash-paths e.g. ["people/karam"] or ["people"] or ["personal/work"]',
           },
           query: {
             type: 'string',
-            description: 'The question or topic being looked up — used to filter relevant entries within the loaded categories',
+            description: 'Topic being looked up — filters results. Omit when using slash syntax.',
           },
         },
-        required: ['categories', 'query'],
+        required: ['categories'],
       },
     },
   },

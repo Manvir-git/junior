@@ -25,22 +25,25 @@ async function agentLoop(userMessage, userId) {
   const actionsThisTurn = await extractAndSaveMemory(userMessage)
   console.log(`[agent] memory extraction: ${Date.now() - t3}ms | ops: ${actionsThisTurn.length}`)
 
-  // Step 4 — load memory index
-  const memoryIndex = await getMemoryIndex()
+  // Step 4 — load memory index (skipped for normal tier — greetings don't need it)
+  const HISTORY_LIMIT = { normal: 0, thinking: 6, complex: 14 }
+  const historyLimit = HISTORY_LIMIT[tier] ?? 6
+  const memoryIndex = tier !== 'normal' ? await getMemoryIndex() : ''
   const memoryContext = null
 
   // Step 5 — build system prompt with actions taken
-  const systemPrompt = buildSystemPrompt(memoryContext, memoryIndex, actionsThisTurn)
+  const systemPrompt = buildSystemPrompt(memoryContext, memoryIndex, actionsThisTurn, tier)
   const systemMessage = { role: 'system', content: systemPrompt }
   console.log(`[agent] system prompt length: ${systemPrompt.length} chars`)
 
-  // Step 6 — build messages
+  // Step 6 — build messages with tiered history
+  const trimmedHistory = state.conversation.slice(-historyLimit)
   const messages = [
     systemMessage,
-    ...state.conversation,
+    ...trimmedHistory,
     { role: 'user', content: userMessage },
   ]
-  console.log(`[agent] total messages: ${messages.length}`)
+  console.log(`[agent] total messages: ${messages.length} (history: ${trimmedHistory.length}/${historyLimit})`)
 
   // Step 7 — confirmation intercept for pending email
   const MAX_ITERATIONS = 10
@@ -49,7 +52,7 @@ async function agentLoop(userMessage, userId) {
   let lastCallWasError = false
   const calledTools = new Set()
 
-  const pendingEmail = state.pendingEmail
+  const pendingEmail = state.pendingEmails?.[userId] ?? null
   const confirmations = ['yes', 'send', 'send it', 'go ahead', 'confirm', 'ok send']
   const msgNorm = userMessage.trim().toLowerCase()
   const isConfirmation = confirmations.some(c => msgNorm === c || msgNorm.startsWith(c))
@@ -62,7 +65,8 @@ async function agentLoop(userMessage, userId) {
     } catch (err) {
       finalResponse = `❌ Failed to send email: ${err.message}`
     }
-    state.pendingEmail = null
+    if (!state.pendingEmails) state.pendingEmails = {}
+    delete state.pendingEmails[userId]
     iterations = MAX_ITERATIONS
   }
 
@@ -127,7 +131,7 @@ async function agentLoop(userMessage, userId) {
       const name = toolCall.function?.name || toolCall.name
       const callSig = `${name}:${JSON.stringify(toolCall.function.arguments)}`
       const tTool = Date.now()
-      console.log(`[agent] executing tool: ${name}`)
+      console.log(`[agent] executing tool: ${name} | args: ${JSON.stringify(toolCall.function.arguments).slice(0, 120)}`)
       let toolResult
       if (calledTools.has(callSig)) {
         toolResult = 'Already completed this action. Stop calling tools and respond to the user.'
@@ -158,8 +162,9 @@ async function agentLoop(userMessage, userId) {
       const subject = lines.find(l => l.trim().startsWith('Subject:'))?.replace(/.*Subject:\s*/, '').trim()
       const dashes = lines.reduce((acc, l, i) => l.trim() === '---' ? [...acc, i] : acc, [])
       const body = dashes.length >= 2 ? lines.slice(dashes[0]+1, dashes[1]).join('\n').trim() : ''
-      state.pendingEmail = { to, subject, body }
-      console.log('[agent] pending email saved:', to)
+      if (!state.pendingEmails) state.pendingEmails = {}
+      state.pendingEmails[userId] = { to, subject, body }
+      console.log('[agent] pending email saved for', userId, ':', to)
       finalResponse = String(previewResult)
       iterations = MAX_ITERATIONS
       break

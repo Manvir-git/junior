@@ -51,11 +51,26 @@ async function loadContext(categories = [], query = '') {
   const index = await readIndex()
   const context = {}
   for (const cat of categories) {
-    if (!index[cat]) continue
-    const filePath = path.join(PROJECT_ROOT, index[cat].file)
-    const data = await readMemoryFile(filePath)
-    const relevant = extractRelevant(data, query)
-    context[cat] = { description: index[cat].description, data: relevant }
+    if (cat.includes('/')) {
+      // slash syntax: "people/karam" → return only that key's data
+      const [catName, keyName] = cat.split('/')
+      if (!index[catName]) continue
+      const filePath = path.join(PROJECT_ROOT, index[catName].file)
+      const data = await readMemoryFile(filePath)
+      const matchedKey = Object.keys(data).find(k => k.toLowerCase() === keyName.toLowerCase())
+      context[cat] = matchedKey ? data[matchedKey] : null
+    } else {
+      if (!index[cat]) continue
+      const filePath = path.join(PROJECT_ROOT, index[cat].file)
+      const data = await readMemoryFile(filePath)
+      if (!query) {
+        // no query = browse mode: return key names only, no values
+        context[cat] = { keys: Object.keys(data), description: index[cat].description }
+      } else {
+        const relevant = extractRelevant(data, query)
+        context[cat] = { description: index[cat].description, data: relevant }
+      }
+    }
   }
   return context
 }
