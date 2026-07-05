@@ -27,20 +27,29 @@ function ensureAuth() {
   }
 }
 
+const MIME_TYPES = {
+  '.pdf': 'application/pdf',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.txt': 'text/plain',
+}
+
 async function searchEmails({ query, maxResults = 5 }) {
   ensureAuth()
   const gmail = google.gmail({ version: 'v1', auth: oauth2Client })
-
   const listRes = await gmail.users.messages.list({ userId: 'me', q: query, maxResults })
   const messages = listRes.data.messages
   if (!messages || messages.length === 0) return []
-
   const results = []
   for (const msg of messages) {
     const msgRes = await gmail.users.messages.get({
-      userId: 'me',
-      id: msg.id,
-      format: 'metadata',
+      userId: 'me', id: msg.id, format: 'metadata',
       metadataHeaders: ['Subject', 'From', 'Date'],
     })
     const headers = msgRes.data.payload.headers
@@ -49,6 +58,9 @@ async function searchEmails({ query, maxResults = 5 }) {
       subject: headers.find(h => h.name === 'Subject')?.value ?? '(no subject)',
       sender: headers.find(h => h.name === 'From')?.value ?? '(unknown)',
       date: headers.find(h => h.name === 'Date')?.value ?? '',
+      // Gmail returns the snippet even in metadata format — it holds the first ~100 chars, which
+      // for a code email ("Your verification code is 123456…") usually contains the code itself.
+      snippet: msgRes.data.snippet ?? '',
     })
   }
   return results
@@ -63,12 +75,10 @@ async function downloadAttachment(messageId, attachmentId) {
 async function fetchEmail({ messageId }) {
   ensureAuth()
   const gmail = google.gmail({ version: 'v1', auth: oauth2Client })
-
   const msgRes = await gmail.users.messages.get({ userId: 'me', id: messageId, format: 'full' })
   const headers = msgRes.data.payload.headers
   const body = extractBody(msgRes.data.payload)
 
-  // extract attachments
   const attMeta = detectAttachments(msgRes.data.payload)
   const attachments = []
   for (const att of attMeta) {
@@ -86,39 +96,35 @@ async function fetchEmail({ messageId }) {
     thread_id: msgRes.data.threadId,
     subject: headers.find(h => h.name === 'Subject')?.value ?? '(no subject)',
     sender: headers.find(h => h.name === 'From')?.value ?? '(unknown)',
+    message_id_header: headers.find(h => h.name === 'Message-ID')?.value ?? '',
     snippet: msgRes.data.snippet ?? '',
     body,
     ...(attachments.length ? { attachments } : {}),
   }
 }
 
-async function sendEmail({ to, subject, body, attachmentPath = null, threadId = null, inReplyTo = null }) {
-  if (!to || !to.trim() || !to.includes('@')) {
-    throw new Error('Recipient email address is required and must be a valid email.')
-  }
-  if (!subject || !subject.trim()) {
-    throw new Error('Email subject is required.')
-  }
-  if (!body || !body.trim()) {
-    throw new Error('Email body cannot be empty.')
-  }
+async function sendEmail({ to, subject, body, attachmentPaths = [], threadId = null, inReplyTo = null }) {
+  if (!to?.trim() || !to.includes('@')) throw new Error('Recipient email address is required and must be valid.')
+  if (!subject?.trim()) throw new Error('Email subject is required.')
+  if (!body?.trim()) throw new Error('Email body cannot be empty.')
+
   ensureAuth()
   const gmail = google.gmail({ version: 'v1', auth: oauth2Client })
 
-  const boundary = `boundary_${Date.now()}`
-  const threadHeaders = []
-  if (inReplyTo) threadHeaders.push(`In-Reply-To: ${inReplyTo}`, `References: ${inReplyTo}`)
+  const baseHeaders = [`To: ${to}`, `Subject: ${subject}`]
+  if (inReplyTo) baseHeaders.push(`In-Reply-To: ${inReplyTo}`, `References: ${inReplyTo}`)
 
   let raw
-  if (attachmentPath) {
-    const fileBuffer = fs.readFileSync(attachmentPath)
-    const fileName = path.basename(attachmentPath)
-    const fileBase64 = fileBuffer.toString('base64')
-    const mimeType = fileName.endsWith('.pdf') ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-
+  if (attachmentPaths.length > 0) {
+    const boundary = `boundary_${Date.now()}`
+    const parts = attachmentPaths.map(p => {
+      const buf = fs.readFileSync(p)
+      const name = path.basename(p)
+      const mime = MIME_TYPES[path.extname(p).toLowerCase()] || 'application/octet-stream'
+      return [`--${boundary}`, `Content-Type: ${mime}; name="${name}"`, `Content-Disposition: attachment; filename="${name}"`, `Content-Transfer-Encoding: base64`, ``, buf.toString('base64')].join('\n')
+    })
     raw = [
-      `To: ${to}`,
-      `Subject: ${subject}`,
+      ...baseHeaders,
       `MIME-Version: 1.0`,
       `Content-Type: multipart/mixed; boundary="${boundary}"`,
       ``,
@@ -127,23 +133,11 @@ async function sendEmail({ to, subject, body, attachmentPath = null, threadId = 
       ``,
       body,
       ``,
-      `--${boundary}`,
-      `Content-Type: ${mimeType}; name="${fileName}"`,
-      `Content-Disposition: attachment; filename="${fileName}"`,
-      `Content-Transfer-Encoding: base64`,
-      ``,
-      fileBase64,
+      ...parts,
       `--${boundary}--`,
     ].join('\n')
   } else {
-    raw = [
-      `To: ${to}`,
-      `Subject: ${subject}`,
-      ...threadHeaders,
-      `Content-Type: text/plain; charset=utf-8`,
-      ``,
-      body,
-    ].join('\n')
+    raw = [...baseHeaders, `Content-Type: text/plain; charset=utf-8`, ``, body].join('\n')
   }
 
   const encoded = Buffer.from(raw).toString('base64url')
@@ -164,20 +158,15 @@ async function summarizeEmails({ date } = {}) {
   const before = next.toISOString().split('T')[0].replace(/-/g, '/')
 
   const listRes = await gmail.users.messages.list({
-    userId: 'me',
-    q: `after:${after} before:${before} is:unread`,
-    maxResults: 20,
+    userId: 'me', q: `after:${after} before:${before} is:unread`, maxResults: 20,
   })
-
   const messages = listRes.data.messages
-  if (!messages || messages.length === 0) return `0 emails on ${after}.`
+  if (!messages || messages.length === 0) return { text: `0 unread emails.`, emails: [] }
 
   const emails = []
   for (const msg of messages) {
     const msgRes = await gmail.users.messages.get({
-      userId: 'me',
-      id: msg.id,
-      format: 'metadata',
+      userId: 'me', id: msg.id, format: 'metadata',
       metadataHeaders: ['Subject', 'From', 'Date'],
     })
     const headers = msgRes.data.payload.headers
@@ -193,18 +182,19 @@ async function summarizeEmails({ date } = {}) {
     `${i + 1}. [id:${e.id}] ${e.sender} — "${e.subject}"\n   ${e.snippet?.slice(0, 100)}`
   ).join('\n')
 
-  return `${emails.length} unread emails:\n${formatted}\n\nReply with a number to act on that email, or say "summarize 2", "full content 3", or "reply to 1".`
+  return {
+    text: `${emails.length} unread emails:\n${formatted}\n\nReply with a number to act on it, or say "summarize 2", "full content 3", "reply to 1".`,
+    emails: emails.map(e => ({ id: e.id, subject: e.subject, sender: e.sender })),
+  }
 }
 
 async function getLatestEmails({ count = 1, from = null } = {}) {
   ensureAuth()
   const gmail = google.gmail({ version: 'v1', auth: oauth2Client })
-
   const q = from ? `from:${from}` : 'in:inbox'
   const listRes = await gmail.users.messages.list({ userId: 'me', q, maxResults: count })
   const messages = listRes.data.messages
   if (!messages || messages.length === 0) return []
-
   const results = []
   for (const msg of messages) {
     const msgRes = await gmail.users.messages.get({ userId: 'me', id: msg.id, format: 'full' })

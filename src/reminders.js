@@ -31,7 +31,7 @@ end tell`
 
   const tmpFile = '/tmp/Junior_reminder_' + Date.now() + '.scpt'
   fs.writeFileSync(tmpFile, script)
-  const result = execSync('osascript ' + tmpFile).toString().trim()
+  const result = execSync('osascript ' + tmpFile, { stdio: 'pipe' }).toString().trim()
   fs.unlinkSync(tmpFile)
   return result
 }

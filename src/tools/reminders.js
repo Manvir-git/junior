@@ -38,7 +38,7 @@ end tell`
   const tmpFile = '/tmp/junior_reminder_' + Date.now() + '.scpt'
   fs.writeFileSync(tmpFile, script)
   try {
-    const result = execSync('osascript ' + tmpFile).toString().trim()
+    const result = execSync('osascript ' + tmpFile, { stdio: 'pipe' }).toString().trim()
     return `Reminder created: "${title}"${dueDate ? ` at ${dueDate.toLocaleString()}` : ''}`
   } finally {
     fs.unlinkSync(tmpFile)

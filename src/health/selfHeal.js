@@ -1,0 +1,62 @@
+// Self-heal orchestrator — the thing that was MISSING: detection + repair existed, but nothing ran
+// them on a schedule, so issues (WhatsApp zombie, Gmail path bug, dead webSearch) sat unnoticed.
+// This runs on a timer (see scheduler.js): actively probes critical tools, repairs stale data
+// pipelines, and — crucially — tells the user (once, not nagging) about anything only THEY can fix
+// (a re-auth / QR), with a one-tap path. Junior heals what it can silently and asks only when it
+// genuinely needs a human.
+import { probeTools } from './toolProbe.js'
+import { runSupervisor } from './supervisor.js'
+import { runRepair } from './repairAgent.js'
+import { deliver } from '../utils/deliver.js'
+import { readFileSync, writeFileSync } from 'fs'
+import { join } from 'path'
+import { homedir } from 'os'
+
+const STATE = join(homedir(), '.junior', 'selfheal_state.json')
+const NAG_COOLDOWN_H = 12   // don't re-notify about the same issue more than once per 12h
+
+function loadState() { try { return JSON.parse(readFileSync(STATE, 'utf8')) } catch { return {} } }
+function saveState(s) { try { writeFileSync(STATE, JSON.stringify(s)) } catch {} }
+
+export async function runSelfHeal({ notify = deliver } = {}) {
+  // 1. Supervisor → stale data pipelines. Adapt to the shape runRepair expects, then let it
+  //    auto-heal (restart owner / clear WhatsApp lock / escalate to a Claude proposal).
+  let sup = null
+  try { sup = await runSupervisor() } catch (e) { console.warn('[selfheal] supervisor error:', e.message) }
+  const stale = (sup?.pipelines || []).filter(p => !p.ok).map(p => ({
+    file: p.output, name: p.name, ageH: p.ageH, maxAgeH: p.maxAgeH, critical: true,
+  }))
+  let repair = { repaired: [], escalated: [] }
+  if (stale.length) { try { repair = await runRepair({ stale }, null) } catch (e) { console.warn('[selfheal] repair error:', e.message) } }
+
+  // 2. Active tool probe (catches dead/empty/auth failures passive scanning misses).
+  const probe = await probeTools()
+
+  // 3. Notify the user ONLY about what they must act on — and only once per cooldown.
+  const state = loadState(); const now = Date.now()
+  const fresh = (k) => { const t = state[k]; return !t || (now - t) > NAG_COOLDOWN_H * 3600e3 }
+
+  const authNeeds   = probe.needsAuth.filter(r => fresh(`auth:${r.name}`))
+  const brokenNeeds = probe.broken.filter(r => fresh(`broken:${r.name}`))
+
+  if (authNeeds.length) {
+    const first = authNeeds[0].name
+    const names = authNeeds.map(r => r.name).join(' and ')
+    await notify(
+      `Quick thing — ${names} ${authNeeds.length > 1 ? 'need' : 'needs'} you to sign in again. ` +
+      `Say "fix ${first}" and I'll open the sign-in right here — one tap and you're done.`,
+      { topic: 'self-heal-auth', title: 'Junior' }
+    ).catch(() => {})
+    for (const r of authNeeds) state[`auth:${r.name}`] = now
+  }
+  if (brokenNeeds.length) {
+    const names = brokenNeeds.map(r => r.name).join(', ')
+    await notify(`Found an issue I'm working on: ${names}. I'll let you know if I need you.`, { topic: 'self-heal', title: 'Junior' }).catch(() => {})
+    for (const r of brokenNeeds) state[`broken:${r.name}`] = now
+  }
+  saveState(state)
+
+  const okCount = probe.results.filter(r => r.ok).length
+  console.log(`[selfheal] tools ${okCount}/${probe.results.length} ok | auth-needs=${probe.needsAuth.length} broken=${probe.broken.length} | pipelines healed=${repair.repaired.length} escalated=${repair.escalated.length}`)
+  return { probe, stale, repair, healthy: probe.allOk && stale.length === 0 }
+}

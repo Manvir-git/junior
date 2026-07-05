@@ -1,0 +1,191 @@
+import pkg from 'whatsapp-web.js'
+const { Client, LocalAuth } = pkg
+import qrcode from 'qrcode-terminal'
+import fs from 'fs'
+import path from 'path'
+
+// ── Singleton client ──────────────────────────────────────────────────────────
+const client = new Client({
+  authStrategy: new LocalAuth({ dataPath: '.wwebjs_auth' }),
+  authTimeoutMs: 120000,
+  qrTimeoutMs: 0,
+  puppeteer: {
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox'],
+  },
+})
+
+// ── Event registries ──────────────────────────────────────────────────────────
+const _messageHandlers     = []
+const _messageSentHandlers = []
+const _readyHandlers       = []
+const _disconnectedHandlers = []
+
+export function onMessage(cb)      { _messageHandlers.push(cb) }
+export function onMessageSent(cb)  { _messageSentHandlers.push(cb) }
+export function onReady(cb)        { _readyHandlers.push(cb) }
+export function onDisconnected(cb) { _disconnectedHandlers.push(cb) }
+
+function fire(handlers, ...args) {
+  for (const h of handlers) h(...args).catch(e => console.error('[whatsapp] handler error:', e.message))
+}
+
+// ── Client events ─────────────────────────────────────────────────────────────
+client.on('loading_screen', (percent, message) => {
+  console.log('[whatsapp] loading:', percent, message)
+})
+
+client.on('qr', (qr) => {
+  console.log('[whatsapp] scan QR to connect:')
+  qrcode.generate(qr, { small: true })
+})
+
+client.on('ready', async () => {
+  const info = client.info
+  console.log(`[whatsapp] ready — connected as ${info?.pushname || info?.wid?.user || 'unknown'}`)
+  fire(_readyHandlers)
+})
+
+client.on('message', async (message) => {
+  if (message.from === 'status@broadcast' || message.id?.remote === 'status@broadcast') return
+  if (!message.body || message.body.trim() === '') return
+  if (!message._data?.notifyName && message.from.includes('@lid')) return
+  const name = message._data?.notifyName || message.from
+  console.log(`[whatsapp] message from ${name}: ${message.body.slice(0, 50)}`)
+  fire(_messageHandlers, message)
+})
+
+client.on('message_create', async (message) => {
+  if (!message.fromMe) return
+  const to = message._data?.to || message.to || ''
+  console.log(`[whatsapp] sent to ${to}: ${message.body.slice(0, 50)}`)
+  fire(_messageSentHandlers, message)
+})
+
+let _destroying = false
+client.on('disconnected', async (reason) => {
+  if (_destroying) return
+  console.log('[whatsapp] disconnected — reconnecting...')
+  fire(_disconnectedHandlers, reason)
+  setTimeout(() => client.initialize(), 5000)
+})
+
+client.on('auth_failure', (msg) => {
+  console.error('[whatsapp] auth failure:', msg)
+})
+
+// ── Zombie watchdog ────────────────────────────────────────────────────────────
+// The client sat "connected" for 2 days (Jul 2→4) while capturing NOTHING — the
+// 'disconnected' event never fired, so the reconnect logic never ran, and every
+// downstream layer (summaries, people model, commitments) starved. Two checks:
+//   1. getState() !== CONNECTED (or hangs)  → reinitialize
+//   2. state says CONNECTED but zero events for 6h → puppeteer page is a zombie
+//      → reinitialize anyway (LocalAuth re-links without a QR scan)
+let _lastEventAt = Date.now()
+const _stamp = () => { _lastEventAt = Date.now() }
+client.on('message', _stamp)
+client.on('message_create', _stamp)
+client.on('message_ack', _stamp)
+client.on('change_state', _stamp)
+
+let _reviving = false
+async function reviveClient(reason) {
+  if (_reviving || _destroying) return
+  _reviving = true
+  console.warn(`[whatsapp] watchdog: ${reason} — reinitializing client`)
+  try { await client.destroy() } catch {}
+  await new Promise(r => setTimeout(r, 3000))
+  try { await client.initialize() } catch (e) { console.error('[whatsapp] revive failed:', e.message) }
+  _lastEventAt = Date.now()
+  _reviving = false
+}
+
+setInterval(async () => {
+  if (_destroying || _reviving) return
+  let state = null
+  try {
+    state = await Promise.race([
+      client.getState(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('getState timeout')), 15000)),
+    ])
+  } catch (e) {
+    return reviveClient(`getState failed (${e.message})`)
+  }
+  if (state !== 'CONNECTED') return reviveClient(`state=${state}`)
+  if (Date.now() - _lastEventAt > 6 * 3600 * 1000) {
+    return reviveClient('connected but silent for 6h (zombie)')
+  }
+}, 10 * 60 * 1000)
+
+// ── Graceful shutdown — Chrome dies with the process ──────────────────────────
+async function shutdown() {
+  _destroying = true
+  try { await client.destroy() } catch {}
+  process.exit(0)
+}
+process.on('SIGTERM', shutdown)
+process.on('SIGINT',  shutdown)
+
+// ── Actions ───────────────────────────────────────────────────────────────────
+export async function sendMessage(chatId, text) {
+  const chat = await client.getChatById(chatId)
+  const msg = await chat.sendMessage(text)
+  console.log(`[whatsapp] sent to ${chatId}: ${text.slice(0, 50)}`)
+  return msg
+}
+
+export async function injectDraft(chatId, text) {
+  await client.pupPage.evaluate(async (id, txt) => {
+    const chat = await window.WWebJS.getChat(id)
+    window.Store.Cmd.openChatAt(chat)
+    const input = document.querySelector('[data-tab="10"] [contenteditable="true"]') ||
+                  document.querySelector('[contenteditable="true"][data-lexical-editor]')
+    if (input) {
+      input.focus()
+      document.execCommand('insertText', false, txt)
+    }
+  }, chatId, text)
+  console.log(`[whatsapp] draft injected for ${chatId}: ${text.slice(0, 50)}`)
+}
+
+export async function getChat(chatId) {
+  return client.getChatById(chatId)
+}
+
+export async function getChatHistory(chatId, limit = 20) {
+  const chat = await client.getChatById(chatId)
+  return chat.fetchMessages({ limit })
+}
+
+export async function searchMessages(query) {
+  return client.searchMessages(query)
+}
+
+export function getClient() {
+  return client
+}
+
+// ── Initialize ────────────────────────────────────────────────────────────────
+// Clear stale Chrome singleton locks before launching. If a previous browser was killed without a
+// clean shutdown (crash, OOM-kill, or someone pkill'd it), these locks survive and the next launch
+// fails with "browser is already running" → the client gets stuck on a zombie session that loads
+// but stops firing 'message' events (the 40h-stale ingestion bug). Removing them is safe — they're
+// just process locks; the WhatsApp auth lives elsewhere in the profile, so no QR re-scan.
+try {
+  const lockDir = path.join('.wwebjs_auth', 'session')
+  for (const f of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
+    try { fs.rmSync(path.join(lockDir, f), { force: true }) } catch {}
+  }
+} catch {}
+
+console.log('[whatsapp] initializing...')
+client.initialize().catch(e => {
+  if (e === undefined || e === null) {
+    // Frame navigation cancelled the inject() promise — the internal
+    // framenavigated handler will re-run inject() and fire 'ready' on its own
+    console.log('[whatsapp] nav during init — waiting for framenavigated recovery...')
+    return
+  }
+  console.error('[whatsapp] init failed:', e)
+  process.exit(1)
+})

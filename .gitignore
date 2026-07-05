@@ -1,5 +1,37 @@
+# --- secrets / auth (NEVER commit) ---
 .env
 token.json
 credentials.json
-node_modules
 config.json
+*.p8
+*.pem
+*.key
+.wwebjs_auth/
+.wwebjs_cache/
+cloudflare/
+ecosystem.config.cjs
+
+# --- deps / build ---
+node_modules
+
+# --- local state / runtime data / junk ---
+.claude/
+*.lock
+*.tmp
+*.log
+*.bak
+src/memory.bak.*/
+undefined.tmp
+
+# --- ML weights / models / virtualenvs (HUGE — never commit) ---
+*.gguf
+*.safetensors
+*.pt
+*.bin
+*.onnx
+*.ckpt
+.venv/
+**/.venv/
+scripts/models/
+scripts/whisper_finetune/.venv/
+**/checkpoint-*/

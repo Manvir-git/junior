@@ -1,136 +1,167 @@
-import dotenv from 'dotenv'
-dotenv.config()
-
-const GROQ_API_KEY = process.env.GROQ_API_KEY
-const GROQ_FALLBACK = process.env.GROQ_FALLBACK === 'true'
+import { MODELS } from '../constants.js'
+import { OLLAMA_URL } from '../constants.js'
+// Global in-flight counter — lets background tasks back off when the LLM is busy
+let _ollamaInFlight = 0
+export function ollamaInFlight() { return _ollamaInFlight }
+// NOTE: we intentionally do NOT pass num_ctx. For gemma-4B the KV cache is tiny (weights dominate),
+// so capping context saves only ~100MB — and mixing num_ctx across the ~25 direct Ollama callers
+// makes Ollama reload the model on every mismatch (RSS thrash). Consistency > the 100MB.
 
 function stripThinking(content) {
   if (!content) return content
-  if (content.includes('</think>')) {
-    return content.split('</think>').pop().trim()
-  }
+  if (content.includes('</think>')) return content.split('</think>').pop().trim()
   return content.replace(/<think>[\s\S]*?<\/think>/g, '').trim()
 }
 
-async function callOllama(messages, tools = null) {
-  // qwen3 reads /no_think from the last human turn only
-  const modified = messages.map((m, i) => {
-    if (i === messages.length - 1 && m.role === 'user') {
-      return { ...m, content: `/no_think\n${m.content}` }
-    }
-    return m
-  })
-  const body = {
-    model: 'llama3.1:8b',
-    messages: modified,
-    stream: false,
-    think: false,
-  }
-  if (tools && tools.length > 0) body.tools = tools
-
-  console.log('[ollama] tools being sent:', tools?.length ?? 0)
-  console.log('[ollama] first tool:', JSON.stringify(tools?.[0]?.function?.name))
-  const res = await fetch('http://localhost:11434/api/chat', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
-
-  if (!res.ok) throw new Error(`Ollama error: ${res.status}`)
-  const data = await res.json()
-  const message = data.message
-  console.log(`[ollama] thinking field present: ${!!data.message?.thinking}`)
-  console.log(`[ollama] raw content (first 120): "${(message.content || '').slice(0, 120)}"`)
-  message.content = stripThinking(message.content)
-  return message
-}
-
-async function callGroq(messages, tools = null) {
-  const body = {
-    model: 'llama-3.3-70b-versatile',
-    messages,
-    temperature: 0.3,
-    tool_choice: 'auto',
-  }
-  if (tools && tools.length > 0) body.tools = tools
-
-  console.log('[groq] sending tools count:', tools?.length ?? 0)
-  console.log('[groq] messages count:', messages.length)
-
-  const delays = [2000, 4000, 8000]
-  let lastErr
-
-  for (let attempt = 0; attempt <= 3; attempt++) {
-    try {
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${GROQ_API_KEY}`,
-        },
-        body: JSON.stringify(body),
-      })
-
-      if (!res.ok) throw new Error(`Groq error: ${res.status}`)
-      const data = await res.json()
-      console.log('[groq] response finish_reason:', data.choices?.[0]?.finish_reason)
-      console.log('[groq] response tool_calls:', JSON.stringify(data.choices?.[0]?.message?.tool_calls))
-      return data.choices?.[0]?.message
-    } catch (err) {
-      lastErr = err
-      if (err.message.includes('429') && attempt < 3) {
-        const wait = delays[attempt]
-        console.log(`[groq] 429 rate limit, retrying in ${wait / 1000}s... (attempt ${attempt + 1}/3)`)
-        await new Promise(r => setTimeout(r, wait))
-        continue
+function sanitiseMessages(messages) {
+  return messages.map(m => {
+    let content = m.content
+    if (typeof content !== 'string') {
+      if (content == null) {
+        content = ''
+      } else if (Array.isArray(content)) {
+        content = content.map(c => (typeof c === 'string' ? c : (c?.text ?? JSON.stringify(c)))).join('\n')
+      } else {
+        content = JSON.stringify(content)
       }
-      throw err
     }
-  }
-
-  if (lastErr.message.includes('429')) {
-    console.log('[groq] all retries exhausted, falling back to llama3.1:8b')
-    return callOllamaModel('llama3.1:8b', messages, tools)
-  }
-
-  throw lastErr
+    return {
+      ...m,
+      content: content
+        .replace(/\x00/g, '')
+        .replace(/[\x01-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+        .slice(0, 32000),
+    }
+  })
 }
 
-async function callOllamaModel(model, messages, tools = null) {
-  const body = { model, messages, stream: false }
-  if (tools && tools.length > 0) body.tools = tools
+// keepAlive '10m' (was -1=forever) so an idle local model unloads and frees ~5.5GB RAM
+// instead of sitting resident permanently. ~1-2s reload cost on the next call is fine.
+async function callOllamaModel(model, messages, tools = null, temperature = 0, keepAlive = '10m') {
+  const clean = sanitiseMessages(messages)
+  const body = { model, messages: clean, stream: false, keep_alive: keepAlive, options: { temperature } }
+  if (tools?.length > 0) body.tools = tools
 
-  console.log(`[ollama] model: ${model} | tools count: ${tools?.length ?? 0}`)
+  console.log(`[ollama] model: ${model} | tools: ${tools?.length ?? 0}`)
 
-  const res = await fetch('http://localhost:11434/api/chat', {
+  _ollamaInFlight++
+  const res = await fetch(OLLAMA_URL + '/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(120000),
   })
 
-  if (!res.ok) throw new Error(`Ollama error: ${res.status}`)
-  const data = await res.json()
-  const msg = data.message || {}
-  return {
-    content: stripThinking(msg.content || ''),
-    tool_calls: msg.tool_calls,
-    finish_reason: msg.tool_calls?.length ? 'tool_calls' : 'stop',
+  try {
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '')
+      throw new Error(`Ollama error: ${res.status}${errText ? ` — ${errText.slice(0, 120)}` : ''}`)
+    }
+    const data = await res.json()
+    const msg = data.message || {}
+    const content = stripThinking(msg.content || '')
+
+    console.log(`[ollama] tool_calls: ${msg.tool_calls?.length ?? 0} | content: "${content.slice(0, 120)}"`)
+    // Cache forensics: prompt_eval_count = tokens NOT served from KV cache. A stable prefix
+    // should make this small on repeat turns; a big number means something broke the prefix.
+    if (data.prompt_eval_count != null) console.log(`[ollama] timings: prefill ${data.prompt_eval_count}tok/${Math.round((data.prompt_eval_duration || 0) / 1e6)}ms | gen ${data.eval_count}tok/${Math.round((data.eval_duration || 0) / 1e6)}ms`)
+
+    return {
+      content,
+      tool_calls: msg.tool_calls,
+      finish_reason: msg.tool_calls?.length ? 'tool_calls' : 'stop',
+    }
+  } finally {
+    _ollamaInFlight = Math.max(0, _ollamaInFlight - 1)
   }
 }
 
-async function callLLM(messages, tools = null, model = 'groq') {
-  if (model === 'groq') {
-    if (GROQ_FALLBACK) return callGroq(messages, tools)
-    try {
-      return await callOllama(messages, tools)
-    } catch (err) {
-      console.warn('Ollama failed, falling back to Groq:', err.message)
-      return callGroq(messages, tools)
+// Streaming variant — calls onChunk(text) for each token as it arrives.
+// Returns the same shape as callOllamaModel so callers are interchangeable.
+async function callOllamaStream(model, messages, tools = null, onChunk = null, temperature = 0) {
+  const clean = sanitiseMessages(messages)
+  const body = { model, messages: clean, stream: true, keep_alive: '10m', options: { temperature } }
+  if (tools?.length > 0) body.tools = tools
+
+  console.log(`[ollama] stream | model: ${model} | tools: ${tools?.length ?? 0}`)
+
+  const res = await fetch(OLLAMA_URL + '/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(120000),
+  })
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '')
+    throw new Error(`Ollama error: ${res.status}${errText ? ` — ${errText.slice(0, 120)}` : ''}`)
+  }
+
+  let fullContent = ''
+  let toolCalls = null
+  let finalStats = null
+  const decoder = new TextDecoder()
+
+  for await (const chunk of res.body) {
+    const lines = decoder.decode(chunk).split('\n').filter(Boolean)
+    for (const line of lines) {
+      try {
+        const data = JSON.parse(line)
+        const msg = data.message || {}
+        if (msg.content) {
+          fullContent += msg.content
+          if (onChunk) onChunk(msg.content)
+        }
+        if (msg.tool_calls?.length) toolCalls = msg.tool_calls
+        if (data.done) finalStats = data
+      } catch {}
     }
   }
 
-  console.log(`[ollama] routing to model: ${model}`)
-  return callOllamaModel(model, messages, tools)
+  const content = stripThinking(fullContent)
+  console.log(`[ollama] stream done | tool_calls: ${toolCalls?.length ?? 0} | content: "${content.slice(0, 120)}"`)
+  // Cache forensics — see callOllamaModel note.
+  if (finalStats?.prompt_eval_count != null) console.log(`[ollama] timings: prefill ${finalStats.prompt_eval_count}tok/${Math.round((finalStats.prompt_eval_duration || 0) / 1e6)}ms | gen ${finalStats.eval_count}tok/${Math.round((finalStats.eval_duration || 0) / 1e6)}ms`)
+
+  return {
+    content,
+    tool_calls: toolCalls,
+    finish_reason: toolCalls?.length ? 'tool_calls' : 'stop',
+  }
 }
 
-export { callLLM, callOllama, callGroq }
+// Claude API — used when ANTHROPIC_API_KEY is set and claude model is requested
+async function callClaudeModel(model, messages, temperature = 0.7) {
+  const { default: Anthropic } = await import('@anthropic-ai/sdk')
+  const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY })
+
+  const system = messages.find(m => m.role === 'system')?.content ?? ''
+  const userMessages = messages.filter(m => m.role !== 'system')
+
+  console.log(`[claude] model: ${model} | messages: ${userMessages.length}`)
+
+  const res = await client.messages.create({
+    model,
+    max_tokens: 1024,
+    temperature,
+    system,
+    messages: userMessages,
+  })
+
+  const content = res.content?.[0]?.text ?? ''
+  console.log(`[claude] content: "${content.slice(0, 120)}"`)
+  return { content, tool_calls: null, finish_reason: 'stop' }
+}
+
+// onChunk: if provided, uses streaming variant; otherwise uses standard blocking call
+async function callLLM(messages, tools = null, model = MODELS.GEMMA, temperature = 0, onChunk = null) {
+  if (model.startsWith('claude-') && process.env.ANTHROPIC_API_KEY) {
+    return callClaudeModel(model, messages, temperature)
+  }
+  if (onChunk) {
+    return callOllamaStream(model, messages, tools, onChunk, temperature)
+  }
+  return callOllamaModel(model, messages, tools, temperature)
+}
+
+export { callLLM, callOllamaStream }

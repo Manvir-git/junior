@@ -1,0 +1,1285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Junior Dashboard</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#0f172a;--card:#1e293b;--accent:#60a5fa;--text:#e2e8f0;--muted:#94a3b8;
+  --green:#4ade80;--red:#f87171;--orange:#fb923c;--purple:#c084fc;
+  --border:#334155;--hover:#273548;
+}
+body{background:var(--bg);color:var(--text);font-family:'Inter',system-ui,sans-serif;font-size:14px;display:flex;height:100vh;overflow:hidden}
+a{color:var(--accent);text-decoration:none}
+
+/* ── Sidebar ── */
+#sidebar{width:220px;flex-shrink:0;background:#0a1221;border-right:1px solid var(--border);display:flex;flex-direction:column;padding:0;overflow-y:auto}
+.sidebar-logo{padding:20px 16px 12px;font-size:16px;font-weight:700;color:var(--text);border-bottom:1px solid var(--border)}
+.sidebar-logo span{opacity:.6;font-size:20px;margin-right:6px}
+nav{flex:1;padding:8px 0}
+nav a{display:flex;align-items:center;gap:10px;padding:10px 16px;color:var(--muted);cursor:pointer;transition:background .15s;border-left:3px solid transparent;text-decoration:none}
+nav a:hover{background:var(--hover);color:var(--text)}
+nav a.active{background:var(--hover);color:var(--accent);border-left-color:var(--accent)}
+nav a .icon{width:18px;text-align:center}
+.sidebar-divider{height:1px;background:var(--border);margin:8px 16px}
+.trigger-btn{margin:12px;padding:10px;background:var(--accent);color:#0f172a;border:none;border-radius:8px;font-weight:600;cursor:pointer;width:calc(100% - 24px);font-size:13px}
+.trigger-btn:hover{background:#93c5fd}
+
+/* ── Main ── */
+#main{flex:1;overflow-y:auto;padding:24px}
+.page{display:none}
+.page.active{display:block}
+h2{font-size:20px;font-weight:700;margin-bottom:20px;color:var(--text)}
+h3{font-size:15px;font-weight:600;margin-bottom:12px;color:var(--text)}
+
+/* ── Cards ── */
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:20px;margin-bottom:16px}
+.card-title{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.8px;color:var(--muted);margin-bottom:12px}
+.grid-4{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:16px}
+.grid-2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:900px){.grid-4{grid-template-columns:1fr 1fr}.grid-2{grid-template-columns:1fr}}
+
+/* ── Status card ── */
+.status-card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px}
+.status-card .label{font-size:11px;color:var(--muted);margin-bottom:6px;text-transform:uppercase;letter-spacing:.5px}
+.status-card .value{font-size:22px;font-weight:700;color:var(--text)}
+.status-card .sub{font-size:11px;color:var(--muted);margin-top:4px}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:6px}
+.dot.green{background:var(--green)}
+.dot.red{background:var(--red)}
+.dot.orange{background:var(--orange)}
+
+/* ── Timeline ── */
+.timeline{max-height:360px;overflow-y:auto}
+.event-row{display:flex;align-items:flex-start;gap:12px;padding:8px 0;border-bottom:1px solid var(--border)}
+.event-row:last-child{border-bottom:none}
+.event-time{font-size:11px;color:var(--muted);width:48px;flex-shrink:0;padding-top:2px}
+.event-pill{font-size:10px;font-weight:600;padding:2px 8px;border-radius:20px;white-space:nowrap}
+.domain-music{background:#4c1d95;color:#c084fc}
+.domain-work{background:#1e3a5f;color:#60a5fa}
+.domain-health{background:#4c1010;color:#f87171}
+.domain-location{background:#064e3b;color:#4ade80}
+.domain-browser{background:#431407;color:#fb923c}
+.domain-mood{background:#3b1f5e;color:#a78bfa}
+.domain-sleep{background:#0f2945;color:#7dd3fc}
+.domain-workout{background:#3b2a07;color:#fbbf24}
+.domain-default{background:#1e293b;color:#94a3b8}
+.event-desc{font-size:12px;color:var(--muted);flex:1}
+
+/* ── Vitals ── */
+.vitals-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.vital-box{background:#131f35;border-radius:10px;padding:16px;text-align:center}
+.vital-box .vnum{font-size:28px;font-weight:800;margin:4px 0}
+.vital-box .vlabel{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px}
+.vital-box .vsub{font-size:11px;color:var(--muted);margin-top:2px}
+.vital-green{color:var(--green)}
+.vital-orange{color:var(--orange)}
+.vital-red{color:var(--red)}
+.vital-blue{color:var(--accent)}
+
+/* ── Progress bar ── */
+.progress-row{margin-bottom:10px}
+.progress-label{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-bottom:4px}
+.progress-bar{height:6px;background:#1e293b;border-radius:3px;overflow:hidden}
+.progress-fill{height:100%;border-radius:3px;transition:width .4s}
+
+/* ── Fact editor ── */
+.fact-row{display:flex;align-items:flex-start;gap:8px;padding:7px 0;border-bottom:1px solid var(--border)}
+.fact-row:last-child{border-bottom:none}
+.fact-key{font-size:12px;color:var(--accent);width:140px;flex-shrink:0;word-break:break-all}
+.fact-val{font-size:12px;color:var(--text);flex:1}
+.fact-val.muted{color:var(--muted);font-style:italic}
+.edit-btn{font-size:10px;padding:2px 8px;background:transparent;border:1px solid var(--border);color:var(--muted);border-radius:4px;cursor:pointer;white-space:nowrap}
+.edit-btn:hover{border-color:var(--accent);color:var(--accent)}
+.del-btn{font-size:10px;padding:2px 6px;background:transparent;border:1px solid #3f1515;color:var(--red);border-radius:4px;cursor:pointer}
+.inline-edit{display:flex;gap:6px;align-items:center;flex:1}
+.inline-edit input{background:#131f35;border:1px solid var(--border);color:var(--text);padding:4px 8px;border-radius:4px;font-size:12px;flex:1}
+.save-btn{font-size:10px;padding:3px 10px;background:var(--accent);color:#0f172a;border:none;border-radius:4px;cursor:pointer;font-weight:600}
+
+/* ── Toggle ── */
+.toggle-row{display:flex;align-items:center;justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--border)}
+.toggle-row:last-child{border-bottom:none}
+.toggle-label{font-size:13px;color:var(--text)}
+.toggle-sub{font-size:11px;color:var(--muted);margin-top:2px}
+.toggle{position:relative;width:40px;height:22px;cursor:pointer}
+.toggle input{opacity:0;width:0;height:0}
+.toggle-track{position:absolute;top:0;left:0;right:0;bottom:0;background:#334155;border-radius:22px;transition:.2s}
+.toggle input:checked+.toggle-track{background:var(--accent)}
+.toggle-thumb{position:absolute;top:3px;left:3px;width:16px;height:16px;background:#fff;border-radius:50%;transition:.2s}
+.toggle input:checked~.toggle-thumb{left:21px}
+
+/* ── Badge ── */
+.badge{display:inline-block;font-size:10px;padding:1px 7px;border-radius:10px;font-weight:600}
+.badge-green{background:#14532d;color:var(--green)}
+.badge-red{background:#4c1010;color:var(--red)}
+.badge-blue{background:#1e3a5f;color:var(--accent)}
+.badge-muted{background:#1e293b;color:var(--muted)}
+
+/* ── Charts ── */
+.bar-chart{display:flex;align-items:flex-end;gap:6px;height:80px;margin-top:8px}
+.bar-col{display:flex;flex-direction:column;align-items:center;gap:3px;flex:1}
+.bar-col .bar{width:100%;border-radius:4px 4px 0 0;transition:height .4s;min-height:2px}
+.bar-col .bar-label{font-size:9px;color:var(--muted);white-space:nowrap}
+
+/* ── Process list ── */
+.proc-row{display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border)}
+.proc-row:last-child{border-bottom:none}
+.proc-name{font-size:13px;font-weight:500}
+.proc-meta{font-size:11px;color:var(--muted)}
+
+/* ── Rec cards ── */
+.rec-card{background:#131f35;border-radius:8px;padding:12px;margin-bottom:8px}
+.rec-card .rec-meta{font-size:10px;color:var(--muted);margin-bottom:4px}
+.rec-card .rec-msg{font-size:13px;color:var(--text);line-height:1.5}
+.rec-card .rec-fb{font-size:10px;margin-top:6px}
+
+/* ── Modal ── */
+.modal-overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:100;align-items:center;justify-content:center}
+.modal-overlay.open{display:flex}
+.modal{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:28px;min-width:360px;max-width:480px}
+.modal h3{margin-bottom:20px}
+.modal-btn{display:block;width:100%;padding:12px;margin-bottom:10px;background:#131f35;border:1px solid var(--border);color:var(--text);border-radius:8px;cursor:pointer;text-align:left;font-size:13px;transition:background .15s}
+.modal-btn:hover{background:var(--hover);border-color:var(--accent)}
+.modal-close{width:100%;padding:10px;background:transparent;border:1px solid var(--border);color:var(--muted);border-radius:8px;cursor:pointer;margin-top:4px}
+.modal-result{margin-top:12px;padding:10px;background:#0a1221;border-radius:8px;font-size:12px;color:var(--green);display:none}
+.modal-error{color:var(--red)}
+
+/* ── Misc ── */
+.section-gap{margin-top:24px}
+.text-muted{color:var(--muted)}
+.text-green{color:var(--green)}
+.text-red{color:var(--red)}
+.text-orange{color:var(--orange)}
+.text-accent{color:var(--accent)}
+.flex{display:flex;gap:8px;align-items:center}
+.spacer{flex:1}
+.danger-btn{padding:8px 16px;background:transparent;border:1px solid #7f1d1d;color:var(--red);border-radius:6px;cursor:pointer;font-size:12px}
+.danger-btn:hover{background:#4c1010}
+.action-btn{padding:8px 16px;background:var(--accent);color:#0f172a;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600}
+.action-btn:hover{background:#93c5fd}
+.pill-row{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.pill{font-size:11px;padding:3px 10px;border-radius:20px;background:#1e293b;color:var(--muted)}
+.unmute-btn{font-size:10px;padding:2px 8px;background:transparent;border:1px solid #14532d;color:var(--green);border-radius:4px;cursor:pointer}
+.loader{color:var(--muted);font-size:12px;padding:20px 0}
+@keyframes spin{to{transform:rotate(360deg)}}
+/* ── Notifications ─────────────────────────── */
+#notif-bell{position:fixed;top:14px;right:18px;font-size:22px;cursor:pointer;z-index:200;user-select:none}
+.notif-badge{position:absolute;top:-4px;right:-6px;background:#ef4444;color:#fff;font-size:10px;font-weight:700;border-radius:99px;padding:1px 5px;min-width:16px;text-align:center}
+.notif-badge.hidden{display:none}
+.notif-panel{position:fixed;top:0;right:0;width:340px;height:100vh;background:#1a1a2e;border-left:1px solid #2d2d4e;z-index:300;display:flex;flex-direction:column;overflow:hidden;box-shadow:-4px 0 24px rgba(0,0,0,0.4)}
+.notif-panel.hidden{display:none}
+.notif-header{display:flex;align-items:center;justify-content:space-between;padding:16px;border-bottom:1px solid #2d2d4e;font-weight:600;font-size:14px}
+#notif-list{flex:1;overflow-y:auto;padding:8px 0}
+.notif-item{padding:12px 16px;border-bottom:1px solid #16213e;cursor:default;transition:background 0.15s}
+.notif-item:hover{background:#16213e}
+.notif-item.unread{border-left:3px solid #6c63ff}
+.notif-item .notif-text{font-size:13px;line-height:1.4;margin-bottom:4px}
+.notif-item .notif-meta{font-size:11px;opacity:0.45;display:flex;gap:8px}
+.notif-topic{text-transform:uppercase;font-size:10px;font-weight:600;letter-spacing:0.05em;padding:1px 6px;border-radius:4px;background:#2d2d4e}
+#toast-container{position:fixed;bottom:24px;right:24px;z-index:400;display:flex;flex-direction:column;gap:8px;align-items:flex-end;pointer-events:none}
+.toast{background:#1e1e3a;border:1px solid #6c63ff;border-radius:10px;padding:12px 16px;max-width:320px;font-size:13px;line-height:1.4;box-shadow:0 4px 20px rgba(0,0,0,0.5);pointer-events:all;animation:slideIn 0.25s ease}
+.toast .toast-topic{font-size:10px;font-weight:700;text-transform:uppercase;opacity:0.5;margin-bottom:4px}
+@keyframes slideIn{from{transform:translateX(120%);opacity:0}to{transform:translateX(0);opacity:1}}
+@keyframes fadeOut{from{opacity:1}to{opacity:0;transform:translateY(8px)}}
+</style>
+</head>
+<body>
+
+<!-- Sidebar -->
+<div id="sidebar">
+  <div class="sidebar-logo"><span>🤖</span> Junior</div>
+  <nav>
+    <a class="nav-link active" data-page="overview"><span class="icon">📊</span> Overview</a>
+    <a class="nav-link" data-page="knowledge"><span class="icon">🧠</span> What Junior Knows</a>
+    <a class="nav-link" data-page="health"><span class="icon">💊</span> Health</a>
+    <a class="nav-link" data-page="music"><span class="icon">🎵</span> Music</a>
+    <a class="nav-link" data-page="livestate"><span class="icon">📱</span> Live State</a>
+    <a class="nav-link" data-page="recommendations"><span class="icon">📋</span> Recommendations</a>
+    <div class="sidebar-divider"></div>
+    <a class="nav-link" data-page="settings"><span class="icon">⚙️</span> Settings</a>
+  </nav>
+  <button class="trigger-btn" id="openTrigger">▶ Trigger Action</button>
+</div>
+
+<!-- Notification Bell -->
+<div id="notif-bell" onclick="toggleNotifPanel()" title="Notifications">
+  🔔<span id="notif-badge" class="notif-badge hidden">0</span>
+</div>
+
+<!-- Notification Panel -->
+<div id="notif-panel" class="notif-panel hidden">
+  <div class="notif-header">
+    <span>Notifications</span>
+    <button onclick="clearNotifications()" style="font-size:11px;opacity:0.6;background:none;border:none;color:inherit;cursor:pointer">Clear all</button>
+    <button onclick="toggleNotifPanel()" style="font-size:16px;background:none;border:none;color:inherit;cursor:pointer">✕</button>
+  </div>
+  <div id="notif-list"></div>
+</div>
+
+<!-- Toast container -->
+<div id="toast-container"></div>
+
+<!-- Main -->
+<div id="main">
+
+  <!-- ── OVERVIEW ── -->
+  <div class="page active" id="page-overview">
+    <h2>Overview</h2>
+    <div class="grid-4" id="status-cards">
+      <div class="status-card"><div class="label">Junior Status</div><div class="value" id="sc-status">—</div><div class="sub" id="sc-uptime"></div></div>
+      <div class="status-card"><div class="label">Last Proactive</div><div class="value" id="sc-proactive">—</div><div class="sub" id="sc-proactive-cat"></div></div>
+      <div class="status-card"><div class="label">Learning Pass</div><div class="value" id="sc-learning">—</div><div class="sub" id="sc-briefing"></div></div>
+      <div class="status-card"><div class="label">Today's Events</div><div class="value" id="sc-events">—</div><div class="sub">logged today</div></div>
+    </div>
+    <div class="card" id="live-now-card">
+      <div class="card-title">Live Now</div>
+      <div class="grid-2" id="live-now-grid">
+        <div id="live-now-left"></div>
+        <div id="live-now-right"></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title flex">Today's Timeline <span class="spacer"></span><span id="timeline-count" class="text-muted" style="font-size:11px"></span></div>
+      <div class="timeline" id="timeline"></div>
+    </div>
+  </div>
+
+  <!-- ── KNOWLEDGE ── -->
+  <div class="page" id="page-knowledge">
+    <h2>What Junior Knows</h2>
+    <div class="grid-2">
+      <div>
+        <div class="card">
+          <div class="card-title">Identity</div>
+          <div id="identity-card"></div>
+        </div>
+        <div id="facts-section"></div>
+      </div>
+      <div>
+        <div class="card">
+          <div class="card-title">Behavioral Model</div>
+          <div id="behavioral-card"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── HEALTH ── -->
+  <div class="page" id="page-health">
+    <h2>Health</h2>
+    <div class="card">
+      <div class="card-title">Live Vitals</div>
+      <div class="vitals-grid" id="vitals-grid"></div>
+    </div>
+    <div class="grid-2 section-gap">
+      <div class="card">
+        <div class="card-title">Sleep (last 7 days)</div>
+        <div class="bar-chart" id="sleep-chart"></div>
+      </div>
+      <div class="card">
+        <div class="card-title">Steps (last 7 days)</div>
+        <div class="bar-chart" id="steps-chart"></div>
+      </div>
+    </div>
+    <div class="card section-gap">
+      <div class="card-title">Heart Rate (7-day readings)</div>
+      <div class="bar-chart" id="hr-chart"></div>
+    </div>
+  </div>
+
+  <!-- ── MUSIC ── -->
+  <div class="page" id="page-music">
+    <h2>Music</h2>
+    <div class="card" id="now-playing-card"></div>
+    <div class="grid-2 section-gap">
+      <div class="card">
+        <div class="card-title">Top Artists</div>
+        <div id="top-artists"></div>
+      </div>
+      <div class="card">
+        <div class="card-title">Genre Breakdown</div>
+        <div id="genre-breakdown"></div>
+      </div>
+    </div>
+    <div class="grid-2 section-gap">
+      <div class="card">
+        <div class="card-title">Stats</div>
+        <div id="music-stats"></div>
+      </div>
+      <div class="card" id="queue-card">
+        <div class="card-title">Queue</div>
+        <div id="queue-content"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── LIVE STATE ── -->
+  <div class="page" id="page-livestate">
+    <h2>Live State</h2>
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title">Current Activity</div>
+        <div id="live-activity"></div>
+      </div>
+      <div class="card">
+        <div class="card-title">iPhone</div>
+        <div id="live-iphone"></div>
+      </div>
+    </div>
+    <div class="card section-gap">
+      <div class="card-title">Processes</div>
+      <div id="processes-list"></div>
+    </div>
+  </div>
+
+  <!-- ── RECOMMENDATIONS ── -->
+  <div class="page" id="page-recommendations">
+    <h2>Recommendations</h2>
+    <div class="grid-2">
+      <div>
+        <div class="card">
+          <div class="card-title flex">Today's Sent <span class="spacer"></span>
+            <button class="action-btn" id="check-now-btn">Check Now</button>
+          </div>
+          <div id="recs-sent"></div>
+        </div>
+        <div class="card section-gap">
+          <div class="card-title">Feedback</div>
+          <div id="recs-feedback"></div>
+        </div>
+      </div>
+      <div>
+        <div class="card">
+          <div class="card-title">Muted Categories</div>
+          <div id="muted-cats"></div>
+        </div>
+        <div class="card section-gap">
+          <div class="card-title">Cooldown Status</div>
+          <div id="cooldown-status"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── SETTINGS ── -->
+  <div class="page" id="page-settings">
+    <h2>Settings &amp; Permissions</h2>
+    <div class="grid-2">
+      <div>
+        <div class="card">
+          <div class="card-title">Permission Toggles</div>
+          <div id="permissions-list"></div>
+        </div>
+      </div>
+      <div>
+        <div class="card">
+          <div class="card-title">Data Sources</div>
+          <div id="data-sources"></div>
+        </div>
+      </div>
+    </div>
+    <div class="card section-gap">
+      <div class="card-title" style="color:var(--red)">Danger Zone</div>
+      <div style="display:flex;gap:12px;flex-wrap:wrap">
+        <button class="danger-btn" data-action="learning_pass">🧠 Force Learning Pass</button>
+        <button class="danger-btn" data-action="weekly_reflection">📊 Force Weekly Reflection</button>
+        <button class="danger-btn" data-action="clear_working">🗑 Clear Working Memory</button>
+        <button class="danger-btn" data-action="clear_recs">🗑 Clear Rec History</button>
+      </div>
+    </div>
+  </div>
+
+</div><!-- /main -->
+
+<!-- Trigger Modal -->
+<div class="modal-overlay" id="trigger-modal">
+  <div class="modal">
+    <h3>▶ Trigger Action</h3>
+    <button class="modal-btn" data-action="morning_briefing">📨 Send Morning Briefing</button>
+    <button class="modal-btn" data-action="learning_pass">🧠 Run Learning Pass Now</button>
+    <button class="modal-btn" data-action="weekly_reflection">📊 Run Weekly Reflection</button>
+    <button class="modal-btn" data-action="music_queue">🎵 Build Music Queue</button>
+    <button class="modal-btn" data-action="recommendation_check">📋 Run Recommendation Check</button>
+    <div class="modal-result" id="modal-result"></div>
+    <button class="modal-done" id="modal-done" style="display:none;width:100%;padding:10px;background:var(--green);color:#0f172a;border:none;border-radius:8px;cursor:pointer;font-weight:600;margin-top:8px">✓ Done</button>
+    <button class="modal-close" id="closeModal">Close</button>
+  </div>
+</div>
+
+<script>
+const API = 'http://localhost:3848'
+
+// ── State ─────────────────────────────────────────────────────────────────────
+let _now = null, _memory = null, _recs = null, _synth = null, _status = null
+
+// ── Navigation ────────────────────────────────────────────────────────────────
+document.querySelectorAll('.nav-link').forEach(a => {
+  a.addEventListener('click', () => navigate(a.dataset.page))
+})
+
+function navigate(page) {
+  document.querySelectorAll('.nav-link').forEach(a => a.classList.toggle('active', a.dataset.page === page))
+  document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + page))
+  loadPage(page)
+}
+
+async function loadPage(page) {
+  if (page === 'overview') await loadOverview()
+  else if (page === 'knowledge') await loadKnowledge()
+  else if (page === 'health') await loadHealth()
+  else if (page === 'music') await loadMusic()
+  else if (page === 'livestate') await loadLiveState()
+  else if (page === 'recommendations') await loadRecommendations()
+  else if (page === 'settings') await loadSettings()
+}
+
+// ── API helpers ───────────────────────────────────────────────────────────────
+async function api(endpoint, opts = {}) {
+  const res = await fetch(API + endpoint, opts)
+  return res.json()
+}
+
+function timeAgo(iso) {
+  if (!iso) return '—'
+  const diff = Date.now() - new Date(iso).getTime()
+  const m = Math.floor(diff / 60000), h = Math.floor(m / 60), d = Math.floor(h / 24)
+  if (d > 0) return `${d}d ago`
+  if (h > 0) return `${h}h ago`
+  if (m > 0) return `${m}m ago`
+  return 'just now'
+}
+
+function fmt(n, unit = '') {
+  if (n == null) return '—'
+  return `${typeof n === 'number' ? Math.round(n * 10) / 10 : n}${unit}`
+}
+
+function formatHour(h) {
+  h = Number(h)
+  if (h === 0 || h === 24) return '12am'
+  if (h === 12) return '12pm'
+  return h < 12 ? `${h}am` : `${h - 12}pm`
+}
+
+function extractFactValue(obj) {
+  if (typeof obj !== 'object' || obj === null) return String(obj ?? '')
+  // New format with explicit value field
+  if (obj.value !== undefined) {
+    const v = obj.value
+    return typeof v === 'object' ? JSON.stringify(v).slice(0, 100) : String(v ?? '')
+  }
+  // Priority key lookup for legacy format
+  const PRIORITY = ['favourite','target_salary','city','full_address','number',
+                    'field_of_study','university','pattern','level','type']
+  for (const k of PRIORITY) {
+    if (obj[k] !== undefined && obj[k] !== null && typeof obj[k] !== 'object')
+      return String(obj[k])
+  }
+  // Fall back: all non-meta scalar values
+  const SKIP = new Set(['source','last_updated','last_updated_at','updated_at'])
+  const meaningful = Object.entries(obj)
+    .filter(([k, v]) => !SKIP.has(k) && typeof v !== 'object' && v !== null && v !== '')
+  if (meaningful.length === 1) return String(meaningful[0][1])
+  if (meaningful.length > 1)   return meaningful.map(([, v]) => v).join(' · ').slice(0, 120)
+  return JSON.stringify(obj).slice(0, 80)
+}
+
+function domainColor(domain) {
+  const map = {music:'domain-music',work:'domain-work',health:'domain-health',
+    location:'domain-location',browser:'domain-browser',mood:'domain-mood',
+    sleep:'domain-sleep',workout:'domain-workout'}
+  return map[domain] || 'domain-default'
+}
+
+function domainIcon(domain) {
+  const map = {music:'🎵',work:'💻',health:'💊',location:'📍',browser:'🌐',
+    mood:'🧠',sleep:'😴',workout:'🏋️',food:'🍔',default:'•'}
+  return map[domain] || map.default
+}
+
+function hrColor(bpm) {
+  if (!bpm) return 'vital-blue'
+  if (bpm < 60)  return 'vital-blue'    // low resting
+  if (bpm < 80)  return 'vital-green'   // normal
+  if (bpm < 100) return 'vital-orange'  // elevated
+  return 'vital-red'                    // high
+}
+
+function hrvColor(hrv, baseline = 56) {
+  if (!hrv) return 'vital-blue'
+  if (hrv > baseline)            return 'vital-green'
+  if (hrv > baseline * 0.7)     return 'vital-orange'
+  return 'vital-red'
+}
+
+function barChart(container, data, color, labelFn) {
+  if (!data || !data.length) { container.innerHTML = '<div class="text-muted" style="font-size:12px">No data</div>'; return }
+  const max = Math.max(...data.map(d => d.value || 0), 1)
+  container.innerHTML = data.map(d => {
+    const pct = Math.round(((d.value || 0) / max) * 100)
+    return `<div class="bar-col">
+      <div class="bar" style="height:${pct}%;background:${color}"></div>
+      <div class="bar-label">${labelFn ? labelFn(d) : (d.label || '')}</div>
+    </div>`
+  }).join('')
+}
+
+// ── OVERVIEW ─────────────────────────────────────────────────────────────────
+async function loadOverview() {
+  await Promise.all([loadStatus(), loadNow()])
+  loadTimeline()
+}
+
+async function loadStatus() {
+  const d = await api('/api/status').catch(() => null)
+  if (!d) return
+  _status = d
+  const online = d.processes?.some(p => p.name === 'junior-bot' && p.status === 'online')
+  document.getElementById('sc-status').innerHTML = `<span class="dot ${online?'green':'red'}"></span>${online?'Online':'Offline'}`
+  document.getElementById('sc-uptime').textContent = `Uptime: ${Math.round(d.uptime/60)}m`
+  document.getElementById('sc-proactive').textContent = timeAgo(d.lastProactive?.lastFired)
+  document.getElementById('sc-proactive-cat').textContent = d.lastProactive?.category ?? ''
+  document.getElementById('sc-learning').textContent = timeAgo(d.lastLearningPass)
+  document.getElementById('sc-briefing').textContent = d.briefingSent ? `Briefing: ${timeAgo(d.briefingSent)}` : 'No briefing today'
+  document.getElementById('sc-events').textContent = fmt(d.todayEventCount)
+}
+
+async function loadNow() {
+  const d = await api('/api/now').catch(() => null)
+  if (!d) return
+  _now = d
+  const s = d.currentState || {}
+  const h = d.health || {}
+  const w = d.weather || {}
+  const ip = d.iphone || {}
+
+  const wo = d.workingOn  // { app, title, minutesAgo }
+  const mn = d.musicNow   // { title, artist, source }
+  const awake = d.awake ?? s.awake
+
+  const workingVal = wo
+    ? `${wo.app}${wo.title ? ` <span class="text-muted" style="font-size:11px">· ${wo.title}</span>` : ''}${wo.minutesAgo != null ? ` <span class="text-muted" style="font-size:11px">(${wo.minutesAgo}m ago)</span>` : ''}`
+    : (s.workingOn ? s.workingOn : '<span class="text-muted">idle</span>')
+
+  const musicVal = mn
+    ? `${mn.title}${mn.artist ? ` — ${mn.artist}` : ''} <span class="badge badge-${mn.source==='iphone'?'blue':'muted'}" style="font-size:9px">${mn.source}</span>`
+    : (s.music ? s.music : '<span class="text-muted">—</span>')
+
+  document.getElementById('live-now-left').innerHTML = `
+    <div class="fact-row"><span class="fact-key">Working on</span><span class="fact-val">${workingVal}</span></div>
+    <div class="fact-row"><span class="fact-key">Music</span><span class="fact-val">${musicVal}</span></div>
+    <div class="fact-row"><span class="fact-key">Location</span><span class="fact-val">${ip.location?.area || s.location?.place || '—'}</span></div>
+    <div class="fact-row"><span class="fact-key">Weather</span><span class="fact-val">${w.temp_C != null ? `${w.temp_C}°C · ${w.weatherDesc||''}` : '—'}</span></div>
+    <div class="fact-row"><span class="fact-key">Awake</span><span class="fact-val">${awake ? '<span class="text-green">Yes</span>' : '<span class="text-muted">Unknown</span>'}</span></div>
+  `
+  const today = h.today || {}
+  const snap  = ip?.healthSnap || {}
+  const hr    = today.avgHR || snap.heartRate || today.restingHR
+  const hrv   = h.latestHRV || snap.hrv
+  document.getElementById('live-now-right').innerHTML = `
+    <div class="fact-row"><span class="fact-key">Heart Rate</span><span class="fact-val ${hrColor(hr)}">${fmt(hr, ' bpm')}</span></div>
+    <div class="fact-row"><span class="fact-key">Steps today</span><span class="fact-val">${fmt(today.steps || snap.steps)}</span></div>
+    <div class="fact-row"><span class="fact-key">HRV</span><span class="fact-val ${hrvColor(hrv)}">${fmt(hrv, ' ms')}</span></div>
+    <div class="fact-row"><span class="fact-key">Blood O₂</span><span class="fact-val">${snap.bloodOxygen != null ? snap.bloodOxygen+'%' : '—'}</span></div>
+    <div class="fact-row"><span class="fact-key">Last sleep</span><span class="fact-val">${h.lastSleep?.durationMinutes ? (h.lastSleep.durationMinutes/60).toFixed(1)+'h' : '—'}</span></div>
+  `
+}
+
+async function loadTimeline() {
+  const d = await api('/api/events?domain=all&days=1').catch(() => null)
+  if (!d) return
+  const events = [...(d.events || [])].reverse().slice(0, 100)
+  document.getElementById('timeline-count').textContent = `${d.count} events`
+  document.getElementById('timeline').innerHTML = events.map(e => {
+    const t = new Date(e.ts)
+    const hh = String(t.getHours()).padStart(2,'0')
+    const mm = String(t.getMinutes()).padStart(2,'0')
+    const desc = e.data ? Object.entries(e.data).slice(0,2).map(([k,v]) => `${k}:${typeof v==='object'?JSON.stringify(v).slice(0,40):String(v).slice(0,40)}`).join(' · ') : e.event
+    return `<div class="event-row">
+      <span class="event-time">${hh}:${mm}</span>
+      <span class="event-pill ${domainColor(e.domain)}">${domainIcon(e.domain)} ${e.domain}</span>
+      <span class="event-desc">${e.event} · ${desc}</span>
+    </div>`
+  }).join('') || '<div class="text-muted loader">No events today</div>'
+}
+
+// ── KNOWLEDGE ────────────────────────────────────────────────────────────────
+async function loadKnowledge() {
+  const d = await api('/api/memory').catch(() => null)
+  if (!d) return
+  _memory = d
+  renderIdentity(d.identity)
+  renderBehavioral(d.behavioral)
+  renderFacts(d.facts, d.working)
+}
+
+function renderIdentity(id) {
+  if (!id) { document.getElementById('identity-card').innerHTML = '<div class="text-muted">No identity loaded</div>'; return }
+  const rows = [
+    ['Name',       id.name],
+    ['Age',        id.age],
+    ['Location',   id.location],
+    ['Stage',      id.stage],
+    ['Goals',      Array.isArray(id.goals?.immediate) ? id.goals.immediate.join(', ') : (id.goals || null)],
+    ['Work style', id.workStyle?.pattern],
+    ['Strengths',  Array.isArray(id.workStyle?.strengths) ? id.workStyle.strengths.join(', ') : null],
+  ].filter(([, v]) => v != null && v !== '')
+  document.getElementById('identity-card').innerHTML = rows.map(([k, v]) =>
+    `<div class="fact-row"><span class="fact-key">${k}</span><span class="fact-val">${v}</span></div>`
+  ).join('')
+}
+
+function renderBehavioral(m) {
+  if (!m) { document.getElementById('behavioral-card').innerHTML = '<div class="text-muted">No model yet</div>'; return }
+  const w = m.work||{}, s = m.sleep||{}, h = m.health||{}, mu = m.music||{}
+  const na = v => (v != null && v !== '' ? v : null)
+  const sections = [
+    ['Sleep', [
+      ['Wake time',    na(s.typicalWakeTime)  ?? 'learning...'],
+      ['Sleep time',   na(s.typicalSleepTime) ?? 'learning...'],
+      ['Avg duration', s.avgDurationMinutes   ? Math.round(s.avgDurationMinutes/60)+'h' : 'learning...'],
+    ]],
+    ['Work', [
+      ['Peak hours',   w.peakFocusHours?.length ? w.peakFocusHours.map(formatHour).join(', ') : 'learning...'],
+      ['Start–End',    w.typicalStartTime && w.typicalEndTime ? `${w.typicalStartTime}–${w.typicalEndTime}` : '?'],
+      ['Avg session',  w.avgSessionLengthMinutes ? w.avgSessionLengthMinutes+'min' : (w.avgDailyFocusMinutes ? w.avgDailyFocusMinutes+'min' : '?')],
+      ['Top apps',     w.productiveApps?.slice(0,3).join(', ') || 'learning...'],
+    ]],
+    ['Health', [
+      ['Avg resting HR', h.avgRestingHR ? h.avgRestingHR+' bpm' : '—'],
+      ['Avg HRV',       h.avgHRV       ? h.avgHRV+' ms'        : '—'],
+      ['Avg steps',     h.avgDailySteps ? h.avgDailySteps.toLocaleString()+'/day' : '—'],
+      ['Workouts/wk',   h.workoutFrequencyPerWeek ?? '—'],
+    ]],
+    ['Music', [
+      ['Top languages', mu.topLanguages?.length ? mu.topLanguages.join(', ') : '—'],
+      ['Top artists',   mu.topArtists?.slice(0,3).join(', ') || '—'],
+      ['Peak hour',     mu.peakListeningHour != null ? formatHour(mu.peakListeningHour) : '—'],
+      ['Work genre',    mu.workGenre && mu.workGenre !== '_untagged' ? mu.workGenre : 'learning...'],
+    ]],
+  ]
+
+  let html = ''
+  if (m.currentPhase) {
+    html += `<div class="card" style="margin-bottom:12px;background:#131f35">
+      <div class="card-title">Current Phase</div>
+      <div style="font-size:15px;font-weight:600;color:var(--accent)">${m.currentPhase}</div>
+    </div>`
+  }
+  for (const [title, rows] of sections) {
+    html += `<div style="margin-bottom:14px"><div class="card-title">${title}</div>`
+    html += rows.map(([k,v]) =>
+      `<div class="fact-row">
+        <span class="fact-key">${k}</span>
+        <span class="fact-val">${v}</span>
+        <button class="edit-btn" onclick="editBehavioral('${k}','${v}')">Edit</button>
+      </div>`
+    ).join('')
+    html += '</div>'
+  }
+  document.getElementById('behavioral-card').innerHTML = html || '<div class="text-muted">No behavioral data yet</div>'
+}
+
+function renderFacts(facts, working) {
+  const section = document.getElementById('facts-section')
+  if (!facts) { section.innerHTML = ''; return }
+  let html = ''
+
+  // Working memory
+  if (working) {
+    html += `<div class="card"><div class="card-title">Working Memory</div>`
+    const wRows = [
+      ['Focus', working.currentFocus], ['Mood signal', working.todayMoodSignal],
+      ['Active context', working.activeContext],
+      ['Pending', working.pendingFollowUps?.join(', ')],
+    ].filter(([,v]) => v)
+    html += wRows.map(([k,v]) =>
+      `<div class="fact-row"><span class="fact-key">${k}</span><span class="fact-val">${v}</span></div>`
+    ).join('') || '<div class="text-muted" style="font-size:12px">Empty</div>'
+    html += '</div>'
+  }
+
+  // Fact files
+  for (const [file, data] of Object.entries(facts)) {
+    const entries = Object.entries(data)
+    if (!entries.length) continue
+    html += `<div class="card" style="margin-top:12px"><div class="card-title">${file}</div>`
+    html += entries.map(([key, entry]) => {
+      const display = extractFactValue(entry)
+      const escaped = display.replace(/'/g, "\\'").replace(/"/g, '&quot;')
+      return `<div class="fact-row" id="fact-${file}-${key}">
+        <span class="fact-key">${key}</span>
+        <span class="fact-val">${display || '<span class="muted">empty</span>'}</span>
+        <button class="edit-btn" onclick="startEditFact('${file}','${key}','${escaped}')">Edit</button>
+      </div>`
+    }).join('')
+    html += '</div>'
+  }
+  section.innerHTML = html
+}
+
+function startEditFact(file, key, current) {
+  const row = document.getElementById(`fact-${file}-${key}`)
+  if (!row) return
+  row.innerHTML = `<span class="fact-key">${key}</span>
+    <div class="inline-edit">
+      <input id="ei-${file}-${key}" value="${current}">
+      <button class="save-btn" onclick="saveFact('${file}','${key}')">Save</button>
+      <button class="edit-btn" onclick="loadKnowledge()">Cancel</button>
+    </div>`
+}
+
+async function saveFact(file, key) {
+  const inp = document.getElementById(`ei-${file}-${key}`)
+  if (!inp) return
+  const value = inp.value.trim()
+  const r = await api('/api/memory/update', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ file, key, value })
+  }).catch(() => null)
+  if (r?.success) loadKnowledge()
+  else alert(r?.message || 'Update failed')
+}
+
+function editBehavioral(label, current) {
+  const dotPath = labelToDotPath(label)
+  if (!dotPath) return
+  const val = prompt(`Edit ${label}:`, current)
+  if (val === null) return
+  api('/api/behavioral/update', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ path: dotPath, value: val })
+  }).then(() => loadKnowledge())
+}
+
+function labelToDotPath(label) {
+  const map = {
+    'Wake time':'sleep.typicalWakeTime','Sleep time':'sleep.typicalSleepTime',
+    'Peak hours':'work.peakFocusHours','Top artists':'music.topArtists',
+    'Peak hour':'music.peakListeningHour','Morning':'music.morningGenre',
+    'Night':'music.nightGenre','Current Phase':'currentPhase',
+  }
+  return map[label] || null
+}
+
+// ── HEALTH ───────────────────────────────────────────────────────────────────
+async function loadHealth() {
+  const [nowData, synthData] = await Promise.all([
+    api('/api/now').catch(() => null),
+    api('/api/synthesis').catch(() => null),
+  ])
+
+  const h = nowData?.health || {}
+  const ip = nowData?.iphone || {}
+  const snap = ip?.healthSnap || {}
+  const today = h.today || {}
+
+  const hr = today.avgHR || snap.heartRate
+  const resting = today.restingHR || snap.restingHR
+  const hrv = h.latestHRV || snap.hrv
+  const sev = h.sevenDay || {}
+  const lastW = h.lastWorkout
+  const isFallback = h._source === 'event_store'
+  const fallbackDate = h._sourceDate
+
+  // Show fallback badge if data is from event store (not live)
+  const vitalsHeader = document.getElementById('vitals-grid')?.previousElementSibling
+  if (vitalsHeader && isFallback && fallbackDate) {
+    const label = fallbackDate === new Date().toISOString().split('T')[0] ? 'today (cached)' : 'from ' + fallbackDate
+    vitalsHeader.innerHTML = `Vitals <span style="font-size:11px;font-weight:400;color:var(--muted);margin-left:6px">${label}</span>`
+  }
+
+  document.getElementById('vitals-grid').innerHTML = [
+    ['Heart Rate', hr, hrColor(hr), 'bpm'],
+    ['Resting HR', resting, hrColor(resting), 'bpm'],
+    ['HRV', hrv, hrvColor(hrv), 'ms'],
+    ['Steps', today.steps, 'vital-blue', ''],
+    ['Blood O₂', snap.bloodOxygen, snap.bloodOxygen > 97 ? 'vital-green' : 'vital-orange', '%'],
+    ['Last workout', lastW ? `${Math.floor((Date.now()-new Date(lastW.start))/86400000)}d ago` : null, 'vital-blue', ''],
+    ['Avg steps/day', sev.avgSteps, 'vital-blue', ''],
+  ].map(([label, val, cls, unit]) =>
+    `<div class="vital-box">
+      <div class="vlabel">${label}</div>
+      <div class="vnum ${cls}">${val != null ? Math.round(val*10)/10 + unit : '—'}</div>
+    </div>`
+  ).join('')
+
+  // Charts from recent daily summaries
+  const days = synthData?.recentDays || []
+  const dayLabels = days.map(d => d.date?.slice(5) || '')
+
+  barChart(
+    document.getElementById('sleep-chart'),
+    days.map((d, i) => ({ value: d.health?.lastSleep?.durationMinutes ? d.health.lastSleep.durationMinutes/60 : 0, label: dayLabels[i] })),
+    'var(--accent)',
+    d => d.label
+  )
+  barChart(
+    document.getElementById('steps-chart'),
+    days.map((d, i) => ({ value: d.health?.steps || 0, label: dayLabels[i] })),
+    'var(--green)',
+    d => d.label
+  )
+  barChart(
+    document.getElementById('hr-chart'),
+    days.map((d, i) => ({ value: d.health?.avgHR || 0, label: dayLabels[i] })),
+    'var(--orange)',
+    d => d.label
+  )
+}
+
+// ── MUSIC ────────────────────────────────────────────────────────────────────
+async function loadMusic() {
+  const [nowData, memData, musicData] = await Promise.all([
+    api('/api/now').catch(() => null),
+    api('/api/memory').catch(() => null),
+    api('/api/music').catch(() => null),
+  ])
+
+  const s  = nowData?.currentState || {}
+  const mn = nowData?.musicNow
+  const bm = memData?.behavioral?.music || {}
+
+  // Now Playing — uses musicNow (iCloud → event store → registry)
+  const npCard = document.getElementById('now-playing-card')
+  if (mn) {
+    const srcBadge = mn.source === 'iphone' ? 'badge-blue' : mn.source === 'apple_music' ? 'badge-muted' : 'badge-muted'
+    npCard.innerHTML = `<div class="card-title">🎵 Now Playing</div>
+      <div style="font-size:18px;font-weight:700;color:var(--text);margin-bottom:4px">${mn.title}</div>
+      ${mn.artist ? `<div style="color:var(--muted);font-size:13px;margin-bottom:8px">${mn.artist}</div>` : ''}
+      <span class="badge ${srcBadge}">${mn.source}</span>`
+  } else {
+    npCard.innerHTML = `<div class="card-title">Now Playing</div><div class="text-muted">Nothing detected recently</div>`
+  }
+
+  // Top artists from behavioral model
+  const artists = bm.topArtists || []
+  document.getElementById('top-artists').innerHTML = artists.length
+    ? artists.slice(0, 10).map((a, i) =>
+        `<div class="fact-row"><span class="fact-key" style="width:24px;color:var(--muted)">${i+1}</span><span class="fact-val">${a}</span></div>`
+      ).join('')
+    : '<div class="text-muted">No data yet</div>'
+
+  // Genre breakdown from mood_index (excludes _untagged)
+  const genreEl = document.getElementById('genre-breakdown')
+  const moods = musicData?.moods || {}
+  const taggedSongs   = musicData?.taggedSongs  || 0
+  const untaggedSongs = musicData?.untaggedSongs || 0
+  const totalSongs    = musicData?.totalSongs    || 0
+
+  if (taggedSongs === 0 && untaggedSongs > 0) {
+    genreEl.innerHTML = `<div class="text-muted" style="font-size:12px">Enriching… ${untaggedSongs}/${totalSongs} songs untagged</div>`
+  } else if (!Object.keys(moods).length) {
+    genreEl.innerHTML = '<div class="text-muted">No genre data</div>'
+  } else {
+    const sorted = Object.entries(moods).sort((a, b) => b[1] - a[1])
+    const total  = taggedSongs || 1
+    genreEl.innerHTML = sorted.map(([g, c]) => `
+      <div class="progress-row">
+        <div class="progress-label"><span>${g}</span><span>${Math.round(c / total * 100)}% <span class="text-muted">(${c})</span></span></div>
+        <div class="progress-bar"><div class="progress-fill" style="width:${Math.round(c / total * 100)}%;background:var(--purple)"></div></div>
+      </div>`).join('')
+  }
+
+  // Stats
+  const filterUntagged = v => (v && v !== '_untagged') ? v : null
+  document.getElementById('music-stats').innerHTML = [
+    ['Peak hour',       bm.peakListeningHour != null ? formatHour(bm.peakListeningHour) : null],
+    ['Morning genre',   filterUntagged(bm.morningGenre)],
+    ['Afternoon genre', filterUntagged(bm.afternoonGenre)],
+    ['Evening genre',   filterUntagged(bm.eveningGenre)],
+    ['Night genre',     filterUntagged(bm.nightGenre)],
+    ['Work genre',      filterUntagged(bm.workSessionGenre)],
+    ['Total songs',     totalSongs || null],
+    ['Tagged',          taggedSongs ? `${taggedSongs} / ${totalSongs}` : null],
+  ].filter(([, v]) => v != null).map(([k, v]) =>
+    `<div class="fact-row"><span class="fact-key">${k}</span><span class="fact-val">${v}</span></div>`
+  ).join('') || '<div class="text-muted">No stats</div>'
+
+  // Queue
+  document.getElementById('queue-content').innerHTML =
+    `<button class="action-btn" onclick="triggerAction('music_queue')">🎵 Build Queue</button>`
+}
+
+// ── LIVE STATE ───────────────────────────────────────────────────────────────
+async function loadLiveState() {
+  const [nowData, statusData] = await Promise.all([
+    api('/api/now').catch(() => null),
+    api('/api/status').catch(() => null),
+  ])
+
+  const s  = nowData?.currentState || {}
+  const ip = nowData?.iphone || {}
+  const wo = nowData?.workingOn
+  const mn = nowData?.musicNow
+  const awakeLS = nowData?.awake ?? s.awake
+
+  const woVal = wo ? `${wo.app}${wo.title ? ' · '+wo.title : ''}${wo.minutesAgo != null ? ' ('+wo.minutesAgo+'m ago)' : ''}` : (s.workingOn || null)
+  const muVal = mn ? `${mn.title}${mn.artist ? ' — '+mn.artist : ''} [${mn.source}]` : (s.music || null)
+
+  document.getElementById('live-activity').innerHTML = [
+    ['Working on',    woVal],
+    ['Music',         muVal],
+    ['Awake',         awakeLS ? '<span class="text-green">Yes</span>' : '<span class="text-muted">Unknown</span>'],
+    ['iPhone context', s.iphoneContext?.event],
+  ].map(([k,v]) =>
+    `<div class="fact-row"><span class="fact-key">${k}</span><span class="fact-val">${v||'<span class="text-muted">—</span>'}</span></div>`
+  ).join('')
+
+  document.getElementById('live-iphone').innerHTML = [
+    ['Location', ip.location?.area || '—'],
+    ['Battery', ip.location?.battery != null ? ip.location.battery+'%' : '—'],
+    ['Charging', ip.location?.charging ? 'Yes' : 'No'],
+    ['Age', ip.ageMinutes != null ? ip.ageMinutes+'min ago' : '—'],
+    ['Stale', ip.stale ? '<span class="text-orange">Yes</span>' : '<span class="text-green">No</span>'],
+  ].map(([k,v]) =>
+    `<div class="fact-row"><span class="fact-key">${k}</span><span class="fact-val">${v}</span></div>`
+  ).join('')
+
+  const procs = statusData?.processes || []
+  document.getElementById('processes-list').innerHTML = procs.length
+    ? procs.map(p => {
+        const online = p.status === 'online'
+        const mem = p.memory ? `${Math.round(p.memory/1024/1024)}MB` : ''
+        const cpu = p.cpu != null ? `CPU:${p.cpu}%` : ''
+        return `<div class="proc-row">
+          <div><div class="proc-name"><span class="dot ${online?'green':'red'}"></span>${p.name}</div><div class="proc-meta">${[mem, cpu, p.restarts?`↺${p.restarts}`:null].filter(Boolean).join(' · ')}</div></div>
+          <span class="badge ${online?'badge-green':'badge-red'}">${p.status}</span>
+        </div>`
+      }).join('')
+    : '<div class="text-muted">pm2 not accessible</div>'
+}
+
+// ── RECOMMENDATIONS ───────────────────────────────────────────────────────────
+async function loadRecommendations() {
+  const d = await api('/api/recommendations').catch(() => null)
+  if (!d) return
+  _recs = d
+
+  // Sent today
+  const sent = d.sent || []
+  document.getElementById('recs-sent').innerHTML = sent.length
+    ? sent.slice().reverse().map(e => {
+        const t = new Date(e.ts)
+        return `<div class="rec-card">
+          <div class="rec-meta">${String(t.getHours()).padStart(2,'0')}:${String(t.getMinutes()).padStart(2,'0')} · ${e.data?.category||''} · ${e.data?.priority||''}</div>
+          <div class="rec-msg">${e.data?.message || e.event}</div>
+          <div class="rec-fb text-muted">trigger: ${e.data?.trigger||'—'}</div>
+        </div>`
+      }).join('')
+    : '<div class="text-muted">No recommendations sent today</div>'
+
+  // Feedback
+  const fb = d.feedback || []
+  document.getElementById('recs-feedback').innerHTML = fb.length
+    ? fb.slice().reverse().map(e => {
+        const col = e.data?.response === 'done' ? 'text-green' : e.data?.response === 'irrelevant' ? 'text-red' : 'text-orange'
+        return `<div class="fact-row">
+          <span class="fact-key">${e.data?.category||'—'}</span>
+          <span class="fact-val ${col}">${e.data?.response||'—'}</span>
+        </div>`
+      }).join('')
+    : '<div class="text-muted">No feedback today</div>'
+
+  // Muted
+  const ignored = d.ignored || []
+  document.getElementById('muted-cats').innerHTML = ignored.length
+    ? ignored.map(cat =>
+        `<div class="fact-row"><span class="fact-key">${cat}</span>
+        <button class="unmute-btn" onclick="unmute('${cat}')">Unmute</button></div>`
+      ).join('')
+    : '<div class="text-muted" style="font-size:12px">No muted categories</div>'
+
+  // Cooldown status
+  const fired = d.fired || {}
+  const COOLDOWNS = {hydration:90,focus:120,workout:360,sleep:180,music:60,energy:180,health:60,life:120,recovery:180}
+  document.getElementById('cooldown-status').innerHTML = Object.entries(fired).map(([cat, v]) => {
+    if (!v.lastFired) return ''
+    const cd = COOLDOWNS[cat] || 120
+    const elapsed = (Date.now() - new Date(v.lastFired)) / 60000
+    const remaining = cd - elapsed
+    const ready = remaining <= 0
+    return `<div class="fact-row">
+      <span class="fact-key">${cat}</span>
+      <span class="fact-val">${ready ? '<span class="text-green">Ready</span>' : `<span class="text-orange">${Math.ceil(remaining)}min</span>`}</span>
+      <span class="text-muted" style="font-size:11px">${timeAgo(v.lastFired)}</span>
+    </div>`
+  }).join('') || '<div class="text-muted">No history</div>'
+
+  document.getElementById('check-now-btn').onclick = async () => {
+    await triggerAction('recommendation_check')
+    loadRecommendations()
+  }
+}
+
+async function unmute(category) {
+  // Remove from ignoredCategories by updating behavioral model
+  const d = await api('/api/memory').catch(() => null)
+  if (!d) return
+  const ignored = (d.behavioral?.suggestions?.ignoredCategories || []).filter(c => c !== category)
+  await api('/api/behavioral/update', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ path: 'suggestions.ignoredCategories', value: ignored })
+  })
+  loadRecommendations()
+}
+
+// ── SETTINGS ─────────────────────────────────────────────────────────────────
+async function loadSettings() {
+  const [recsData, nowData] = await Promise.all([
+    api('/api/recommendations').catch(() => null),
+    api('/api/now').catch(() => null),
+  ])
+  const perms = recsData?.permissions || {}
+  const PERM_LABELS = {
+    morningBriefing:  ['Morning Briefing', 'Daily 8am LLM briefing'],
+    proactiveRecs:    ['Proactive Recommendations', 'All automated checks'],
+    musicQueue:       ['Music Queue Builder', 'Auto-build queue while listening'],
+    healthChecks:     ['Health Checks', 'HRV and resting HR alerts'],
+    focusChecks:      ['Focus Session Checks', 'Peak hour and long session nudges'],
+    workoutChecks:    ['Workout Suggestions', 'Days-since and weather-based'],
+    sleepChecks:      ['Sleep Signal', 'Late-night and short-sleep alerts'],
+    hydrationChecks:  ['Hydration Reminders', 'Hot weather and post-workout'],
+  }
+  document.getElementById('permissions-list').innerHTML = Object.entries(PERM_LABELS).map(([key, [label, sub]]) => {
+    const checked = perms[key] !== false
+    return `<div class="toggle-row">
+      <div><div class="toggle-label">${label}</div><div class="toggle-sub">${sub}</div></div>
+      <label class="toggle">
+        <input type="checkbox" ${checked?'checked':''} onchange="togglePerm('${key}',this.checked)">
+        <div class="toggle-track"></div>
+        <div class="toggle-thumb"></div>
+      </label>
+    </div>`
+  }).join('')
+
+  // Data sources
+  const ip = nowData?.iphone || {}
+  const w = nowData?.weather || {}
+  const status = recsData ? await api('/api/status').catch(()=>null) : null
+  const procs = status?.processes || []
+  const procOnline = (name) => procs.find(p=>p.name===name)?.status === 'online'
+
+  // Music observer status from last music event (not pm2 — observer is bundled in junior-observer)
+  const lastMusicTs  = status?.musicObserverLastEvent
+  const lastMusicMin = lastMusicTs ? Math.round((Date.now() - new Date(lastMusicTs)) / 60000) : null
+  const musicObsColor = lastMusicMin == null ? 'red' : lastMusicMin < 60 ? 'green' : lastMusicMin < 180 ? 'orange' : 'red'
+  const musicObsLabel = lastMusicMin == null ? 'No recent activity'
+    : lastMusicMin < 60  ? `Active · ${lastMusicMin}m ago`
+    : lastMusicMin < 180 ? `Idle · ${Math.round(lastMusicMin/60)}h ago`
+    : `No activity · ${Math.round(lastMusicMin/60)}h ago`
+
+  document.getElementById('data-sources').innerHTML = [
+    ['Mac Activity (ax_helper)', procOnline('junior-ax') ? 'green' : 'red', procOnline('junior-ax') ? 'Running' : 'Stopped'],
+    ['Music Observer',    musicObsColor, musicObsLabel],
+    ['Chat Observer', procOnline('junior-chat-observer') ? 'green' : 'red', procOnline('junior-chat-observer') ? 'Running' : 'Stopped'],
+    ['iPhone Log', ip.ageMinutes != null ? (ip.stale?'orange':'green') : 'red', ip.ageMinutes != null ? `${ip.ageMinutes}min ago` : 'No data'],
+    ['Weather Cache', w.fetchedAt ? 'green' : 'red', w.fetchedAt ? timeAgo(w.fetchedAt) : 'No data'],
+    ['Webhook', procOnline('junior-webhook') ? 'green' : 'red', procOnline('junior-webhook') ? 'Running' : 'Stopped'],
+  ].map(([name, color, status]) =>
+    `<div class="proc-row">
+      <div class="proc-name"><span class="dot ${color}"></span>${name}</div>
+      <span class="badge badge-${color==='green'?'green':color==='orange'?'blue':'red'}">${status}</span>
+    </div>`
+  ).join('')
+
+  // Danger zone buttons
+  document.querySelectorAll('.danger-btn[data-action]').forEach(btn => {
+    btn.onclick = () => triggerAction(btn.dataset.action)
+  })
+}
+
+async function togglePerm(permission, enabled) {
+  await api('/api/permissions/toggle', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ permission, enabled })
+  }).catch(() => null)
+}
+
+// ── Trigger Action Modal ──────────────────────────────────────────────────────
+const ACTION_RESULT_MSG = {
+  morning_briefing:     r => r?.result ? 'Briefing sent to Telegram ✓' : 'Already sent today',
+  learning_pass:        r => {
+    if (!r?.result || typeof r.result === 'string') return r?.result || 'Learning pass complete'
+    return `Model updated — quality: ${r.result.dataQuality?.daysOfFocusData ?? '?'}d focus data`
+  },
+  weekly_reflection:    () => 'Weekly reflection saved',
+  music_queue:          r => {
+    const songs = r?.result?.tracks ?? r?.result?.songs
+    return Array.isArray(songs) && songs.length
+      ? `Queue built: ${songs.slice(0,3).map(s => s.song ?? s.title).filter(Boolean).join(', ')}`
+      : 'Queue built'
+  },
+  recommendation_check: r => r?.result
+    ? `Sent: ${r.result.category} — ${(r.result.message || '').slice(0, 70)}`
+    : 'No recommendations ready',
+  clear_working:        () => 'Working memory cleared',
+  clear_recs:           () => 'Recommendation history cleared',
+}
+
+function openModal() {
+  const res = document.getElementById('modal-result')
+  const done = document.getElementById('modal-done')
+  res.style.display = 'none'
+  done.style.display = 'none'
+  document.getElementById('trigger-modal').classList.add('open')
+}
+
+document.getElementById('openTrigger').onclick = openModal
+document.getElementById('closeModal').onclick = () => {
+  document.getElementById('trigger-modal').classList.remove('open')
+}
+document.getElementById('modal-done').onclick = () => {
+  document.getElementById('trigger-modal').classList.remove('open')
+}
+document.getElementById('trigger-modal').addEventListener('click', e => {
+  if (e.target === document.getElementById('trigger-modal'))
+    document.getElementById('trigger-modal').classList.remove('open')
+})
+
+document.querySelectorAll('.modal-btn[data-action]').forEach(btn => {
+  btn.onclick = async () => {
+    const res  = document.getElementById('modal-result')
+    const done = document.getElementById('modal-done')
+    res.className = 'modal-result'
+    res.style.display = 'block'
+    done.style.display = 'none'
+    res.innerHTML = '<span style="animation:spin 1s linear infinite;display:inline-block">⟳</span> Running...'
+    const r = await triggerAction(btn.dataset.action)
+    if (r?.success) {
+      res.className = 'modal-result'
+      const summary = r.result?.summary ?? (typeof r.result === 'string' ? r.result.slice(0, 120) : 'Done')
+      const details = r.result?.details
+      res.innerHTML = `✓ ${summary}` + (details ? `<div style="margin-top:6px;color:var(--muted);font-size:11px;white-space:pre-wrap;line-height:1.5">${details}</div>` : '')
+      done.style.display = 'block'
+    } else {
+      res.className = 'modal-result modal-error'
+      res.textContent = '✗ ' + (r?.message || 'Error')
+    }
+  }
+})
+
+async function triggerAction(action) {
+  return api('/api/trigger', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ action })
+  }).catch(err => ({ success: false, message: err.message }))
+}
+
+// ── Notifications ────────────────────────────────────────────────────────────
+
+let _notifUnread = 0
+let _notifOpen = false
+
+function toggleNotifPanel() {
+  _notifOpen = !_notifOpen
+  document.getElementById('notif-panel').classList.toggle('hidden', !_notifOpen)
+  if (_notifOpen) {
+    _notifUnread = 0
+    updateBadge()
+    loadNotifHistory()
+  }
+}
+
+function updateBadge() {
+  const badge = document.getElementById('notif-badge')
+  if (_notifUnread > 0) {
+    badge.textContent = _notifUnread > 9 ? '9+' : _notifUnread
+    badge.classList.remove('hidden')
+  } else {
+    badge.classList.add('hidden')
+  }
+}
+
+function topicColor(topic) {
+  const map = {health:'#f87171',music:'#a78bfa',focus:'#60a5fa',hydration:'#34d399',
+    workout:'#fb923c',sleep:'#818cf8',energy:'#fbbf24',social:'#f472b6',general:'#6c63ff'}
+  return map[topic] ?? '#6c63ff'
+}
+
+function renderNotifItem(n) {
+  const ago = timeAgo(n.ts)
+  const color = topicColor(n.topic)
+  return `<div class="notif-item ${n.read===false?'unread':''}">
+    <div class="notif-text">${escHtml(n.text)}</div>
+    <div class="notif-meta">
+      <span class="notif-topic" style="color:${color}">${n.topic}</span>
+      <span>${ago}</span>
+    </div>
+  </div>`
+}
+
+function escHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+}
+
+async function loadNotifHistory() {
+  try {
+    const r = await fetch('/api/notifications?limit=50')
+    const { notifications } = await r.json()
+    const el = document.getElementById('notif-list')
+    if (!notifications.length) { el.innerHTML = '<div style="padding:24px;text-align:center;opacity:0.4;font-size:13px">No notifications yet</div>'; return }
+    el.innerHTML = notifications.map(renderNotifItem).join('')
+  } catch {}
+}
+
+function showToast(n) {
+  const el = document.createElement('div')
+  el.className = 'toast'
+  el.innerHTML = `<div class="toast-topic" style="color:${topicColor(n.topic)}">${n.topic}</div>${escHtml(n.text)}`
+  el.onclick = () => el.remove()
+  document.getElementById('toast-container').appendChild(el)
+  setTimeout(() => {
+    el.style.animation = 'fadeOut 0.3s ease forwards'
+    setTimeout(() => el.remove(), 300)
+  }, 6000)
+}
+
+function clearNotifications() {
+  document.getElementById('notif-list').innerHTML = '<div style="padding:24px;text-align:center;opacity:0.4;font-size:13px">Cleared</div>'
+}
+
+function connectNotifStream() {
+  const es = new EventSource('/api/notifications/stream')
+  es.onmessage = (e) => {
+    try {
+      const n = JSON.parse(e.data)
+      if (n.type === 'connected') return
+      showToast(n)
+      if (!_notifOpen) { _notifUnread++; updateBadge() }
+      else {
+        const el = document.getElementById('notif-list')
+        el.insertAdjacentHTML('afterbegin', renderNotifItem(n))
+      }
+    } catch {}
+  }
+  es.onerror = () => setTimeout(connectNotifStream, 5000)
+}
+
+connectNotifStream()
+
+// ── Auto-refresh ──────────────────────────────────────────────────────────────
+setInterval(async () => {
+  const activePage = document.querySelector('.page.active')?.id
+  if (activePage === 'page-overview') {
+    await loadStatus()
+    await loadNow()
+  } else if (activePage === 'page-livestate') {
+    await loadLiveState()
+  } else if (activePage === 'page-health') {
+    await loadHealth()
+  }
+}, 30000)
+
+setInterval(async () => {
+  const activePage = document.querySelector('.page.active')?.id
+  if (activePage === 'page-overview') loadTimeline()
+}, 60000)
+
+// ── Init ──────────────────────────────────────────────────────────────────────
+loadOverview()
+</script>
+</body>
+</html>

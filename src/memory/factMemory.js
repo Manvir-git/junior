@@ -1,0 +1,190 @@
+import fs from 'fs'
+import path from 'path'
+import { homedir } from 'os'
+import { writeJsonAtomic } from '../utils/atomicWrite.js'
+
+const FACTS_DIR  = path.join(homedir(), '.junior', 'memory', 'facts')
+const INDEX_FILE = path.join(FACTS_DIR, 'index.json')
+const CORE_FILE  = path.join(homedir(), '.junior', 'memory', 'core.json')
+
+// How many days a fact lives before expiring
+export const DEFAULT_TTL = {
+  schedule:    7,
+  behaviour:  60,
+  goals:      90,
+  preferences: 180,
+  personal:   365,
+  people:     365,
+}
+
+const ACTION_KEYS = new Set([
+  'action', 'reminder', 'reminder_at', 'reminder_time',
+  'check_emails', 'time_and_date', 'send_message',
+])
+
+const ACTION_VALUE_RX = /\b(tomorrow|tonight|9am|remind me|open |play |send |search )/i
+
+function addDays(date, days) {
+  const d = new Date(date)
+  d.setDate(d.getDate() + days)
+  return d
+}
+
+// One canonical spelling for keys everywhere — the live store collected "favourite_test_fruit",
+// "manvir.favourite_test_fruit" AND a "favorite_test_fruit" miss for the SAME fact (2026-07-05).
+// Rules: lowercase, separators→underscore, strip self-prefixes (manvir./my_), British spelling.
+export function canonKey(key) {
+  return String(key || '').toLowerCase().trim()
+    .replace(/[\s.\-]+/g, '_')
+    .replace(/^(manvir|me|my|self|user)_+/, '')
+    .replace(/favorite/g, 'favourite')
+    .replace(/color/g, 'colour')
+    .replace(/_+/g, '_').replace(/^_|_$/g, '')
+}
+
+// Same fact, differently worded key → find it. Exact canon match first, then WORD-SUBSET:
+// {favourite,fruit} ⊆ {favourite,test,fruit} merges, but favourite_punjabi_song vs
+// favourite_english_song does NOT (differing distinctive words must never merge).
+export function fuzzyMatchKey(existingKeys, newKey) {
+  const n = canonKey(newKey)
+  const nWords = new Set(n.split('_').filter(w => w.length > 2))
+  let best = null
+  for (const k of existingKeys) {
+    const e = canonKey(k)
+    if (e === n) return k
+    const eWords = new Set(e.split('_').filter(w => w.length > 2))
+    if (!nWords.size || !eWords.size) continue
+    const subset = [...nWords].every(w => eWords.has(w)) || [...eWords].every(w => nWords.has(w))
+    if (subset && (!best || Math.abs(e.length - n.length) < Math.abs(canonKey(best).length - n.length))) best = k
+  }
+  return best
+}
+
+function readIndex() {
+  try { return JSON.parse(fs.readFileSync(INDEX_FILE, 'utf8')) } catch { return {} }
+}
+
+function resolveFilePath(category) {
+  const index = readIndex()
+  if (index[category]) {
+    // Handle legacy paths (src/memory/*) and new bare filenames equally
+    return path.join(FACTS_DIR, path.basename(index[category].file))
+  }
+  // Auto-create category in index using bare filename
+  index[category] = {
+    description: `Auto-created category for ${category}`,
+    file: `${category}.json`,
+  }
+  fs.mkdirSync(FACTS_DIR, { recursive: true })
+  writeFactFile(INDEX_FILE, index)
+  return path.join(FACTS_DIR, `${category}.json`)
+}
+
+function readFactFile(filePath) {
+  try { return JSON.parse(fs.readFileSync(filePath, 'utf8')) } catch { return {} }
+}
+
+// Atomic — a crash mid-write must never truncate a fact file: readFactFile's catch
+// would silently treat it as empty and the next write would erase the whole category.
+function writeFactFile(filePath, data) {
+  writeJsonAtomic(filePath, data)
+}
+
+// ── writeFact ─────────────────────────────────────────────────────────────────
+// Writes or updates a single key in a category file with TTL metadata.
+// value is stored as { value, source, confidence, last_updated, ttl_days, expires_at }
+
+export function writeFact(category, key, value, options = {}) {
+  const ttl = options.ttl_days ?? DEFAULT_TTL[category] ?? 365
+  const now = new Date()
+  const entry = {
+    value,
+    source:       options.source      ?? 'user',
+    confidence:   options.confidence  ?? 1.0,
+    last_updated: now.toISOString(),
+    ttl_days:     ttl,
+    expires_at:   addDays(now, ttl).toISOString(),
+  }
+
+  const filePath = resolveFilePath(category)
+  const data = readFactFile(filePath)
+  // Merge into the existing key for this fact instead of minting a near-duplicate —
+  // the extractor wrote favourite_fruit next to favourite_test_fruit ("test" dropped).
+  const target = fuzzyMatchKey(Object.keys(data), key) || canonKey(key)
+  data[target] = entry
+  writeFactFile(filePath, data)
+  return entry
+}
+
+// ── pruneExpiredFacts ─────────────────────────────────────────────────────────
+// Removes entries that have expires_at < now from every category file.
+// Entries without expires_at (old schema) are left untouched.
+
+export function pruneExpiredFacts() {
+  const index = readIndex()
+  const now = new Date()
+  let totalPruned = 0
+
+  for (const [category, meta] of Object.entries(index)) {
+    if (!meta.file) continue
+    const filePath = path.join(FACTS_DIR, path.basename(meta.file))
+    const data = readFactFile(filePath)
+    let pruned = 0
+
+    for (const key of Object.keys(data)) {
+      const entry = data[key]
+      if (entry?.expires_at && new Date(entry.expires_at) < now) {
+        delete data[key]
+        pruned++
+      }
+    }
+
+    if (pruned > 0) {
+      try {
+        writeFactFile(filePath, data)
+        console.log(`[memory] pruned ${pruned} expired facts from ${category}`)
+        totalPruned += pruned
+      } catch {}
+    }
+  }
+
+  if (totalPruned === 0) console.log('[memory] pruneExpiredFacts — nothing to prune')
+  return totalPruned
+}
+
+// ── validateFact ──────────────────────────────────────────────────────────────
+// Returns false if the key/value looks like a command artifact, not a real fact.
+
+export function validateFact(key, value) {
+  // reject action verb objects (command artifacts like {action:"open"})
+  if (value && typeof value === 'object' && typeof value.action === 'string') return false
+
+  // reject if key is a known action key
+  if (ACTION_KEYS.has(String(key).toLowerCase())) return false
+
+  // recurse into the {value:...} wrapper shape so wrapped values are validated too
+  if (value && typeof value === 'object' && value.value !== undefined) return validateFact(key, value.value)
+
+  if (typeof value === 'string') {
+    const v = value.trim()
+    if (v.length === 0) return false                                            // empty (NOT <2 — "7" is valid)
+    if (ACTION_VALUE_RX.test(v)) return false                                   // command/transient text
+    if (v.toLowerCase() === String(key).replace(/_/g, ' ').toLowerCase()) return false  // value just echoes the key
+  }
+
+  return true
+}
+
+// ── isProtectedKey ────────────────────────────────────────────────────────────
+// Returns true if the key is an identity field that auto-extraction must never overwrite.
+// Uses the static IDENTITY_PROTECTED set from schema.js — avoids dynamic file reading
+// and works correctly with the rich core.json structure.
+
+const PROTECTED_KEYS = new Set([
+  'name', 'age', 'location', 'stage', 'goals', 'values',
+  'workstyle', 'health', 'personality', 'keypeoples', 'core_belief',
+])
+
+export function isProtectedKey(key) {
+  return PROTECTED_KEYS.has(String(key).toLowerCase())
+}

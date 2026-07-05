@@ -1,137 +1,1967 @@
+import path from 'path'
+import { appendFileSync } from 'fs'
+import { homedir } from 'os'
 import { loadState, saveState } from './state.js'
 import { getMemoryIndex, extractAndSaveMemory } from './memory.js'
-import { buildSystemPrompt } from './systemPrompt.js'
+import { buildSystemPrompt, buildSystemPromptParts, getLiveContext } from './systemPrompt.js'
 import { callLLM } from './callLLM.js'
-import { executeTool } from './executeTool.js'
-import { tools } from '../tools/index.js'
-import { classifyMessage, MODEL_MAP } from './router.js'
-import { sendEmail } from '../tools/email.js'
+import { executeTool } from '../tools/executeTool.js'
+import { snapEntities, bhaiToBy } from '../features/media/musicVocab.js'
+import { getToolsForIntent, tools as ALL_TOOLS } from '../tools/index.js'
+import { getMcpToolDefs } from '../mcp/mcpClient.js'
+import { classify, MODEL_MAP } from './router.js'
+import { normalizeMsg } from '../features/normalizeMsg.js'
+import { getSetupMode } from '../state/setupMode.js'
+import { getDevice } from '../features/media/deviceRegistry.js'
+import {
+  loadWC, saveWC, bindReference, isDecline, isAffirmation, isHollowDeferral, toActionRequest,
+  detectOffer, recordOffer, recordResult, recordPromise, closeLoop, setFocus, renderForPrompt,
+  getFreshResult, readTaskLedger,
+} from './workingContext.js'
+import { runResearchNow } from './research.js'
 
-async function agentLoop(userMessage, userId) {
+// A push device is a phone (music/commands route TO it). Mac is reachMethod 'local'.
+function isPushDevice(id) {
+  if (!id || id === 'mac') return false
+  if (id.startsWith('iphone')) return true
+  try { return getDevice(id)?.reachMethod === 'push' } catch { return false }
+}
+import { classifyIntent } from '../intentClassifier.js'
+import { sendEmail } from '../features/email/emailTools.js'
+import { controlMusic, setVolume, setShuffleMode, setRepeatMode, playMusic, getBatteryStatus, getWifiNetwork, lockScreen, takeScreenshot, openApp, getCurrentDateTime } from '../tools/applescript.js'
+import { resolveWifi } from '../features/wifi/index.js'
+import { resolveBluetooth } from '../features/bluetooth/index.js'
+import { resolveMedia } from '../features/media/index.js'
+import { resolveSystem } from '../features/system/index.js'
+import { resolveEmail } from '../features/email/index.js'
+import { resolveReminders } from '../features/reminders/index.js'
+import { blockApp, unblockApp, clearAllBlocks, getReadingStatus, setMode as setReadingMode } from '../observer/readingPermissions.js'
+import { MODELS } from '../constants.js'
+
+// intents that must ALWAYS call a tool on the first iteration
+const TOOL_REQUIRED_INTENTS = new Set([
+  'system_hardware', 'system_apps', 'system_media', 'system_screen',
+  'system_calendar', 'system_messaging',
+  'file', 'email_read',
+])
+
+// resolve a system_media message directly to a tool call — no LLM needed
+function resolveMediaCommand(message) {
+  const m = message.toLowerCase().trim()
+
+  // Control verbs accept optional articles + music nouns ("pause THE music", "skip this song",
+  // "gaana rok do") — the rigid exact-match version let "pause the music" fall through to the
+  // default playMusic branch, which literally searched and PLAYED a song called "Pause the Music".
+  const ART = '(?:\\s+(?:the|this|that|my|current))?'
+  const NOUN = '(?:\\s+(?:music|song|track|gaana|playback|playing))?'
+  if (new RegExp(`^(?:next|skip|forward|play next|agla gaana(?:\\s+(?:laa?|chala(?:o|\\s*do)?))?)${ART}${NOUN}$`).test(m))
+    return { name: 'controlMusic', arguments: { action: 'next' } }
+
+  if (new RegExp(`^(?:prev|previous|go back|last song|pichla gaana(?:\\s+laa?)?)${ART}${NOUN}$`).test(m))
+    return { name: 'controlMusic', arguments: { action: 'previous' } }
+
+  if (new RegExp(`^(?:pause|hold on)${ART}${NOUN}$`).test(m)
+      || /^(?:gaana|music|song)?\s*(?:rok|band)\s*(?:do|de|karo|kar\s*(?:do|de)?)?$/.test(m))
+    return { name: 'controlMusic', arguments: { action: 'pause' } }
+
+  if (new RegExp(`^stop${ART}(?:\\s+(?:music|song|track|gaana|playback|playing|it))?$`).test(m))
+    return { name: 'controlMusic', arguments: { action: 'stop' } }
+
+  if (new RegExp(`^(?:resume|unpause|continue)${ART}${NOUN}$`).test(m))
+    return { name: 'controlMusic', arguments: { action: 'play' } }
+
+  if (
+    // "whats playing" (no apostrophe) + trailing words ("right now") must still be a QUERY —
+    // the old anchored/apostrophe-only patterns let it fall to playMusic, which searched the
+    // catalog for a song literally called "Right Now" (seen live 2026-07-05).
+    /\bwhat'?s?\s+(?:is\s+)?(?:currently\s+)?playing\b/.test(m) ||
+    /^(current song|current track|now playing|what song|what track)$/.test(m) ||
+    /what\s+(song|music|track|gaana)\s+(is\s+)?(playing|on|running|chal)/i.test(m) ||
+    /which\s+(song|track)\s+is/i.test(m) ||
+    /kya\s+(chal|play)\s+raha/i.test(m) ||
+    /konsa\s+(gaana|song)\s+(chal|play)/i.test(m)
+  )
+    return { name: 'getCurrentTrack', arguments: {} }
+
+  const volMatch = m.match(/^(?:set\s+)?volume\s+(\d+)%?$|^(\d+)%?\s+volume$/)
+  if (volMatch) {
+    const level = parseInt(volMatch[1] || volMatch[2], 10)
+    return { name: 'setVolume', arguments: { level } }
+  }
+
+  if (/\bshuffle\s*off\b/.test(m)) return { name: 'setShuffleMode', arguments: { enabled: false } }
+  if (/\bshuffle\b/.test(m))      return { name: 'setShuffleMode', arguments: { enabled: true } }
+
+  if (/\brepeat\s*(this|one|song|track)\b/.test(m)) return { name: 'setRepeatMode', arguments: { mode: 'one' } }
+  if (/\brepeat\s*(all|playlist)\b/.test(m)) return { name: 'setRepeatMode', arguments: { mode: 'all' } }
+  if (/\brepeat\s*off\b/.test(m)) return { name: 'setRepeatMode', arguments: { mode: 'off' } }
+
+  if (/\b(love|heart)\s*(this|the)?\s*(song|track)?\b/.test(m))
+    return { name: 'loveCurrentTrack', arguments: { love: true } }
+
+  // "autoplay on"  = Apple Music's ∞ is on  → Junior backs off  → autoplay_on action
+  // "autoplay off" = Apple Music's ∞ is off → Junior takes over → autoplay_off action
+  // "autofill on"  = Junior takes over  (inverse) → autoplay_off action
+  // "autofill off" = Junior backs off   (inverse) → autoplay_on action
+  if (/\b(autoplay|auto.?play|infinite|infinity)\b/.test(m)) {
+    const off = /\b(off|disable|stop|turn off)\b/.test(m)
+    return { name: 'controlMusic', arguments: { action: off ? 'autoplay_off' : 'autoplay_on' } }
+  }
+  if (/\b(autofill|auto.?fill)\b/.test(m)) {
+    const off = /\b(off|disable|stop|turn off)\b/.test(m)
+    return { name: 'controlMusic', arguments: { action: off ? 'autoplay_on' : 'autoplay_off' } }
+  }
+
+  if (/\bauto.?mix\b/.test(m)) {
+    const off = /\b(off|disable|stop|turn off)\b/.test(m)
+    return { name: 'controlMusic', arguments: { action: off ? 'automix_off' : 'automix_on' } }
+  }
+
+  // SAFETY: a control verb with no "play" must NEVER become a play query — best-guess the control
+  // instead of searching the catalog for a song literally named "pause the music".
+  if (!/\bplay\b/i.test(m) && /\b(pause|stop|rok|band)\b/.test(m))
+    return { name: 'controlMusic', arguments: { action: /\bstop\b/.test(m) ? 'stop' : 'pause' } }
+  if (!/\bplay\b/i.test(m) && /\b(skip|next|agla)\b/.test(m))
+    return { name: 'controlMusic', arguments: { action: 'next' } }
+
+  // default: play music with cleaned query. STT punctuates voice ("Play, Punjab Dose Hona,
+  // Bhai Dulla.") — the comma after "Play" broke the verb strip and the RAW sentence went to
+  // catalog search (resolved nothing). Clean: drop punctuation, strip the verb tolerant of
+  // separators, "bhai/bai"→"by" (inside a play query it always means "by"), then snap known
+  // entities to canonical spelling so played songs/artists search exact.
+  let query = message
+    .replace(/[.,!?]+/g, ' ')
+    .replace(/^\s*(play|start|queue|put on)[\s:,-]+/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  // bhai→by is artist-aware: "bhai dulla"→"by dulla", but "Bhai Jujhar Singh Ji" keeps its name.
+  try { query = snapEntities(bhaiToBy(query)) } catch {}
+  return { name: 'playMusic', arguments: { query: query || message } }
+}
+
+// ── Device regexes (reused by routeMediaByDevice) ────────────────────────────
+const DEVICE_X_RE    = /\s+on\s+(?:(?:the|my|iphone)\s+)?x[.!?]*$/i
+const DEVICE_SIXS_RE = /\s+on\s+(?:(?:the|my|iphone)\s+)?6s[.!?]*$/i
+const DEVICE_PH_RE   = /\s+on\s+(?:(?:my|the)\s+)?(?:phone|mobile|device)[.!?]*$/i
+const DEVICE_MAC_RE  = /\s+on\s+(?:(?:the|my)\s+)?(?:mac|macbook|laptop|computer|speakers?)[.!?]*$/i
+// Patterns that confirm a message IS a media command (before calling resolveMediaCommand).
+// resolveMediaCommand always returns something, so we check intent before invoking it.
+const MEDIA_VERB_RE = /^(?:play|pause|next|previous|prev|stop|resume|skip)\b/i
+// Hindi/Punjabi CONTROL phrases ("gaana band karo", "rok do", "agla gaana") — without these the
+// guard missed them and the play-hint fuzzy path PLAYED a song for a STOP command (2026-07-05).
+const MEDIA_HINDI_CTRL_RE = /\b(?:gaana|gana|music|song)?\s*(?:rok|band|bandh)\s*(?:do|de|karo|kar)?\b|\bagla\s+gaana\b|\bpichla\s+gaana\b/i
+const MEDIA_META_RE = /what'?s playing|current (?:song|track)|now playing|what song|\bshuffle\b|\bautoplay\b|\bauto.?play\b|\bautofill\b|repeat\s*(this|all|off|one)|love this|heart this|volume\s+\d/i
+
+/**
+ * Detect and route a media command to the right device.
+ * Returns {name, arguments} ready for executeTool, or null if not a media command.
+ * Phone-routable tools (play/control/volume) become enqueuePhoneCommand for phone targets.
+ * Mac targets execute the resolved tool directly.
+ */
+// Service-suffix regexes — "play X on spotify" → forcedService='spotify', cleanMsg='play X'
+const SVC_SPOTIFY_RE    = /\s+on\s+spotify[.!?]*$/i
+const SVC_YTMUSIC_RE    = /\s+on\s+(?:yt|youtube)\s*music[.!?]*$/i
+const SVC_APPLEMUSIC_RE = /\s+on\s+apple\s*music[.!?]*$/i
+
+function routeMediaByDevice(message, sourceDevice) {
+  // 1. Strip service suffix first (before device suffix — catches "play X on spotify on phone")
+  let cleanMsg     = normalizeMsg(message)
+  let forcedService = null
+  if      (SVC_SPOTIFY_RE.test(cleanMsg))    { forcedService = 'spotify';      cleanMsg = cleanMsg.replace(SVC_SPOTIFY_RE,    '').trim() }
+  else if (SVC_YTMUSIC_RE.test(cleanMsg))    { forcedService = 'ytmusic';       cleanMsg = cleanMsg.replace(SVC_YTMUSIC_RE,    '').trim() }
+  else if (SVC_APPLEMUSIC_RE.test(cleanMsg)) { forcedService = 'applemusic';    cleanMsg = cleanMsg.replace(SVC_APPLEMUSIC_RE, '').trim() }
+
+  // 2. Strip device suffix, determine target device
+  let phoneTarget = false
+  let deviceAlias = null
+  let explicitDevice = false
+  if (DEVICE_X_RE.test(cleanMsg))         { phoneTarget = true;  deviceAlias = 'iphone_x';  explicitDevice = true; cleanMsg = cleanMsg.replace(DEVICE_X_RE,    '').trim() }
+  else if (DEVICE_SIXS_RE.test(cleanMsg)) { phoneTarget = true;  deviceAlias = 'iphone_6s'; explicitDevice = true; cleanMsg = cleanMsg.replace(DEVICE_SIXS_RE, '').trim() }
+  // "on phone" = the phone I'm speaking from (a real push device), never a bogus "phone" id.
+  else if (DEVICE_PH_RE.test(cleanMsg))   { phoneTarget = true;  deviceAlias = isPushDevice(sourceDevice) ? sourceDevice : 'iphone_x'; explicitDevice = true; cleanMsg = cleanMsg.replace(DEVICE_PH_RE,  '').trim() }
+  else if (DEVICE_MAC_RE.test(cleanMsg))  { phoneTarget = false;                              explicitDevice = true; cleanMsg = cleanMsg.replace(DEVICE_MAC_RE, '').trim() }
+  // No explicit device in the text → default to the device the command CAME from. Any push device
+  // (phone) plays on itself; only a Mac-origin command (or none) falls through to the Mac.
+  else if (isPushDevice(sourceDevice))    { phoneTarget = true;  deviceAlias = sourceDevice }
+
+  // LINKED MODE: unless the user named a device, music always plays on the configured music device
+  // (e.g. the 13) no matter which device asked — so the ears (X) can route "play music" to it.
+  if (!explicitDevice) {
+    try {
+      const setup = getSetupMode()
+      if (setup.linkedMode && setup.musicDevice) { phoneTarget = true; deviceAlias = setup.musicDevice }
+    } catch {}
+  }
+
+  // Mood/genre music request without a "play" verb (e.g. "romantic music", "sad gaane",
+  // "something chill"). On a phone these must route TO the phone — otherwise they fall
+  // through to the LLM which picks createSmartPlaylist, a Mac-only tool that plays on the
+  // Mac speakers regardless of who asked. Only treated as a media command for phone targets;
+  // on the Mac these still flow to createSmartPlaylist (unchanged).
+  const MUSIC_NOUN_RE = /\b(music|songs?|tracks?|playlist|gaana|gaane|gane|vibes?)\b/i
+  const MOOD_WORD_RE  = /\b(romantic|chill|chilled|sad|happy|party|upbeat|work\s*out|gym|study|focus|sleep|sleepy|devotional|bhangra|sufi|lo.?fi|relax\w*|energetic|mellow|hype|love|slow|emotional|soothing|calm|peaceful|moody|dreamy)\b/i
+  // Language/genre requests ("punjabi music", "rap", "english songs") also build a taste mix
+  // on the phone (genre descriptor → catalog) rather than being treated as a literal song.
+  const GENRE_WORD_RE = /\b(punjabi|hindi|english|bollywood|tamil|telugu|rap|hip\s*hop|pop|rock|classical|ghazal|qawwali|indie|edm|desi|gospel|jazz|metal)\b/i
+  const VIBE_RE       = new RegExp(`${MOOD_WORD_RE.source}|${GENRE_WORD_RE.source}`, 'i')
+  const isMoodMusic   = phoneTarget &&
+                        ((MUSIC_NOUN_RE.test(cleanMsg) && VIBE_RE.test(cleanMsg)) ||
+                         /^(some|something)\s+/i.test(cleanMsg) && VIBE_RE.test(cleanMsg))
+
+  // Guard: only proceed if the (stripped) command matches a known media pattern,
+  // OR it's a phone-targeted mood/genre music request.
+  if (!MEDIA_VERB_RE.test(cleanMsg.trim()) && !MEDIA_HINDI_CTRL_RE.test(cleanMsg) && !MEDIA_META_RE.test(cleanMsg) && !isMoodMusic) return null
+
+  // Constrained music ("play music but keep dua lipa less", "play punjabi without sad songs",
+  // "more arjan less karan") → the smart playlist builder, which understands exclude/less/more.
+  // routePlay would otherwise treat the whole phrase as a literal song name and fail.
+  const CONSTRAINT_RE = /\b(but|without|except|avoid|fewer|less|more of|less of|no more|instead|variety)\b/i
+  if (CONSTRAINT_RE.test(cleanMsg) &&
+      (MUSIC_NOUN_RE.test(cleanMsg) || VIBE_RE.test(cleanMsg) || /^play\b/i.test(cleanMsg))) {
+    return {
+      name: 'createSmartPlaylist',
+      arguments: {
+        query: cleanMsg.replace(/\bon\s+\d+\b/gi, '').trim(),
+        // phoneTarget=false ONLY happens for an explicit "on mac" or a Mac/relay-origin command — in
+        // every such case the target is the Mac. Must NOT fall back to sourceDevice, which may be the
+        // phone (that's what made "play X on mac" from the phone play on the phone).
+        sourceDevice: phoneTarget ? (deviceAlias || sourceDevice || 'iphone_x') : 'mac',
+      },
+    }
+  }
+
+  // A mood request with no media verb resolves to playMusic{query:<whole phrase>} below,
+  // which the playMusic branch routes to the phone (routePlay → musickit).
+  const cmd  = resolveMediaCommand(isMoodMusic && !MEDIA_VERB_RE.test(cleanMsg.trim()) ? `play ${cleanMsg}` : cleanMsg)
+  const args = typeof cmd.arguments === 'string' ? JSON.parse(cmd.arguments) : { ...cmd.arguments }
+
+  // Specific "play <song/artist>" → registry-driven router (works for both Mac and phones).
+  // Playlist requests, downloads, and generic "play music" stay on the existing
+  // playMusic path (AppleScript library queue / download logic).
+  const GENERIC_QUERY_RE = /^(music|songs?|tracks?|something|anything|shuffle|random|some\s+music)$/i
+  const PLAYLIST_RE = /\bplaylist\b/i
+  // autoplay_on / autoplay_off always go to phone — the feature lives there, not on Mac
+  if (cmd.name === 'controlMusic' && (args.action === 'autoplay_on' || args.action === 'autoplay_off')) {
+    const phoneId = deviceAlias || (sourceDevice?.startsWith('iphone') ? sourceDevice : null) || 'phone'
+    return { name: 'enqueuePhoneCommand', arguments: { deviceId: phoneId, action: args.action, query: '' } }
+  }
+
+  // Mood/genre ("romantic music") OR generic "play music" from a phone → personalized
+  // playlist built on the Mac: your taste (mood_index + play history) blended with fresh
+  // exploration tracks, then sent to the phone to play. Specific song/artist requests
+  // ("play Tum Hi Ho") fall through to routePlay below. Playlists by name are excluded.
+  const isGenericMusic = cmd.name === 'playMusic' && !args.isPlaylist && !args.action
+                         && (!args.query || GENERIC_QUERY_RE.test((args.query || '').trim()))
+  if (phoneTarget && (isMoodMusic || isGenericMusic) && !PLAYLIST_RE.test(cleanMsg)) {
+    const moodQuery = (isMoodMusic
+      ? cleanMsg.replace(/^(play|start|put on|queue)\s+/i, '').trim()
+      : '') || 'music'
+    return {
+      name: 'createSmartPlaylist',
+      arguments: { query: moodQuery, sourceDevice: deviceAlias || sourceDevice || 'iphone_x' },
+    }
+  }
+
+  if (cmd.name === 'playMusic' && !args.isPlaylist && !args.action
+      && args.query && !GENERIC_QUERY_RE.test(args.query.trim())) {
+    // Playlist query on phone → phone resolves by local playlist name (MPMediaQuery)
+    if (PLAYLIST_RE.test(args.query) && phoneTarget) {
+      return {
+        name: 'enqueuePhoneCommand',
+        arguments: { deviceId: deviceAlias || sourceDevice || 'iphone_x', action: 'playlist', query: args.query },
+      }
+    }
+    // phoneTarget=false ⇒ explicit "on mac" or a Mac/relay-origin command ⇒ play on the Mac.
+    // NEVER fall back to sourceDevice here: a phone-issued "play X on mac" carries sourceDevice=phone,
+    // and the old `sourceDevice || 'mac'` sent it to the phone (the "won't play on Mac" bug).
+    const targetDevice = phoneTarget
+      ? (deviceAlias || sourceDevice || 'iphone_x')
+      : 'mac'
+    return {
+      name: 'routePlay',
+      arguments: { sourceDevice: targetDevice, query: args.query, forcedService },
+    }
+  }
+
+  // Control commands (pause/skip/volume/shuffle) and generic/playlist play on phones → enqueue
+  const PHONE_ROUTEABLE = new Set(['playMusic', 'controlMusic', 'setVolume', 'setShuffleMode'])
+  if (phoneTarget && PHONE_ROUTEABLE.has(cmd.name)) {
+    let action, query = ''
+    if      (cmd.name === 'playMusic')     { action = 'play';    query = args.query || '' }
+    else if (cmd.name === 'controlMusic')  { action = args.action || 'play' }
+    else if (cmd.name === 'setVolume')     { action = 'volume';  query = String(args.level ?? '') }
+    else if (cmd.name === 'setShuffleMode'){ action = 'shuffle'; query = args.enabled ? 'on' : 'off' }
+    return { name: 'enqueuePhoneCommand', arguments: { deviceId: deviceAlias || sourceDevice || 'iphone_x', action, query } }
+  }
+
+  // Mac target or non-routeable (getCurrentTrack, setRepeat, etc.) — execute directly
+  return { name: cmd.name, arguments: args }
+}
+
+function resolveDirectCommand(userMessage, lastTool = null, ctx = {}) {
+  // Canonicalize typos/romanization variants ONCE so every resolver's regex matches "battry",
+  // "blutooth", "gana rok do", "wifi bnd kro" etc. without per-resolver typo bloat.
+  userMessage = normalizeMsg(userMessage)
+  return resolveWifi(userMessage, lastTool, ctx)
+      || resolveBluetooth(userMessage, lastTool, ctx)
+      || resolveMedia(userMessage, lastTool, ctx)
+      || resolveSystem(userMessage, lastTool, ctx)
+      || resolveEmail(userMessage, lastTool, ctx)
+      || resolveReminders(userMessage, lastTool, ctx)
+      || null
+}
+
+async function summariseHistory(messages) {
+  const text = messages
+    .filter(m => m.content)
+    .map(m => `${m.role}: ${String(m.content).slice(0, 200)}`)
+    .join('\n')
+  const res = await callLLM(
+    [{ role: 'user', content: `Summarize this conversation in 2-3 sentences, keeping key facts and decisions:\n${text}` }],
+    [],
+    MODEL_MAP.normal,
+    0.3
+  )
+  return res.content || ''
+}
+
+async function checkPrivacyIntent(message, currentApp) {
+  // Narrow pattern — only fires on actual privacy-command syntax, not common words like "stop", "read", "see"
+  const PRIVACY_QUICK = /\b(private mode|go private|don'?t (read|look|watch|see)|stop (reading|watching|looking)|mat dekh|what (are you|r u) (reading|watching|looking)|hide (from|my)|ignore my (chats?|messages?|whatsapp|telegram))\b/i
+  if (!PRIVACY_QUICK.test(message)) return null
+
+  const prompt = `Message from user: "${message}"
+Current app Junior is reading: "${currentApp || 'unknown'}"
+
+Is this asking Junior to stop reading something, start reading something again, check what Junior is reading, or go completely private?
+
+Respond ONLY with valid JSON, nothing else:
+{"isPrivacyCommand":boolean,"action":"block"|"unblock"|"clear"|"status"|"private"|null,"target":"whatsapp"|"messages"|"telegram"|"vscode"|"chrome"|"safari"|"terminal"|"all"|"current"|null}
+
+Examples:
+"don't look at my WhatsApp" → {"isPrivacyCommand":true,"action":"block","target":"whatsapp"}
+"mat dekh meri messages" → {"isPrivacyCommand":true,"action":"block","target":"messages"}
+"read WhatsApp again" → {"isPrivacyCommand":true,"action":"unblock","target":"whatsapp"}
+"read everything" → {"isPrivacyCommand":true,"action":"clear","target":"all"}
+"what are you reading" → {"isPrivacyCommand":true,"action":"status","target":null}
+"junior private" → {"isPrivacyCommand":true,"action":"private","target":"all"}
+"this is private" → {"isPrivacyCommand":true,"action":"block","target":"current"}
+"how are you" → {"isPrivacyCommand":false,"action":null,"target":null}`
+
+  try {
+    const res = await callLLM(
+      [{ role: 'user', content: prompt }],
+      [],
+      MODELS.GEMMA,
+      0
+    )
+    const raw = (res.content || '').replace(/```json|```/g, '').trim()
+    const json = JSON.parse(raw)
+    if (!json.isPrivacyCommand) return null
+    if (json.target === 'current' && currentApp) json.target = currentApp.toLowerCase()
+    return json
+  } catch {
+    return null
+  }
+}
+
+// ── Robust text-embedded tool-call extractor ────────────────────────────────
+// gemma-4B frequently emits a tool call as TEXT (structured tool_calls empty) in a marker format like
+//   "I'll search. <|tool_call>call: webSearch{q: "restaurants in london"}"
+// with LOOSE json (unquoted keys / single quotes). Every prior rescue used strict JSON.parse and none
+// stripped the <|tool_call>/call: markers, so the call silently vanished — the model "promised" to
+// search and nothing ran. This extractor strips the markers, matches a REAL tool name, and parses the
+// args leniently, so the tool actually executes. Returns {name, arguments(JSON string)} or null.
+function _matchBalanced(str, open, close) {
+  if (str[0] !== open) return null
+  let depth = 0
+  for (let i = 0; i < str.length; i++) {
+    if (str[i] === open) depth++
+    else if (str[i] === close) { depth--; if (depth === 0) return str.slice(0, i + 1) }
+  }
+  return null
+}
+function _looseJsonParse(s) {
+  try { return JSON.parse(s) } catch {}
+  try {
+    const t = s
+      .replace(/'/g, '"')                                   // single → double quotes
+      .replace(/([{,]\s*)([A-Za-z_]\w*)\s*:/g, '$1"$2":')   // quote unquoted keys
+      .replace(/,\s*([}\]])/g, '$1')                        // strip trailing commas
+    return JSON.parse(t)
+  } catch {}
+  return null
+}
+// gemma leaks its own special tokens as text: <|tool_call>, <tool_call|>, and quote tokens like
+// <|"|> / <|>. Strip ALL of them so they neither break arg parsing nor get shown to the user.
+function stripGemmaTokens(s) {
+  return String(s || '')
+    .replace(/<\/?\|?tool_call\|?>|<tool_call\|?>|\[\/?TOOL_CALL\]/gi, ' ')  // tool-call markers
+    .replace(/<\|[^|>]*\|>/g, '"')   // <|"|> quote tokens → a plain quote
+    .replace(/<\|>|<\|/g, ' ')       // stray <|> / <| fragments
+}
+function extractTextToolCall(content, toolDefs) {
+  if (!content) return null
+  // only act when gemma actually signalled a tool call — a bare mention of a tool name in prose isn't one
+  const hasMarker = /<\/?\|?tool_call\|?>|<tool_call\|?>|\[\/?TOOL_CALL\]|\btool_call\s*:|\bcall\s*:/i.test(content)
+  if (!hasMarker) return null
+  const s = stripGemmaTokens(content)
+    .replace(/\b(?:tool_call|call)\s*:/gi, ' ')
+  const names = [...new Set(toolDefs.map(t => t.function?.name).filter(Boolean))].sort((a, b) => b.length - a.length)
+  for (const name of names) {
+    const re = new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*[({]')
+    const m = re.exec(s)
+    if (!m) continue
+    const rest = s.slice(m.index + name.length).trimStart()
+    const def = toolDefs.find(t => t.function?.name === name)
+    const props = def?.function?.parameters?.properties || {}
+    const firstParam = def?.function?.parameters?.required?.[0] || Object.keys(props)[0]
+    let args = {}
+    if (rest[0] === '{') {
+      const block = _matchBalanced(rest, '{', '}')
+      const parsed = block && _looseJsonParse(block)
+      if (parsed && typeof parsed === 'object') args = parsed
+      else if (firstParam && block) {                          // {q: unparseable...} → take inner value as first param
+        const inner = block.replace(/^\{|\}$/g, '').replace(/^\s*["']?\w+["']?\s*:/, '').trim().replace(/^["']|["']$/g, '')
+        if (inner) args = { [firstParam]: inner }
+      }
+    } else if (rest[0] === '(') {
+      const block = _matchBalanced(rest, '(', ')')
+      const inner = block ? block.slice(1, -1).trim() : ''
+      const parsed = _looseJsonParse(inner)
+      if (parsed && typeof parsed === 'object') args = parsed
+      else if (firstParam && inner) args = { [firstParam]: inner.replace(/^["']|["']$/g, '') }
+    }
+    // Normalize gemma's param drift: it often uses the wrong key ("queries" not "query") and/or wraps
+    // the value in an array. If the tool's required param is missing but there's a single value, map it;
+    // flatten arrays to a string. So webSearch{queries:["london food"]} → {query:"london food"}.
+    if (firstParam && !(firstParam in args)) {
+      const vals = Object.values(args)
+      if (vals.length === 1) args = { [firstParam]: vals[0] }
+    }
+    if (firstParam && Array.isArray(args[firstParam])) args[firstParam] = args[firstParam].join(' ')
+    if (/<[^>]+>/.test(JSON.stringify(args))) return null      // genuine <placeholder>, not a real call
+    if (firstParam && !args[firstParam]) return null           // no usable argument extracted
+    return { name, arguments: JSON.stringify(args) }
+  }
+  return null
+}
+
+async function agentLoopCore(userMessage, userId, { send, isVoice = false, signal, onStream, sourceDevice = null, wmNote = null, rich = null } = {}) {
+  function checkAbort() {
+    if (signal?.aborted) {
+      const err = new Error('Request aborted')
+      err.name = 'AbortError'
+      throw err
+    }
+  }
   const t0 = Date.now()
   console.log(`\n[agent] ── new message: "${userMessage}"`)
 
-  // Step 1
+  // LEARNING (Phase 4): if Junior spoke proactively in the last 15 min and Manvir is now messaging,
+  // count that as engagement with that nudge — the "acted_on" signal that balances markStaleAsIgnored,
+  // so the reasoner's ignoreRate self-tunes toward the themes he actually responds to.
+  try {
+    const { lastProactiveTs, lastProactiveEntry, recordFeedback } = await import('../memory/interactionLedger.js')
+    const lp = lastProactiveTs()
+    if (lp && Date.now() - new Date(lp).getTime() < 15 * 60 * 1000) {
+      const e = lastProactiveEntry()
+      if (e?.topicKey) recordFeedback(e.topicKey, 'acted_on')
+    }
+  } catch {}
+
   const state = loadState()
   console.log(`[agent] loadState: ${Date.now() - t0}ms | history: ${state.conversation.length} messages`)
 
-  // Step 2 — classify message to pick model
-  const tier = await classifyMessage(userMessage)
-  const model = MODEL_MAP[tier]
-  console.log(`[agent] tier: ${tier} | model: ${model}`)
+  // prune invalid pendingEmails (e.g. from LLM hallucination with no recipient)
+  if (state.pendingEmails?.[userId] && !state.pendingEmails[userId].to) {
+    delete state.pendingEmails[userId]
+    saveState(state)
+    console.log('[agent] cleared invalid pendingEmail (no recipient)')
+  }
 
-  // Step 3 — extract and save memory ops from user message (blocking)
+  // ── Staged-message approval gate (task type #2: messaging) ──────────────────────
+  // A message draft only goes out on an explicit yes. Expire stale drafts (>10 min). "yes/send it"
+  // sends; "no/cancel" drops it; anything else is treated as an edit → re-draft to the same person.
+  // Two sources: a per-session draft (state.pendingOutbound) OR a proactively-staged one Junior
+  // offered via the voice reasoner (global pending_followup.json) — the latter lets a plain "send it"
+  // after a nudge just work.
+  let pendingOut = state.pendingOutbound?.[userId]
+  let pendingIsGlobal = false
+  if (!pendingOut && !state.pendingEmails?.[userId]) {
+    try {
+      const { readFollowupDraft } = await import('./taskEngine.js')
+      const g = readFollowupDraft({ maxAgeMin: 30 })
+      if (g) { pendingOut = g; pendingIsGlobal = true }
+    } catch {}
+  }
+  if (pendingOut && !state.pendingEmails?.[userId]) {
+    const dropPending = async () => {
+      if (pendingIsGlobal) { try { const { clearFollowupDraft } = await import('./taskEngine.js'); clearFollowupDraft() } catch {} }
+      else { delete state.pendingOutbound[userId]; saveState(state) }
+    }
+    if (!pendingIsGlobal && Date.now() - (pendingOut.at || 0) > 10 * 60000) {
+      delete state.pendingOutbound[userId]; saveState(state)
+    } else {
+      const m = userMessage.trim().toLowerCase().replace(/[.!?]+$/, '')
+      const AFFIRM = /^(yes|yep|yeah|yup|send( it| that)?|go ahead|do it|ok|okay|sure|👍|send)$/i
+      // Broadened so people can actually BAIL OUT naturally — matched anywhere, not just as the whole
+      // message. This is what trapped Manvir: "leave it", "stop", "dont want it" weren't exact matches.
+      const DECLINE = /^no\b|\b(nope|cancel|do ?n'?t (send|want|bother|do)|\bstop\b|\bnvm\b|never ?mind|forget (it|about|that)|scrap|leave it|drop it|ignore (it|that|the)|not now|no thanks?)\b/i
+      // A clearly-NEW command or a question means he's MOVED ON — it must escape the draft, not become a
+      // new draft. Without this, "find me a restaurant" / "clear conversation" got swallowed with no exit.
+      const NEW_COMMAND = /^(find|search|look ?up|google|open|play|pause|delete|remove|clear|show|list|what'?s?|whats|who|when|where|why|how|tell me|give me|\bget\b|remind|create|add|schedule|weather|news|check|dismiss)\b/i
+      if (AFFIRM.test(m)) {
+        try {
+          const { sendStagedMessage } = await import('./taskEngine.js')
+          const res = await sendStagedMessage(pendingOut, userId)
+          await dropPending()
+          console.log(`[agent] staged message sent → ${pendingOut.contact}`)
+          return String(res).includes('❌') ? String(res) : `Sent to ${pendingOut.contact}. ✅`
+        } catch (e) {
+          await dropPending()
+          return `Couldn't send that: ${e.message}`
+        }
+      }
+      if (DECLINE.test(m)) {
+        await dropPending()
+        return "Okay, dropped that draft."
+      }
+      // Escape hatch: a new command / question / (for a proactively-staged draft he never opened) any
+      // non-edit → CLEAR the draft and fall through to normal routing so the real request runs. This is
+      // the fix for the draft loop — the user is never trapped with only "cancel" as the way out.
+      const looksNew = NEW_COMMAND.test(m) || userMessage.trim().endsWith('?') || (pendingIsGlobal && m.split(/\s+/).length > 4)
+      if (looksNew) {
+        await dropPending()
+        console.log(`[agent] released draft loop — treating "${userMessage.slice(0, 40)}" as a new request`)
+        // fall through (no return) → normal routing handles the real message
+      } else {
+        // Genuine edit — re-draft to the same person with the new instruction.
+        try {
+          const { draftMessage } = await import('./taskEngine.js')
+          const d = await draftMessage({ contact: pendingOut.contact, intent: userMessage, channel: pendingOut.channel })
+          await dropPending()
+          state.pendingOutbound = state.pendingOutbound || {}
+          state.pendingOutbound[userId] = { ...d, at: Date.now() }; saveState(state)
+          return `Updated draft to ${pendingOut.contact}:\n\n"${d.message}"\n\nSend it, or tell me what to change.`
+        } catch { /* fall through to normal routing */ }
+      }
+    }
+  }
+
+  // ── Order-payment approval gate ─────────────────────────────────────────────────
+  // When Junior has driven an order to the final pay step and is waiting, a plain "approve / place it"
+  // commits (clicks Place Order, then hands off at the bank OTP); "cancel" abandons it. This is the
+  // single deliberate confirmation before money moves — the ask-once-before-pay boundary.
+  try {
+    const { getPendingPayment } = await import('./actionLayer.js')
+    const pend = getPendingPayment()
+    if (pend) {
+      const m = userMessage.trim().toLowerCase().replace(/[.!?]+$/, '')
+      if (/^(approve|approved|place (the )?order|pay( now)?|yes,? ?(place|pay|order)( it)?|go ahead( and (pay|order))?|do it|confirm|order it)$/i.test(m)) {
+        const { approvePayment } = await import('./actionLayer.js')
+        const r = await approvePayment(pend.id)
+        return r.message || (r.ok ? 'Order placed.' : "Couldn't place the order.")
+      }
+      if (/^(cancel|cancel (it|the order)|don'?t|stop|abort|never ?mind|no)$/i.test(m)) {
+        const { cancelPayment } = await import('./actionLayer.js')
+        const r = await cancelPayment()
+        return r.message || 'Cancelled.'
+      }
+    }
+  } catch {}
+
+  // ── YouTube VIDEO gate — "play X on youtube" / "play the video of X" ─────────
+  // A real video (youtube.com) belongs in the browser on the Mac, not YT Music. Deterministic
+  // so it never gets mis-picked as searchAndPlayYT (YT Music) or playMusic by the small model.
+  // "youtube music" / "yt music" is explicitly excluded (that stays searchAndPlayYT).
+  try {
+    const ytm = normalizeMsg(userMessage)
+    const isYTMusic = /\b(youtube|yt)\s*music\b/i.test(ytm)
+    const isQuestion = /\?\s*$/.test(userMessage) || /^\s*(what|which|who|how|is|are|whats|what's|kya|kaun|kaunsa)\b/i.test(ytm)
+    const hasPlayVerb = /\b(play|watch|put on|start|chala|laga|dikha|dekh)\w*/i.test(ytm) || /\bopen\b/i.test(ytm)
+    const namesYouTube = /\byoutube\b/i.test(ytm)
+    if (!isYTMusic && !isQuestion && hasPlayVerb && namesYouTube) {
+      let vq = ytm
+        .replace(/\bon\s+(?:the\s+|my\s+)?(?:mac|macbook|laptop|computer|speakers?)\b/gi, '')
+        .replace(/\bon\s+(?:the\s+)?youtube\b/gi, ' ')
+        .replace(/\byoutube\b/gi, ' ')
+        .replace(/\b(play|watch|open|put on|start|chala\s*do?|laga\s*do?|dikha\w*|dekh\w*)\b/gi, ' ')
+        .replace(/\b(the\s+)?(official\s+)?video(\s+of)?\b/gi, ' ')
+        .replace(/\bsearch(\s+it)?\b/gi, ' ')
+        .replace(/\b(for me|please|pls)\b/gi, ' ')
+        .replace(/[,.!?]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (vq.length >= 2) {
+        console.log(`[agent] youtube-video gate: "${userMessage}" → playYouTubeVideo("${vq}")`)
+        const call = { id: `ytv_${Date.now()}`, function: { name: 'playYouTubeVideo', arguments: JSON.stringify({ query: vq }) } }
+        const result = String(await executeTool(call, userId))
+        state.conversation.push({ role: 'user', content: userMessage })
+        state.conversation.push({ role: 'assistant', content: result })
+        state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
+        saveState(state)
+        return result
+      }
+    }
+  } catch (e) { console.log(`[agent] youtube-video gate error: ${e.message} — falling through`) }
+
+  // ── Player-control gate (web video) — BEFORE the music gate ─────────────────
+  // "skip 30s / volume up / pause / fullscreen" should control a PLAYING web video (ZEE5, YouTube,
+  // Netflix…) — but the SAME words also control music. Disambiguate by state: only when a video is
+  // actually controllable (in Junior's window or Chrome) does a player command win; otherwise it
+  // falls through to the music gate unchanged.
+  try {
+    const { parsePlayerCommand, hasControllableVideo, controlPlayer, isMacMusicPlaying } = await import('../features/media/playerControl.js')
+    let pcmd = parsePlayerCommand(userMessage)
+    // Ambiguous transport/volume words with MUSIC audibly playing and no video word in the
+    // message → the music he can hear wins (a silent Chrome tab must not eat "pause").
+    const AMBIG_OPS = new Set(['pause', 'play', 'volset', 'volup', 'voldown', 'mute', 'unmute'])
+    if (pcmd && AMBIG_OPS.has(pcmd.op) && !/\b(video|movie|film|episode|show|player|trailer|youtube|netflix|zee5|hotstar|prime|chaupal|screen)\b/i.test(userMessage)
+        && await isMacMusicPlaying()) {
+      console.log('[agent] player-control skipped — music is audibly playing, ambiguous words go to music gate')
+      pcmd = null
+    }
+    if (pcmd && await hasControllableVideo()) {
+      const r = await controlPlayer(pcmd.op, pcmd.value)
+      console.log(`[agent] player-control: ${pcmd.op}${pcmd.value != null ? ' ' + pcmd.value : ''} → ${JSON.stringify(r)}`)
+      if (r.ok) {
+        const st = r.state || {}
+        const fmt = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+        const ack = {
+          forward: `⏩ Skipped ahead${st.dur ? ` — ${fmt(st.t)} / ${fmt(st.dur)}` : ''}.`,
+          back: `⏪ Rewound${st.dur ? ` — ${fmt(st.t)} / ${fmt(st.dur)}` : ''}.`,
+          seekto: `⏱ Jumped to ${fmt(st.t)}.`, restart: `↺ From the top.`,
+          pause: `⏸ Paused.`, play: `▶ Playing.`,
+          mute: `🔇 Muted.`, unmute: `🔊 Unmuted${st.vol != null ? ` (${st.vol}%)` : ''}.`,
+          volset: `🔊 Volume ${st.vol}%.`, volup: `🔊 Volume up${st.vol != null ? ` — ${st.vol}%` : ''}.`, voldown: `🔉 Volume down${st.vol != null ? ` — ${st.vol}%` : ''}.`,
+          speed: `⚡ Speed ${st.rate}×.`, fullscreen: `⛶ Fullscreen.`,
+        }[pcmd.op] || `Done.`
+        return ack
+      }
+      if (r.reason === 'applescript-disabled') {
+        return `I can control videos in my own window, but to control the one in your Chrome I need a one-time toggle: Chrome menu ▸ View ▸ Developer ▸ "Allow JavaScript from Apple Events". Flip that and I've got it.`
+      }
+      // r.reason 'no-video' → nothing controllable after all; fall through to music.
+    }
+  } catch (e) { console.log(`[agent] player-control gate error: ${e.message} — falling through`) }
+
+  // ── Media gate — must run before direct-dispatch ────────────────────────────
+  // resolveDirectCommand includes resolveMedia which routes play/control to Mac.
+  // This gate intercepts first, device-routes correctly, and returns — so direct-dispatch
+  // never sees media commands. userMessage is the right input here (effectiveMessage
+  // is computed later for email/file-list intercepts, which media commands never hit).
+  {
+    // Freshen device registry when a phone originates the command — it's provably online right now.
+    // This prevents the TTL in isReachable() from falsely expiring between sensor pushes.
+    if (sourceDevice && sourceDevice !== 'mac') {
+      try {
+        const { upsertDevice } = await import('../features/media/deviceRegistry.js')
+        upsertDevice(sourceDevice, { reachable: true, lastSeen: new Date().toISOString() })
+      } catch {}
+    }
+
+    let mediaRoute = routeMediaByDevice(userMessage, sourceDevice)
+    if (!mediaRoute) {
+      // STT-garble rescue: "le punjabta sona bhai dullah" arrived instead of "play Punjab To
+      // Sohna by Dulla" — no media verb survived, so the gate missed and gemma just chatted.
+      // Fuzzy-match against HIS real music vocab (artists + played songs) and, on a confident
+      // hit with a play-hint word, rewrite into a clean "play <song> <artist>".
+      try {
+        const { getControl } = await import('../config/controls.js')
+        if (!getControl('music.fuzzyRescue')) throw new Error('fuzzy rescue off')
+        const { fuzzyMusicQuery } = await import('../features/media/musicVocab.js')
+        const fz = fuzzyMusicQuery(userMessage)
+        if (fz) {
+          console.log(`[agent] fuzzy music rescue: "${userMessage}" → "play ${fz.query}" (${fz.why})`)
+          mediaRoute = routeMediaByDevice(`play ${fz.query}`, sourceDevice)
+        }
+      } catch {}
+    }
+    // Artist-anchored resolution (Manvir's design): a KNOWN artist in the query is a hard
+    // anchor — resolve the garbled remainder within THAT artist's tracks. One clear winner →
+    // play it; several plausible → ASK with artwork picker cards instead of guessing wrong.
+    // SKIP for a Mac target: the Mac is a full catalog device and route() already does a
+    // garble-tolerant Spotify catalog resolve + plays. Running the phone-oriented picker here
+    // was hijacking "play X by Y on mac" into a "which song?" dead-end that never played on the Mac.
+    const mediaTarget = mediaRoute?.arguments?.sourceDevice
+    if (mediaRoute && mediaTarget !== 'mac' && /play/i.test(mediaRoute.name) && mediaRoute.arguments?.query && !mediaRoute.arguments.resolvedTitle) {
+      try {
+        const { resolveArtistAnchored } = await import('../features/media/musicResolve.js')
+        const rr = await resolveArtistAnchored(mediaRoute.arguments.query)
+        if (rr?.pick) {
+          console.log(`[agent] artist-anchored: "${mediaRoute.arguments.query}" → ${rr.pick.song} — ${rr.pick.artist}`)
+          mediaRoute.arguments.resolvedTitle  = rr.pick.song
+          mediaRoute.arguments.resolvedArtist = rr.pick.artist
+          mediaRoute.arguments.query          = `${rr.pick.song} ${rr.pick.artist}`
+        } else if (rr?.ambiguous?.length >= 2) {
+          console.log(`[agent] artist-anchored AMBIGUOUS: "${mediaRoute.arguments.query}" → ${rr.ambiguous.map(h => h.song).join(' | ')}`)
+          if (rich) rich.blocks.push({
+            type: 'cards',
+            cards: rr.ambiguous.map(h => ({
+              title: h.song,
+              subtitle: h.artist,
+              image: h.image || undefined,
+              actions: [{ label: '▶ Play', command: `play ${h.song} by ${h.artist}` }],
+            })),
+          })
+          const names = rr.ambiguous.map((h, i) => `${i + 1}. ${h.song}`).join(', ')
+          const reply = `${rr.artist} de ${rr.ambiguous.length} gaane match karde ne: ${names} — kehda lavan?`
+          state.conversation.push({ role: 'user', content: userMessage })
+          state.conversation.push({ role: 'assistant', content: reply })
+          state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
+          saveState(state)
+          return reply
+        }
+      } catch (e) { console.log(`[agent] artist-anchor error: ${e.message} — continuing`) }
+    }
+    if (mediaRoute) {
+      const dest = mediaRoute.arguments.sourceDevice || mediaRoute.arguments.deviceId || 'mac'
+      console.log(`[agent] media gate: ${mediaRoute.name} → ${dest} | sourceDevice=${sourceDevice ?? 'null'}`)
+      const call = { id: `media_${Date.now()}`, function: { name: mediaRoute.name, arguments: JSON.stringify(mediaRoute.arguments) } }
+      try {
+        const result = String(await executeTool(call, userId))
+        state.conversation.push({ role: 'user', content: userMessage })
+        state.conversation.push({ role: 'assistant', content: result })
+        state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
+        saveState(state)
+        return result
+      } catch (err) {
+        // Do NOT dead-end here: if the media regex misfired on a non-media message (it happens —
+        // see the resume→music bug), a hard ❌ return eats the real request. Fall through: direct
+        // dispatch has proper music error handling, and the core loop handles everything else.
+        console.log(`[agent] media gate error: ${err.message} — falling through`)
+      }
+    }
+  }
+
+  // deterministic dispatch — skip LLM for known single-tool commands
+  const direct = resolveDirectCommand(userMessage, state.lastTool, { pendingWifiSSID: state.pendingWifiSSID })
+  if (direct) {
+    // undo: reverse the last tracked direct dispatch
+    if (direct.tool === '__UNDO__') {
+      const last = state.lastDirectDispatch
+      if (!last) return 'Nothing to undo.'
+      direct.tool = last.tool
+      direct.args = { ...last.args }
+      if (last.tool === 'controlMusic') {
+        if (last.args.action === 'next')         direct.args.action = 'previous'
+        else if (last.args.action === 'previous') direct.args.action = 'next'
+        else if (last.args.action === 'pause')    direct.args.action = 'play'
+        else if (last.args.action === 'play')     direct.args.action = 'pause'
+      }
+      console.log(`[agent] undo → ${direct.tool}(${JSON.stringify(direct.args)})`)
+    }
+    console.log(`[agent] direct dispatch: ${direct.tool}`)
+
+    // weekly reflection — run inline, not via executeTool
+    if (direct.tool === 'weeklyReflection') {
+      try {
+        const { buildWeeklyReflection } = await import('../synthesis/weeklyReflection.js')
+        const result = await buildWeeklyReflection()
+        if (!result) return "Not enough data yet — need at least 2 days of tracked activity."
+        const s = result.stats
+        const lines = [
+          `📊 *Week ${result.weekKey}*`, '',
+          result.narrative, '',
+          `Focus: ${s.work.avgFocusMinutes}min/day · Sleep: ${s.sleep.avgSleepMinutes ? (s.sleep.avgSleepMinutes / 60).toFixed(1) + 'h avg' : 'untracked'} · Workouts: ${s.health.workoutDays} · Score: ${s.overall.avgDayScore}/10`,
+        ]
+        if (result.drifts?.length) lines.push(`\n⚠️ vs baseline: ${result.drifts.join(', ')}`)
+        const response = lines.join('\n')
+        state.conversation.push({ role: 'user', content: userMessage })
+        state.conversation.push({ role: 'assistant', content: response })
+        state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
+        saveState(state)
+        return response
+      } catch (err) {
+        return `❌ Weekly reflection failed: ${err.message}`
+      }
+    }
+
+    // volume up/down: read current level, adjust by 10, clamp
+    if (direct.tool === 'setVolume' && (direct.args.level === '__UP__' || direct.args.level === '__DOWN__')) {
+      try {
+        const { execSync } = await import('child_process')
+        const cur = parseInt(execSync(`osascript -e 'output volume of (get volume settings)'`, { encoding: 'utf8' }).trim(), 10) || 50
+        const delta = direct.args.level === '__UP__' ? 10 : -10
+        direct.args.level = Math.min(100, Math.max(0, cur + delta))
+      } catch {
+        direct.args.level = direct.args.level === '__UP__' ? 60 : 40
+      }
+    }
+    try {
+      const result = await executeTool({
+        function: { name: direct.tool, arguments: JSON.stringify(direct.args) }
+      })
+
+      // For "which process to kill" queries: fetch data + active apps, ask LLM to recommend stale ones only
+      if (direct.tool === 'getProcessInfo' && /kill|band|rok|khatam|close|quit|stop|terminate/i.test(userMessage)) {
+        // Get recently active apps from observer (last 30 min)
+        let activeApps = []
+        try {
+          const { readFileSync } = await import('fs')
+          const { join } = await import('path')
+          const { homedir } = await import('os')
+          const sessions = JSON.parse(readFileSync(join(homedir(), '.junior', 'mac_activity.json'), 'utf8'))
+          const cutoff = Date.now() - 30 * 60000
+          activeApps = [...new Set(
+            sessions
+              .filter(s => s.start && new Date(s.start).getTime() > cutoff && s.app)
+              .map(s => s.app.replace(/^‎/, '').trim())  // strip LTR mark
+          )]
+        } catch {}
+
+        // Always-excluded process name fragments — system, IDE, Junior itself
+        const ALWAYS_EXCLUDE = [
+          // VS Code / Cursor / Electron
+          'Code Helper', 'Cursor Helper', 'Electron Helper', 'Visual Studio Code',
+          'Code.app', 'Cursor.app', 'electron',
+          // Junior's own stack
+          'node', 'pm2', 'PM2', 'ollama', 'Ollama', 'Junior', 'JuniorApp',
+          'python', 'Python', 'python3',  // Kokoro TTS
+          'afplay',                        // audio playback
+          'claude', 'claude-code',         // Claude Code CLI
+          'bash', 'zsh', 'sh',            // shells
+          'tailscaled',                    // tunnel
+          // macOS system processes
+          'WindowServer', 'loginwindow', 'Dock', 'Finder', 'SystemUIServer',
+          'ControlCenter', 'NotificationCenter', 'Spotlight', 'spotlightknowledged',
+          'launchd', 'kernel_task', 'mds', 'mds_stores', 'mdworker',
+          'coreaudiod', 'bluetoothd', 'configd', 'UserEventAgent',
+          'com.apple', 'duetexpertd', 'runningboardd', 'sharingd', 'usernoted',
+          'contactsd', 'searchpartyuseragent', 'WebKit', 'SafariWebContent',
+          'Safari Web', 'distnoted', 'trustd', 'secd', 'tccd',
+          'coreduetd', 'symptomsd', 'syslogd', 'logd', 'cfprefsd',
+        ]
+        // Also exclude active app names as fragments
+        const allExcludeFragments = [...ALWAYS_EXCLUDE, ...activeApps]
+
+        // Filter the process list in JS — LLM never sees excluded processes
+        const filteredResult = result
+          .split('\n')
+          .filter(line => !allExcludeFragments.some(ex => line.toLowerCase().includes(ex.toLowerCase())))
+          .join('\n')
+          .trim()
+
+        if (!filteredResult) {
+          const response = 'No stale processes found — everything running looks actively used.'
+          state.conversation.push({ role: 'user', content: userMessage })
+          state.conversation.push({ role: 'assistant', content: response })
+          state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
+          saveState(state)
+          return response
+        }
+
+        // Enrich: mark clearly idle processes (CPU=0, high RAM) — no reasoning needed
+        // Format from getProcessInfo: "Name — PID: X | CPU: Y% | RAM: ZMB | path: /full/path"
+        const enrichedLines = filteredResult.split('\n').map(line => {
+          const cpuMatch = line.match(/CPU:\s*([\d.]+)%/)
+          const cpu = cpuMatch ? parseFloat(cpuMatch[1]) : null
+          const idle = cpu !== null && cpu < 0.1 ? ' [IDLE — 0% CPU]' : ''
+          return line + idle
+        }).join('\n')
+
+        const recPrompt = [
+          { role: 'system', content: `You are Junior, a personal AI assistant. You know macOS processes well — full app paths tell you exactly what the app is. Respond in the same language the user used (Punjabi/Hindi/English/mixed). Be direct.` },
+          { role: 'user', content: `Filtered process list (system/IDE/Junior processes already removed):\n${enrichedLines}\n\nUser's recently active apps (do not kill): ${activeApps.join(', ')}\n\nUser asked: "${userMessage}"\n\nUsing the full path to identify each app, pick the single biggest stale process to kill. Prefer [IDLE] ones. State what the app is and why it's safe to kill right now.\nFormat:\n"[AppName] — [RAM]MB — [what it is + why safe]\nkillall '[processname]'"\n2 lines max.` },
+        ]
+        const rec = await callLLM(recPrompt, null, MODELS.GEMMA, 0.3)
+        const response = rec.content || String(result)
+        state.conversation.push({ role: 'user', content: userMessage })
+        state.conversation.push({ role: 'assistant', content: response })
+        state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
+        state.lastDirectDispatch = { tool: direct.tool, args: direct.args }
+        saveState(state)
+        return response
+      }
+
+      // For app-quit shell commands, return a clean message instead of empty string
+      let finalResult = String(result)
+      if (direct.tool === 'runShellCommand' && direct.args.command?.includes('quit app')) {
+        const appMatch = direct.args.command.match(/quit app "([^"]+)"/)
+        const appName = appMatch ? appMatch[1] : 'App'
+        finalResult = finalResult.trim() || `${appName} closed.`
+      }
+
+      state.conversation.push({ role: 'user', content: userMessage })
+      state.conversation.push({ role: 'assistant', content: finalResult })
+      state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
+      state.lastDirectDispatch = { tool: direct.tool, args: direct.args }
+      state.lastTool = direct.tool
+      // WiFi password state machine
+      if (direct.tool === 'switchWifiNetwork' && finalResult.includes('Need the password')) {
+        const ssidM = finalResult.match(/Need the password for "([^"]+)"/)
+        if (ssidM) state.pendingWifiSSID = ssidM[1]
+      } else if (direct.tool === 'switchWifiNetwork' || direct.tool === 'getWifiNetwork') {
+        delete state.pendingWifiSSID
+      }
+      saveState(state)
+      if (process.env.CAPTURE_MODE) {
+        try {
+          const cap = { ts: new Date().toISOString(), message: userMessage, intent: 'direct_dispatch', tier: 'direct', tool_steps: [{ tool: direct.tool, args: JSON.stringify(direct.args), result: String(result).slice(0, 500) }], response: String(result) }
+          appendFileSync(path.join(homedir(), '.junior', 'captures.jsonl'), JSON.stringify(cap) + '\n')
+        } catch {}
+      }
+      return finalResult
+    } catch (err) {
+      const MUSIC_TOOLS = new Set(['playMusic', 'controlMusic', 'playMoreLikeThis', 'playPersonalizedQueue', 'playMusicFromCatalogWithList', 'playSpotify', 'searchAndPlayCatalog', 'addToPlaylist', 'addToQueue', 'loveCurrentTrack', 'enqueuePhoneCommand'])
+      if (MUSIC_TOOLS.has(direct.tool)) {
+        const isNotReady = err.message.includes('-609') || err.message.includes('Connection is invalid') || err.message.includes('not ready')
+        const msg = isNotReady
+          ? "Apple Music isn't responding. Open it manually, wait a moment, then try again."
+          : `Music error: ${err.message.split('\n')[0]}`
+        state.conversation.push({ role: 'user', content: userMessage })
+        state.conversation.push({ role: 'assistant', content: msg })
+        state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
+        saveState(state)
+        return msg
+      }
+      console.log(`[agent] direct dispatch failed: ${err.message} — falling through to LLM`)
+    }
+  }
+
+  // universal cancel — wipes all pending state + active sessions
+  const msgNormCancel = userMessage.trim().toLowerCase().replace(/[.!?,;]+$/, '')
+  const HARD_CANCEL = new Set([
+    'cancel', 'cancel that', 'cancel it', 'abort', 'abort that',
+    'never mind', 'nevermind', 'nvm', 'nm',
+    'forget it', 'forget that', 'ignore that', 'disregard',
+    'scratch that', 'scrap that', 'stop that', 'no stop',
+  ])
+  if (HARD_CANCEL.has(msgNormCancel)) {
+    const cleared = []
+    if (state.pendingEmails?.[userId])         { delete state.pendingEmails[userId];         cleared.push('email draft') }
+    if (state.pendingAttachments?.[userId])    { delete state.pendingAttachments[userId];    cleared.push('attachment') }
+    if (state.pendingAttachmentList?.[userId]) { delete state.pendingAttachmentList[userId]; cleared.push('file search') }
+    if (state.pendingEmailList?.[userId])      { delete state.pendingEmailList[userId];      cleared.push('email list') }
+    if (state.activeSessions?.[userId])        { delete state.activeSessions[userId];        cleared.push('session') }
+    saveState(state)
+    console.log(`[agent] hard cancel: cleared [${cleared.join(', ') || 'nothing pending'}]`)
+    return cleared.length > 0 ? 'Cancelled.' : "Got it."
+  }
+
+  // correction prefix — "no actually X", "wait I meant X", "actually X"
+  const CORRECTION_RE = /^(?:no[,.]?\s+(?:wait[,.]?\s+)?|wait[,.]?\s+|actually[,.]?\s+|nah[,.]?\s+|no\s+i\s+meant?\s+|i\s+meant?\s+|not\s+that[,.]?\s+)(.*)/i
+  const correctionMatch = userMessage.trim().match(CORRECTION_RE)
+  if (correctionMatch) {
+    const corrected = correctionMatch[1].trim()
+    if (corrected) {
+      if (state.pendingEmails?.[userId])         delete state.pendingEmails[userId]
+      if (state.pendingAttachments?.[userId])    delete state.pendingAttachments[userId]
+      if (state.pendingAttachmentList?.[userId]) delete state.pendingAttachmentList[userId]
+      if (state.activeSessions?.[userId])        delete state.activeSessions[userId]
+      saveState(state)
+      const corrDirect = resolveDirectCommand(corrected)
+      if (corrDirect) {
+        console.log(`[agent] correction → direct dispatch: ${corrDirect.tool}`)
+        try {
+          const res = await executeTool({ function: { name: corrDirect.tool, arguments: JSON.stringify(corrDirect.args) } })
+          state.conversation.push({ role: 'user', content: userMessage })
+          state.conversation.push({ role: 'assistant', content: String(res) })
+          state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
+          state.lastDirectDispatch = { tool: corrDirect.tool, args: corrDirect.args }
+          saveState(state)
+          return String(res)
+        } catch (err) {
+          console.log(`[agent] correction dispatch failed: ${err.message}`)
+        }
+      }
+      // no direct match — fall through with corrected message to LLM
+      userMessage = corrected
+      console.log(`[agent] correction → LLM: "${corrected}"`)
+    }
+  }
+
+  // clear history on explicit request
+  const CLEAR_PHRASES = ['ignore the previous', 'ignore previous', 'forget previous', 'clear chat', 'clear history', 'clear conversation', 'start fresh', 'start over', 'reset context']
+  if (CLEAR_PHRASES.some(p => userMessage.toLowerCase().includes(p))) {
+    state.conversation = []
+    saveState(state)
+    console.log('[agent] cleared conversation history')
+    return 'Conversation history cleared.'
+  }
+
+  // quiet / voice mode toggles
+  const msgLower = userMessage.toLowerCase()
+  if (msgLower.includes('quiet mode') || msgLower.includes('quite mode')) {
+    state.quietMode = true
+    saveState(state)
+    return '🔇 Quiet mode on — I\'ll reply as text only.'
+  }
+  if (msgLower.includes('voice mode') || msgLower.includes("i'm back") || msgLower.includes('im back')) {
+    state.quietMode = false
+    saveState(state)
+    return '🔊 Voice mode on — I\'ll reply with audio.'
+  }
+
+  // Observer mode commands
+  {
+    const mm = msgLower.trim().replace(/[.!?]+$/, '')
+    const modeMatch =
+      /^junior\s+pause(\s+(\d+)\s*(min|minute|minutes|hour|hours|h))?$/.exec(mm) ||
+      /^pause\s+junior(\s+(\d+)\s*(min|minute|minutes|hour|hours|h))?$/.exec(mm)
+    if (modeMatch) {
+      let autoMin = null
+      if (modeMatch[2]) {
+        const n = parseInt(modeMatch[2], 10)
+        const unit = modeMatch[3] ?? 'min'
+        autoMin = /^h/.test(unit) ? n * 60 : n
+      }
+      try {
+        const { setMode } = await import('../observer/modeManager.js')
+        await setMode('passive', 'user request', autoMin)
+      } catch {}
+      return autoMin
+        ? `Going quiet for ${autoMin}min — still logging.`
+        : 'Going quiet — still logging.'
+    }
+
+    if (/^(junior\s+)?private(\s+mode)?$/.test(mm)) {
+      try {
+        const { setMode } = await import('../observer/modeManager.js')
+        await setMode('private', 'user request')
+      } catch {}
+      return 'Private mode on. Nothing logged.'
+    }
+
+    if (/^(junior\s+)?resume$/.test(mm) || mm === 'junior resume') {
+      try {
+        const { setMode } = await import('../observer/modeManager.js')
+        await setMode('active', 'user request')
+      } catch {}
+      return "I'm watching again."
+    }
+
+    if (/^(junior\s+)?mute$/.test(mm)) {
+      try {
+        const { setMode } = await import('../observer/modeManager.js')
+        await setMode('passive', 'muted')
+      } catch {}
+      return 'Muted — still logging, won\'t proactively message.'
+    }
+
+    if (/^(what('?s| is) (the )?mode|junior mode|mode status)$/.test(mm)) {
+      try {
+        const { getMode } = await import('../observer/modeManager.js')
+        return `Mode: ${getMode()}`
+      } catch { return 'Mode: active' }
+    }
+  }
+
+  // privacy commands — natural language reading control
+  {
+    const currentApp = (() => { try { return getLiveContext().activity?.now?.appName ?? null } catch { return null } })()
+    const privacyIntent = await checkPrivacyIntent(userMessage, currentApp)
+    if (privacyIntent) {
+      let reply
+      switch (privacyIntent.action) {
+        case 'block':
+          if (privacyIntent.target === 'all') { setReadingMode('blind'); reply = '🔒 Not reading anything now.' }
+          else { blockApp(privacyIntent.target); reply = `Got it — not reading ${privacyIntent.target} anymore.` }
+          break
+        case 'unblock':
+          if (privacyIntent.target === 'all') { clearAllBlocks(); reply = '👁 Reading everything again.' }
+          else { unblockApp(privacyIntent.target); reply = `Back to reading ${privacyIntent.target}.` }
+          break
+        case 'clear':
+          clearAllBlocks()
+          reply = '👁 Reading everything again.'
+          break
+        case 'private':
+          setReadingMode('blind')
+          reply = '🔒 Gone private — not reading anything.'
+          break
+        case 'status': {
+          const status = getReadingStatus()
+          if (status.mode === 'blind') reply = '🔒 Not reading anything.'
+          else if (status.isReadingEverything) reply = '👁 Reading everything right now.'
+          else reply = `Not reading: ${status.blocked.join(', ')}`
+          break
+        }
+        default: reply = null
+      }
+      if (reply) {
+        const s = loadState()
+        s.conversation.push({ role: 'user', content: userMessage })
+        s.conversation.push({ role: 'assistant', content: reply })
+        s.conversation = s.conversation.length > 48 ? s.conversation.slice(16) : s.conversation
+        saveState(s)
+        return reply
+      }
+    }
+  }
+
+  // compress history when it grows too long
+  if (state.conversation.length > 24) {
+    const toCompress = state.conversation.splice(0, 10)
+    try {
+      const summary = await summariseHistory(toCompress)
+      state.conversation.unshift({ role: 'system', content: `[Earlier conversation]: ${summary}` })
+      console.log('[agent] compressed 10 messages into summary')
+    } catch {
+      state.conversation.unshift(...toCompress.slice(-2))
+    }
+    saveState(state)
+  }
+
+  const msgNorm = userMessage.trim().toLowerCase()
+  const bareNumber = /^\d+$/.test(userMessage.trim())
+  let effectiveMessage = userMessage
+
+  const SIMPLE_GREETINGS = new Set(['hi', 'hey', 'hello', 'yo', 'sup', "what's up", 'wassup', 'hiya', 'heya'])
+  const isSimpleGreeting = SIMPLE_GREETINGS.has(effectiveMessage.toLowerCase().trim())
+
+  // Morning brief shortcut — gm / brief / morning → deliver brief and return text
+  const BRIEF_TRIGGERS = new Set(['gm', 'brief', 'morning', 'morning brief', 'daily brief', 'gm brief', 'morning rundown'])
+  if (BRIEF_TRIGGERS.has(msgNorm)) {
+    try {
+      const { deliverBrief } = await import('../recommendations/morningBrief.js')
+      const result = await deliverBrief({ manual: true })
+      return result?.textVersion ?? 'Nothing pressing right now.'
+    } catch (e) {
+      console.warn('[agent] brief error:', e.message)
+      return `Brief failed: ${e.message}`
+    }
+  }
+
+  // clear stale file list when user starts a new search
+  if (/\b(find|search|look for|locate|where is|where are)\b/.test(msgNorm) && state.pendingAttachmentList?.[userId]) {
+    delete state.pendingAttachmentList[userId]
+    saveState(state)
+  }
+
+  // intercept: user acting on pending file list
+  const pendingFileList = state.pendingAttachmentList?.[userId] ?? null
+  if (pendingFileList && pendingFileList.length > 0) {
+    let targetIdx = -1
+    if (bareNumber) {
+      targetIdx = parseInt(userMessage.trim(), 10) - 1
+    } else if (/\b(latest|newest|first|1st|top)\b/.test(msgNorm)) {
+      targetIdx = 0
+    } else if (/\b(second|2nd)\b/.test(msgNorm)) {
+      targetIdx = 1
+    } else if (/\b(third|3rd)\b/.test(msgNorm)) {
+      targetIdx = 2
+    } else {
+      const inlineNum = msgNorm.match(/\b(\d+)\b/)
+      if (inlineNum) targetIdx = parseInt(inlineNum[1], 10) - 1
+    }
+
+    if (targetIdx >= 0 && targetIdx < pendingFileList.length) {
+      const chosen = pendingFileList[targetIdx]
+      const wantsEmail = /\b(email|mail)\b/.test(msgNorm)
+
+      if (wantsEmail) {
+        if (!state.pendingAttachments) state.pendingAttachments = {}
+        if (!Array.isArray(state.pendingAttachments[userId])) state.pendingAttachments[userId] = []
+        state.pendingAttachments[userId].push(chosen.path)
+        delete state.pendingAttachmentList[userId]
+        saveState(state)
+        return `Got it — *${chosen.name}* queued. Tell me who to send it to.`
+      } else {
+        if (!state.pendingAttachments) state.pendingAttachments = {}
+        if (!Array.isArray(state.pendingAttachments[userId])) state.pendingAttachments[userId] = []
+        state.pendingAttachments[userId].push(chosen.path)
+        delete state.pendingAttachmentList[userId]
+        saveState(state)
+        return `Got it — *${chosen.name}* (${chosen.modified}) added. Say 'email it to [address]'.`
+      }
+    }
+  }
+
+  // intercept: user picked from email list
+  const pendingEmailList = state.pendingEmailList?.[userId] ?? null
+  if (pendingEmailList && bareNumber) {
+    const num = parseInt(userMessage.trim(), 10)
+    if (num >= 1 && num <= pendingEmailList.length) {
+      const email = pendingEmailList[num - 1]
+      effectiveMessage = `Fetch the full content of email id=${email.id} (subject: "${email.subject}", from: ${email.sender}) and summarize it for me`
+      delete state.pendingEmailList[userId]
+      saveState(state)
+      console.log(`[agent] email list intercept → ${email.subject}`)
+    }
+  }
+
+  // expire stale sessions (30 min timeout)
+  const SESSION_TTL_MS = 30 * 60 * 1000
+  if (state.activeSessions?.[userId]?.since && Date.now() - state.activeSessions[userId].since > SESSION_TTL_MS) {
+    console.log(`[agent] session expired: ${state.activeSessions[userId].type}`)
+    delete state.activeSessions[userId]
+    saveState(state)
+  }
+
+  // active session
+  const activeSession = state.activeSessions?.[userId] ?? null
+  if (activeSession) console.log(`[agent] active session: ${activeSession.type}/${activeSession.contact || ''}`)
+
+  // release session on explicit exit
+  const SESSION_EXIT = ['done', 'exit', 'quit', 'stop', 'enough', 'close', 'leave', 'switch', 'change', 'never mind', 'cancel']
+  if (activeSession && SESSION_EXIT.some(p => msgNorm === p || msgNorm.startsWith(p + ' ') || msgNorm.endsWith(' ' + p))) {
+    const s = loadState()
+    if (!s.activeSessions) s.activeSessions = {}
+    delete s.activeSessions[userId]
+    saveState(s)
+    console.log(`[agent] session released: ${activeSession.type}`)
+  }
+
+  // for voice: don't let messaging session lock the intent — route freely
+  // the session stays alive (contact context stays in system prompt) but intent is classified by router
+  const sessionForClassify = (isVoice && activeSession?.type !== 'music')
+    ? null
+    : activeSession
+
+  const hasPendingFileList = (state.pendingAttachmentList?.[userId]?.length ?? 0) > 0
+  const hasPendingEmail    = !!state.pendingEmails?.[userId]
+  const hasActiveSession   = !!sessionForClassify
+
+  // ── Scheduling-plan gate → Task Execution Engine ────────────────────────────────
+  // A multi-item plan ("workout at 6:30 and wind down by 11", or the strategist's own suggestion the
+  // user approved) → the Task Engine decomposes it, creates every reminder, and verifies each. A
+  // single "remind me to X at Y" falls through to the fast deterministic resolver below.
+  const SCHEDULE_RE = /\b(schedule|remind me|set (a )?reminder|plan my (day|evening)|block (out )?time|wind ?down|work ?out|gym)\b/i
+  const timeRefs = (effectiveMessage.match(/\b(\d{1,2}(:\d{2})?\s*(a\.?m\.?|p\.?m\.?)?|in \d+ ?(min|minute|hour)|tonight|tomorrow morning|by \d{1,2}|at \d{1,2})\b/gi) || []).length
+
+  // ── Routine-GENERATION gate → Junior designs a recurring daily plan ─────────────
+  // "make/build me a schedule (for workouts/walks/sleep)" with NO times given → Junior designs a
+  // personalised routine grounded in his real habits, schedules today, and saves it to recur daily.
+  const ROUTINE_RE = /\b(make|build|create|set up|design|come up with|give me|plan)\b.{0,24}\b(schedule|routine|timetable|day ?plan|daily plan)\b/i
+  if (!hasActiveSession && !hasPendingEmail && !hasPendingFileList && ROUTINE_RE.test(effectiveMessage) && timeRefs < 2) {
+    try {
+      const { runRoutineTask } = await import('./taskEngine.js')
+      const r = await runRoutineTask(effectiveMessage)
+      if (r.routine.length) { console.log(`[agent] routine task → designed ${r.routine.length} items`); return r.reply }
+    } catch (e) { console.error('[agent] routine task error:', e.message) }
+  }
+
+  // ── Messaging / follow-up gate (task type #2) → draft, stage for approval, never auto-send ──────
+  // Fires only on a COMPLETE instruction that names a person AND the content ("text X that/about…",
+  // "follow up with X", "reply to X saying…"). A bare "message X" still opens the interactive session.
+  const MESSAGE_RE = /\b(?:follow ?up|check in)\b[^.]*\bwith\s+([a-z][\w' ]{1,30}?)\b|\b(?:text|message|whatsapp|dm|imessage|tell|reply to|remind)\s+([a-z][\w' ]{1,30}?)\s+(?:that|about|saying|to say|to tell|and (?:say|tell|ask))\b/i
+  if (!hasActiveSession && !hasPendingEmail && !hasPendingFileList && !state.pendingOutbound?.[userId] && MESSAGE_RE.test(effectiveMessage)) {
+    try {
+      const { runMessageTask } = await import('./taskEngine.js')
+      const r = await runMessageTask(effectiveMessage, { userId, state, save: saveState })
+      if (r.staged || r.reply) { console.log(`[agent] message task → ${r.staged ? 'staged draft' : 'clarify'}`); return r.reply }
+    } catch (e) { console.error('[agent] message task error:', e.message) }
+  }
+
+  if (!hasActiveSession && !hasPendingEmail && !hasPendingFileList && SCHEDULE_RE.test(effectiveMessage) && timeRefs >= 2) {
+    try {
+      const { runScheduleTask } = await import('./taskEngine.js')
+      const r = await runScheduleTask(effectiveMessage)
+      if (r.results.length) {
+        console.log(`[agent] schedule task → ${r.results.filter(x => x.ok).length}/${r.results.length} items`)
+        return r.done ? `Done — scheduled:\n${r.reply}` : `Scheduled what I could:\n${r.reply}`
+      }
+    } catch (e) { console.error('[agent] schedule task error:', e.message) }
+  }
+
+  // ── Deterministic research gate (gemma-only, no tool-calling needed) ─────────────
+  // "research/check/look up X", "latest price/trends", "how much …" → run the web search in
+  // CODE, then let gemma synthesize from the real results. Reliable regardless of the model's
+  // (weak) tool-calling — this is the step-decomposition approach: code does the hard part,
+  // the model just writes the answer over real data. Fixes "I don't have a tool for that".
+  const RESEARCH_RE = /\b(research|look up|find out|search (for|the web|online)|google it|check (for|the latest|online)|how much (does|do|is|are|did|has|have|would)|what'?s the (price|cost|latest)|latest (news|price|prices|trend|trends|on)|hiring trends?|job (listing|trend|market|opening)|trends? (in|for|of)|compare prices|news (on|about)|going rate|current price)\b/i
+
+  // ── Job-search gate: LIVE listings with application links (deterministic, code does the work) ──
+  // "Find job roles for me, cities - i prefer banglore, pune, hydrabad" went to a tool-less general
+  // chat and waffled; the job fetchers existed but only ran in the nightly digest. Real ask → real
+  // listings, typos included.
+  const JOB_RE      = /\b(jobs?|hirings?|openings?|vacanc(?:y|ies)|placements?|internships?|naukri|job roles?)\b/i
+  const JOB_VERB_RE = /\b(find|look|search|show|list|give|get|pull|discover|fetch|apply|need|want|dhundo|labh|batao)\b/i
+  if (!hasActiveSession && !hasPendingEmail && !hasPendingFileList && JOB_RE.test(effectiveMessage) && JOB_VERB_RE.test(effectiveMessage)) {
+    try {
+      const CITY_CANON = { banglore: 'Bangalore', bengaluru: 'Bangalore', bangalore: 'Bangalore', hydrabad: 'Hyderabad', hyderabad: 'Hyderabad', pune: 'Pune', chennai: 'Chennai', mumbai: 'Mumbai', delhi: 'Delhi', noida: 'Noida', gurgaon: 'Gurgaon', gurugram: 'Gurgaon', kolkata: 'Kolkata', remote: 'remote' }
+      const found = [...new Set((effectiveMessage.toLowerCase().match(/\b(bangalore|bengaluru|banglore|pune|hyderabad|hydrabad|chennai|mumbai|delhi|noida|gurgaon|gurugram|kolkata|remote)\b/g) || []))]
+      let cities = found.map(c => CITY_CANON[c]).filter(Boolean)
+      if (/\bsouth india\b/i.test(effectiveMessage)) cities = [...new Set([...cities, 'Bangalore', 'Hyderabad', 'Pune', 'Chennai'])]
+      const { searchJobsLive } = await import('../jobDiscovery.js')
+      const r = await searchJobsLive({ locations: cities.length ? cities : null })
+      if (r.jobs.length) {
+        console.log(`[agent] job gate → ${r.jobs.length} live listings (${r.scanned} scanned)`)
+        // Rich cards for the app (tap to open, one-tap outreach draft); text stays the fallback.
+        if (rich) rich.blocks.push({
+          type: 'cards',
+          cards: r.jobs.map((j, i) => ({
+            title: j.title, subtitle: `${j.company}${j.location ? ` — ${j.location}` : ''}`, url: j.url,
+            actions: [{ label: 'Draft outreach', command: `draft outreach for the ${j.title} role at ${j.company}` }],
+          })),
+        })
+        const list = r.jobs.map((j, i) => `${i + 1}. *${j.title}* — ${j.company}${j.location ? ` (${j.location})` : ''}\n${j.url}`).join('\n\n')
+        return `Live openings matching your profile${cities.length ? ` (${cities.join(', ')})` : ''} — links go straight to the application:\n\n${list}\n\nSay the number and I'll draft the outreach for it.`
+      }
+      console.log('[agent] job gate: no listings — falling through')
+    } catch (e) { console.error('[agent] job gate error:', e.message) }
+  }
+
+  // ── Research → ACTION gate (task type #3) ───────────────────────────────────────
+  // A research query that ALSO carries a follow-up action ("…and remind me tonight", "…and draft X",
+  // "…and save it"). Junior researches, then acts — safe actions run, outward ones (message) stage for
+  // approval. Must precede the plain research gate so the action clause isn't dropped.
+  const RESEARCH_ACTION_RE = /\b(?:and|then|,)\s+(?:remind me|set a reminder|draft|message|text|save (?:it|this|that)|note (?:it|this|that)|add (?:it|a reminder)|order|buy)\b/i
+  // Broader lookup trigger for THIS gate — the action clause already proves intent, so accept the
+  // everyday "find/get me the cheapest/best X", "price of", "where can I" phrasings RESEARCH_RE omits.
+  const LOOKUP_RE = /\b(research|look up|find (?:out|me|the|a)|search|google|check|how much|price|cheapest|best|compare|latest|news|where (?:can|to)|options for)\b/i
+  if (!hasActiveSession && !hasPendingEmail && !hasPendingFileList && (RESEARCH_RE.test(effectiveMessage) || LOOKUP_RE.test(effectiveMessage)) && RESEARCH_ACTION_RE.test(effectiveMessage)) {
+    try {
+      const { runResearchAction } = await import('./taskEngine.js')
+      const r = await runResearchAction(effectiveMessage, { userId, state, save: saveState })
+      if (r.reply) { console.log(`[agent] research→action → ${r.action || 'answer'}`); return r.reply }
+    } catch (e) { console.error('[agent] research→action error:', e.message) }
+  }
+
+  if (!hasActiveSession && !hasPendingEmail && !hasPendingFileList && RESEARCH_RE.test(effectiveMessage)) {
+    // "Know the space first": decompose into aspects → search each angle → synthesize with
+    // verified/not-verified labels. This is what makes EVERY info ask behave like the
+    // restaurant example (names + dishes + reviews + timings), not just recommend-shaped ones.
+    try {
+      const { aspectResearch } = await import('./aspectResearch.js')
+      // Live "working" steps stream to the app while the research runs (Claude-style visibility).
+      const onStep = async (s) => {
+        try { const { broadcastSSE } = await import('../api/server.js'); broadcastSSE({ type: 'work_step', text: s }) } catch {}
+      }
+      const r = await aspectResearch(effectiveMessage, { onStep })
+      if (r.reply) {
+        console.log(`[agent] research gate → aspect pipeline (${r.aspects?.join(', ')})`)
+        if (rich) rich.blocks.push({
+          type: 'question', question: 'Want the full deep dive?',
+          options: [
+            { label: '🔎 Go deep', command: `deep search ${effectiveMessage.slice(0, 180)}` },
+            { label: "That's enough", command: null },
+          ],
+        })
+        return r.reply
+      }
+    } catch (e) { console.error('[agent] aspect research error:', e.message) }
+    // Fallback: single-search synthesis (aspect plan failed or zero results)
+    try {
+      const { webSearch } = await import('../tools/webSearch.js')
+      // Scraper backends (mojeek/ddg html) do badly on long conversational queries — strip the
+      // address/filler words so the actual subject reaches the search engine.
+      const q = effectiveMessage
+        .replace(/\b(junior|please|can you|could you|would you|will you|for me|right now|also|btw|bhai|yaar)\b/gi, ' ')
+        .replace(/\s+/g, ' ').trim()
+      let results = await webSearch(q || effectiveMessage)
+      // Distilled query can occasionally over-strip → one fallback pass with the raw message.
+      if (!Array.isArray(results) || !results.length) results = await webSearch(effectiveMessage)
+      if (Array.isArray(results) && results.length) {
+        const ctx = results.slice(0, 8).map((r, i) => `${i + 1}. ${r.title}\n${r.snippet}\n${r.url}`).join('\n\n')
+        const answer = await callLLM([
+          { role: 'system', content: 'You are Junior, explaining things to Manvir the way a brilliant, warm teacher would — not a search box. Using ONLY the live web results below, TEACH him: give the direct answer first, then the WHY and the context/trade-offs that matter, in plain conversational language. Use real names, numbers, prices, dates from the results. Match depth to the question (a quick fact stays short; "explain X" gets a real, structured explanation). Anticipate his next question. If the results fall short, say what you found and offer to dig deeper. Never invent facts.' },
+          { role: 'user', content: `Question: ${effectiveMessage}\n\nLive web results:\n${ctx}` },
+        ], null, MODEL_MAP.normal, 0.4)
+        console.log('[agent] research gate → webSearch + synthesize')
+        return typeof answer === 'string' ? answer : (answer?.content || 'Found results but could not summarize.')
+      }
+      // He explicitly asked for live info and every backend came back empty — be honest instead of
+      // silently falling through to a no-data model answer (the "it didn't even search" complaint).
+      console.warn('[agent] research gate: no web results', results?.error || '(empty)')
+      return "I tried to search the web for that but every search backend came back empty just now — that happens when they're rate-limiting me. Ask me again in a minute and I'll retry, or tell me to go deep and I'll queue a proper background search."
+    } catch (e) { console.error('[agent] research gate error:', e.message) }
+  }
+
+  // Fast routes: intents where classifyIntent T1 (regex, 0ms) or T2 (4s-max LLM) can resolve
+  // without needing the router's granular LLM call.
+  // Only apply when no pending state or active session — those need the router's context locks.
+  const FAST_ROUTES = {
+    chat:      { tier: 'normal',  intent: 'general' },
+    proactive: { tier: 'normal',  intent: 'general' },
+    music:     { tier: 'complex', intent: 'system_media' },
+    memory:    { tier: 'complex', intent: 'memory' },
+    reminder:  { tier: 'complex', intent: 'system_calendar' },
+  }
+
+  let tier, intent
+  if (isVoice) {
+    // Skip both classify calls for voice (~1.7s saved). Direct-dispatch above already
+    // handles media/wifi/bluetooth/reminder commands. Conversational voice is normal/general.
+    tier   = 'normal'
+    intent = 'general'
+    console.log('[agent] voice: skipped classify → tier:normal, intent:general')
+  } else if (!hasPendingEmail && !hasPendingFileList && !hasActiveSession) {
+    // Classifier failure must never kill the turn — fall through to the full router, then default.
+    try {
+      const preClass = await classifyIntent(effectiveMessage)
+      console.log(`[agent] pre-classify: ${preClass.intent} (${preClass.tier}, ${preClass.latencyMs}ms)`)
+      const fastRoute = FAST_ROUTES[preClass.intent]
+      if (fastRoute) {
+        tier   = fastRoute.tier
+        intent = fastRoute.intent
+      }
+    } catch (e) { console.error('[agent] pre-classify failed:', e.message) }
+  }
+
+  if (!tier) {
+    try {
+      ;({ tier, intent } = await classify(effectiveMessage, {
+        hasPendingFileList, hasPendingEmail, activeSession: sessionForClassify,
+        recentHistory: state.conversation.slice(-4),
+      }))
+    } catch (e) {
+      console.error('[agent] classify failed — defaulting to complex/general:', e.message)
+      tier = 'complex'; intent = 'general'
+    }
+  }
+
+  // Voice conversational turns use the non-thinking 7B model — ~120ms first-token vs ~5s
+  const model = (isVoice && tier === 'normal') ? MODEL_MAP.voice : MODEL_MAP[tier]
+  console.log(`[agent] tier: ${tier} | model: ${model} | intent: ${intent}`)
+
+  // Skip memory extraction for system/file/media intents — nothing memorisable in those
+  const SKIP_MEMORY_INTENTS = new Set(['system_hardware', 'system_apps', 'system_media', 'system_screen', 'file', 'email_read'])
   const t3 = Date.now()
-  const actionsThisTurn = await extractAndSaveMemory(userMessage)
-  console.log(`[agent] memory extraction: ${Date.now() - t3}ms | ops: ${actionsThisTurn.length}`)
+  const actionsThisTurn = (tier === 'normal' || SKIP_MEMORY_INTENTS.has(intent))
+    ? []
+    : await (async () => {
+        try { const { getControl } = await import('../config/controls.js'); if (!getControl('memory.factExtraction')) return [] } catch {}
+        return extractAndSaveMemory(effectiveMessage).catch(e => { console.error('[agent] memory extraction failed:', e.message); return [] })
+      })()
+  if (actionsThisTurn.length > 0) console.log(`[agent] memory extraction: ${Date.now() - t3}ms | ops: ${actionsThisTurn.length}`)
 
-  // Step 4 — load memory index (skipped for normal tier — greetings don't need it)
-  const HISTORY_LIMIT = { normal: 0, thinking: 6, complex: 14 }
+  // Explicit verbal closure — "done", "ho gaya", "bhej diya", etc.
+  // Runs on every message but costs zero model calls unless a completion phrase is present.
+  try {
+    const { checkExplicitClosure } = await import('../memory/closureMatcher.js')
+    const closed = await checkExplicitClosure(userMessage)
+    if (closed) {
+      actionsThisTurn.push(`Commitment marked done: "${closed.what}"${closed.person ? ` (re: ${closed.person})` : ''}`)
+    }
+  } catch (e) {
+    console.warn('[agent] explicit closure check failed:', e.message)
+  }
+
+  // normal was 2 (cache-speed optimisation) — but 2 messages = ONE exchange of context, which is why
+  // Junior couldn't hold a conversation thread or remember what was just asked. 8 costs ~0.3-0.5s of
+  // prompt eval on E4B; a coherent conversation is worth far more than that.
+  const HISTORY_LIMIT = { normal: 8, complex: 10 }
   const historyLimit = HISTORY_LIMIT[tier] ?? 6
-  const memoryIndex = tier !== 'normal' ? await getMemoryIndex() : ''
-  const memoryContext = null
+  // Always load — it's ~900 chars, sits in the cache-stable prefix, and normal-tier chat (most of
+  // the conversation) going memory-blind was a big part of "Junior doesn't know me / forgets".
+  // A broken index file must degrade to "no memory this turn", never kill the turn.
+  const memoryIndex = await getMemoryIndex().catch(e => { console.error('[agent] memory index failed:', e.message); return '' })
 
-  // Step 5 — build system prompt with actions taken
-  const systemPrompt = buildSystemPrompt(memoryContext, memoryIndex, actionsThisTurn, tier)
-  const systemMessage = { role: 'system', content: systemPrompt }
-  console.log(`[agent] system prompt length: ${systemPrompt.length} chars`)
+  const { stable: systemPrompt, live: liveContextNote } = buildSystemPromptParts(null, memoryIndex, actionsThisTurn, tier, intent, activeSession, isVoice)
+  const _sph = (await import('crypto')).createHash('md5').update(systemPrompt).digest('hex').slice(0, 8)
+  console.log(`[agent] system prompt: ${systemPrompt.length} chars (+${liveContextNote.length} live tail) hash=${_sph}`)
 
-  // Step 6 — build messages with tiered history
-  const trimmedHistory = state.conversation.slice(-historyLimit)
+  const NOISE_RESPONSES = new Set([
+    "I wasn't able to complete that. Please try again.",
+    "I can't do that yet.",
+    'Sorry, I ran into an error reaching the model. Please try again.',
+  ])
+  // ANCHORED window (KV-cache alignment): a plain slice(-N) SLIDES one message every turn, so
+  // the token prefix after the system prompt differed on every call and llama.cpp re-prefilled
+  // the whole history each time (measured 2026-07-05). Anchor the window start to a multiple of
+  // 8: for several turns the window only EXTENDS (prefix cache hit), then re-bases once.
+  const HIST_STRIDE = 8
+  const anchorStart = Math.max(0, Math.floor((state.conversation.length - historyLimit) / HIST_STRIDE) * HIST_STRIDE)
+  const trimmedHistory = (historyLimit > 0 ? state.conversation.slice(anchorStart) : [])
+    .filter(m => !(m.role === 'assistant' && NOISE_RESPONSES.has(m.content)))
+  const normalizedHistory = trimmedHistory.map(m =>
+    m.role === 'system' ? { role: 'user', content: `[Earlier context]: ${m.content}` } : m
+  )
   const messages = [
-    systemMessage,
-    ...trimmedHistory,
-    { role: 'user', content: userMessage },
+    { role: 'system', content: systemPrompt },
+    ...normalizedHistory,
   ]
+
+  // auto-inject person context when a known person is mentioned
+  if (tier !== 'normal') {
+    try {
+      const { buildPersonNameMap } = await import('../messaging/summaryUtils.js')
+      const { getPersonSummaries, getOpenLoops, formatPersonContext } = await import('../messaging/summaryRetrieval.js')
+
+      // Build map: people.json names + file-based keys + hardcoded nicknames
+      const baseMap = buildPersonNameMap()
+      const NICKNAMES = {
+        'harry':      'harmander_bhaji',
+        'harmander':  'harmander_bhaji',
+        'bhaji':      'harmander_bhaji',
+        'karam':      'karam_chd',
+        'karam paji': 'karam_chd',
+      }
+      // Also map first segment of every summaries/people file
+      try {
+        const { readdirSync } = await import('fs')
+        const { join } = await import('path')
+        const { homedir } = await import('os')
+        const pDir = join(homedir(), '.junior', 'summaries', 'people')
+        for (const f of readdirSync(pDir).filter(f => f.endsWith('.jsonl'))) {
+          const key   = f.replace(/\.jsonl$/, '')
+          const first = key.split('_')[0]
+          baseMap[key]   = key
+          if (first && first.length > 2 && !baseMap[first]) baseMap[first] = key
+        }
+      } catch {}
+      const nameMap = { ...baseMap, ...NICKNAMES }
+
+      // Sort longest first to avoid partial matches ('har' before 'harmander')
+      const sorted  = Object.keys(nameMap).sort((a, b) => b.length - a.length)
+      const msgLower = effectiveMessage.toLowerCase()
+      let mentionedKey = null
+      for (const name of sorted) {
+        if (msgLower.includes(name)) { mentionedKey = nameMap[name]; break }
+      }
+      if (mentionedKey) {
+        const recentSummaries = getPersonSummaries(mentionedKey, 3)
+        const openLoops      = getOpenLoops(mentionedKey)
+        const personCtx      = formatPersonContext(recentSummaries, openLoops, 500)
+        if (personCtx) {
+          messages.push({ role: 'system', content: `[Relationship context]\n${personCtx}` })
+        }
+      }
+    } catch {}
+  }
+
+  // inject file search results
+  const fileSearchContext = state.pendingAttachmentList?.[userId] ?? []
+  if (fileSearchContext.length > 0 && tier !== 'normal') {
+    const list = fileSearchContext.map((f, i) => `${i + 1}. ${f.name} (${f.modified}, ${f.size}): ${f.path}`).join('\n')
+    messages.push({ role: 'system', content: `[File search results — use EXACT paths]:\n${list}\nTo email: sendEmail with attachmentPaths. To read: readFile(path).` })
+  }
+
+  // inject pending attachments
+  const pendingPaths = state.pendingAttachments?.[userId] ?? []
+  if (pendingPaths.length > 0 && tier !== 'normal') {
+    const pathList = pendingPaths.map(p => `${path.basename(p)}: ${p}`).join(', ')
+    messages.push({ role: 'system', content: `[Pending files]: ${pathList}\nActions: sendEmail (auto-included) | readFile(path) | writeFile(newPath)` })
+  }
+
+  if (isSimpleGreeting) {
+    messages.push({
+      role: 'system',
+      content: 'This is a casual greeting. Respond in 1 sentence max. Only mention context you actually have from the Right Now section. If that section is empty, just say hey back naturally — do not invent any context.',
+    })
+  }
+
+  // RAG auto-inject: if the user's OWN documents have something relevant, put it directly in
+  // context so Junior answers from them reliably — instead of hoping the small model decides to
+  // call searchKnowledge (which it often doesn't). Only injects above a relevance threshold.
+  try {
+    const { retrieveForContext } = await import('../rag/knowledge.js')
+    const kb = await retrieveForContext(effectiveMessage)
+    if (kb) {
+      messages.push({ role: 'system', content: `[From the user's personal knowledge base — use this to answer if relevant]:\n${kb}` })
+      console.log('[rag] auto-injected knowledge into context')
+    }
+  } catch (e) { console.error('[rag] auto-inject error:', e.message) }
+
+  // CONNECTOR-AWARE ROUTING: tell the model which connectors are live so it reaches for the right
+  // one ("GitHub connected → use its tools for repo questions"). Only on tool-capable turns.
+  if (tier !== 'normal') {
+    try {
+      const { getMcpStatus } = await import('../mcp/mcpClient.js')
+      const live = getMcpStatus().filter(s => s.connected && s.tools > 0)
+      if (live.length) {
+        messages.push({ role: 'system', content: `[Connectors available — prefer these tools when the request matches]: ${live.map(s => `${s.name} (mcp__${s.name}__*)`).join(', ')}. Their tools appear as mcp__<name>__<tool>; call them like any other tool.` })
+      }
+    } catch {}
+  }
+
+  // Continuous working memory: what Junior offered/promised/delivered earlier in this conversation,
+  // so replies stay on-thread and "what were the results?" has something real to point at.
+  if (wmNote) messages.push({ role: 'system', content: wmNote })
+
+  // VOLATILE live context (clock, current activity, this-turn actions) rides AFTER the history:
+  // inside messages[0] it invalidated the KV cache for the whole conversation every minute.
+  if (liveContextNote) messages.push({ role: 'system', content: liveContextNote })
+
+  const userTurn = isVoice
+    ? `${effectiveMessage}\n[Voice request — reply in 1-2 short sentences. Do NOT repeat or paraphrase what was asked.]`
+    : effectiveMessage
+  messages.push({ role: 'user', content: userTurn })
   console.log(`[agent] total messages: ${messages.length} (history: ${trimmedHistory.length}/${historyLimit})`)
 
-  // Step 7 — confirmation intercept for pending email
   const MAX_ITERATIONS = 10
   let iterations = 0
   let finalResponse = null
   let lastCallWasError = false
   const calledTools = new Set()
 
-  const pendingEmail = state.pendingEmails?.[userId] ?? null
-  const pendingAttachmentList = state.pendingAttachmentList?.[userId] ?? null
-  const confirmations = ['yes', 'send', 'send it', 'go ahead', 'confirm', 'ok send']
-  const msgNorm = userMessage.trim().toLowerCase()
-  const isConfirmation = confirmations.some(c => msgNorm === c || msgNorm.startsWith(c))
+  // fast-path: job discovery commands skip the LLM entirely.
+  // Natural phrasings included — "any new jobs for me" got a useless "check Naukri" web-search
+  // answer instead of running HIS pipeline (2026-07-05).
+  if (/\b(run job search|find (?:me )?jobs|job discovery|search jobs now|any (?:new )?jobs|jobs? for me|job openings for me|naukri (?:dhund|dekh))\b/i.test(effectiveMessage)) {
+    try {
+      const { runDiscovery } = await import('../jobDiscovery.js')
+      await send('🔍 Running job discovery now...')
+      await runDiscovery(send)
+    } catch (e) {
+      finalResponse = `❌ Job discovery failed: ${e.message}`
+    }
+    return finalResponse || ''
+  }
 
-  // intercept file selection (user replies with a number after findFile)
-  if (pendingAttachmentList) {
-    const num = parseInt(userMessage.trim(), 10)
-    if (!isNaN(num) && num >= 1 && num <= pendingAttachmentList.length) {
-      const chosen = pendingAttachmentList[num - 1]
-      if (!state.pendingAttachments) state.pendingAttachments = {}
-      state.pendingAttachments[userId] = chosen
-      delete state.pendingAttachmentList[userId]
-      saveState(state)
-      return `Got it — I'll attach \`${chosen.split('/').pop()}\` to your next email.`
+  // intercept pending email confirmation
+  const pendingEmail = state.pendingEmails?.[userId] ?? null
+  const confirmations = ['yes', 'send it', 'go ahead', 'confirm', 'ok send', 'yep', 'sure', 'do it', 'proceed', 'continue', 'yes please', 'ok do it', 'ok yes']
+  const cancellations = ['no', 'nope', 'cancel', 'never mind', 'stop', 'abort', 'cancel search', 'cancel it', 'clear']
+  const isConfirmation = confirmations.some(c => msgNorm === c)
+  const isCancellation = cancellations.some(c => msgNorm === c)
+
+  if (isCancellation) {
+    const s = loadState()
+    const cleared = []
+    if (s.pendingEmails?.[userId]) { delete s.pendingEmails[userId]; cleared.push('email draft') }
+    if (s.pendingAttachmentList?.[userId]) { delete s.pendingAttachmentList[userId]; cleared.push('file search') }
+    if (s.pendingEmailList?.[userId]) { delete s.pendingEmailList[userId]; cleared.push('email list') }
+    if (cleared.length > 0) {
+      saveState(s)
+      finalResponse = 'Cancelled.'
+      iterations = MAX_ITERATIONS
     }
   }
 
   if (pendingEmail && isConfirmation) {
-    console.log('[agent] confirmation intercepted — sending pending email')
+    console.log('[agent] sending pending email')
     try {
       await sendEmail({
         to: pendingEmail.to,
         subject: pendingEmail.subject,
         body: pendingEmail.body,
         threadId: pendingEmail.threadId || null,
-        attachmentPath: pendingEmail.attachmentPath || null,
+        inReplyTo: pendingEmail.inReplyTo || null,
+        attachmentPaths: pendingEmail.attachmentPaths || [],
       })
-      finalResponse = '✅ Email sent to ' + pendingEmail.to
+      const attCount = pendingEmail.attachmentPaths?.length ?? 0
+      finalResponse = `✅ Email sent to ${pendingEmail.to}` + (attCount ? ` with ${attCount} attachment(s)` : '')
     } catch (err) {
       finalResponse = `❌ Failed to send email: ${err.message}`
     }
-    if (!state.pendingEmails) state.pendingEmails = {}
-    delete state.pendingEmails[userId]
+    const s = loadState()
+    if (!s.pendingEmails) s.pendingEmails = {}
+    delete s.pendingEmails[userId]
+    saveState(s)
     iterations = MAX_ITERATIONS
   }
 
   while (iterations < MAX_ITERATIONS) {
+    checkAbort()
     const tLLM = Date.now()
     console.log(`[agent] calling LLM (iteration ${iterations})...`)
     let response
     try {
-      const activeTools = model === 'llama3.2:3b' ? [] : (lastCallWasError ? [] : tools)
-      response = await callLLM(messages, activeTools, model)
+      // Built-in tools for this intent + any tools from connected MCP servers (filesystem,
+      // github, etc.). MCP tools are only offered on tool-capable (non-normal) turns.
+      let intentTools = [...getToolsForIntent(intent), ...getMcpToolDefs()]
+      // Too many tools rot context + confuse a small model → keep only the most relevant ones.
+      if (intentTools.length > 14) {
+        const { selectTools } = await import('./toolSelector.js')
+        // rerank only on the heavy (complex) tier — it's internally gated to fire only when the
+        // shortlist is ambiguous, so clear-cut queries pay no LLM cost; voice stays fast.
+        intentTools = await selectTools(effectiveMessage, intentTools, { topK: 12, rerank: tier === 'complex' })
+      }
+      // use tier (not model) so tools are sent even when both tiers share the same model string
+      const activeTools = tier === 'normal' ? [] : (lastCallWasError ? [] : intentTools)
+      // Stream when this is a final text response (after tools ran) or a normal-tier chat call
+      const isFinalTextCall = calledTools.size > 0 || tier === 'normal'
+      const streamCb = (isFinalTextCall && onStream) ? onStream : null
+      response = await callLLM(messages, activeTools, model, 0, streamCb)
       lastCallWasError = false
     } catch (err) {
       console.error('[agent] callLLM error:', err.message)
-      finalResponse = 'Sorry, I ran into an error reaching the model. Please try again.'
+      const lastToolMsg = [...messages].reverse().find(m => m.role === 'tool')
+      finalResponse = lastToolMsg ? lastToolMsg.content : 'Sorry, I ran into an error reaching the model. Please try again.'
       break
     }
     console.log(`[agent] LLM responded in ${Date.now() - tLLM}ms`)
-    console.log(`[agent] content preview: "${(response.content || '').slice(0, 80)}"`)
-    console.log(`[agent] tool_calls: ${response.tool_calls?.length ?? 0}`)
+    console.log(`[agent] content: "${(response.content || '').slice(0, 80)}" | tool_calls: ${response.tool_calls?.length ?? 0}`)
 
     if (!response.tool_calls || response.tool_calls.length === 0) {
       const content = (response.content || '').trim()
-      const looksLikeToolCall = content.startsWith('{') && content.includes('"name"')
-      if (looksLikeToolCall) {
+
+      // DIAGNOSTIC CAPTURE — gemma's tool-calling works in isolation but fails intermittently in the
+      // live runtime, and clean scripts can't reproduce it. So when gemma emits a TEXT tool-call (the
+      // failure signature: structured tool_calls empty but content carries a tool-call marker), dump the
+      // EXACT request that triggered it → ~/.junior/toolcall_failures.jsonl. This turns the ghost into a
+      // deterministic repro (real messages + the exact tools sent + tier + streaming flag).
+      if (/<\/?\|?tool_call\|?>|\btool_call\s*:|\bcall\s*:\s*\w+\s*[({]/i.test(content)) {
         try {
-          const parsed = JSON.parse(content)
-          if (parsed.name && typeof parsed.name === 'string') {
-            console.log(`[agent] rescued text-as-JSON tool call: ${parsed.name}`)
-            const syntheticCall = {
-              id: `rescued_${Date.now()}`,
-              function: { name: parsed.name, arguments: JSON.stringify(parsed.parameters || parsed.arguments || {}) },
-            }
-            response.tool_calls = [syntheticCall]
-          }
-        } catch (_) {
-          // not valid JSON — fall through to treat as plain text
+          const { appendFileSync } = await import('fs')
+          const { homedir } = await import('os')
+          const { join } = await import('path')
+          appendFileSync(join(homedir(), '.junior', 'toolcall_failures.jsonl'), JSON.stringify({
+            ts: new Date().toISOString(), tier, intent,
+            streamed: !!streamCb,
+            toolsSent: activeTools.map(t => t.function?.name),
+            toolCount: activeTools.length,
+            rawContent: content.slice(0, 600),
+            lastUserMsg: userMessage.slice(0, 200),
+            historyLen: messages.length,
+          }) + '\n')
+          console.log(`[agent] ⚠ text tool-call captured → toolcall_failures.jsonl (tier=${tier}, tools=${activeTools.length}, streamed=${!!streamCb})`)
+        } catch {}
+      }
+
+      // rescue format 0: gemma's marker format "<|tool_call>call: name{loose json}" — the exact bug that
+      // made a real search silently vanish. A marker is EXPLICIT intent to call a tool, so honor it in
+      // ANY tier (incl 'normal'/streaming-final calls where the query was misclassified as chat) and
+      // match the FULL registry. This is what makes a misrouted search actually run instead of leaking.
+      if (content) {
+        const extracted = extractTextToolCall(content, ALL_TOOLS)
+        if (extracted) {
+          console.log(`[agent] rescued marker/loose-json tool call: ${extracted.name}(${extracted.arguments})`)
+          response.tool_calls = [{ id: `rescued_txt_${Date.now()}`, function: { name: extracted.name, arguments: extracted.arguments } }]
+          response.content = null
         }
       }
-      if (!response.tool_calls || response.tool_calls.length === 0) {
+
+      // rescue format 1: pure JSON {"name": "toolName", ...} or {"tool": "toolName", "args": {...}}
+      // skip rescue in normal tier — model has no tools and any tool JSON is hallucinated
+      if (tier !== 'normal' && content.startsWith('{') && (content.includes('"name"') || content.includes('"tool"'))) {
+        try {
+          const parsed = JSON.parse(content)
+          const toolName = parsed.name || parsed.tool
+          if (toolName && typeof toolName === 'string') {
+            console.log(`[agent] rescued JSON tool call: ${toolName}`)
+            response.tool_calls = [{ id: `rescued_${Date.now()}`, function: { name: toolName, arguments: JSON.stringify(parsed.parameters || parsed.arguments || parsed.args || {}) } }]
+            response.content = null
+          }
+        } catch (_) {}
+      }
+
+      // rescue format 2: toolName {"k":"v"} or toolName({"k":"v"})
+      if (tier !== 'normal' && !response.tool_calls?.length) {
+        for (const t of getToolsForIntent(intent)) {
+          const match = content.match(new RegExp(`${t.function.name}\\s*\\(?\\s*(\\{[^}]*\\})\\s*\\)?`, 's'))
+          if (match) {
+            try {
+              const args = JSON.parse(match[1])
+              console.log(`[agent] rescued inline JSON tool call: ${t.function.name}`)
+              response.tool_calls = [{ id: `rescued_${Date.now()}`, function: { name: t.function.name, arguments: JSON.stringify(args) } }]
+              response.content = null
+              break
+            } catch (_) {}
+          }
+        }
+      }
+
+      // rescue format 3: toolName("string")
+      if (tier !== 'normal' && !response.tool_calls?.length) {
+        for (const t of getToolsForIntent(intent)) {
+          const match = content.match(new RegExp(`${t.function.name}\\s*\\(\\s*["']([^"']+)["']\\s*\\)`))
+          if (match) {
+            const firstParam = t.function?.parameters?.required?.[0]
+            if (firstParam) {
+              // Don't run template placeholders like <process_name> or <app>
+              if (/<[^>]+>/.test(match[1])) break
+              console.log(`[agent] rescued string-arg tool call: ${t.function.name}("${match[1]}")`)
+              response.tool_calls = [{ id: `rescued_${Date.now()}`, function: { name: t.function.name, arguments: JSON.stringify({ [firstParam]: match[1] }) } }]
+              response.content = null
+              break
+            }
+          }
+        }
+      }
+
+      // rescue format 4: toolName(["item1", ...])
+      if (tier !== 'normal' && !response.tool_calls?.length) {
+        for (const t of getToolsForIntent(intent)) {
+          const match = content.match(new RegExp(`${t.function.name}\\s*\\(\\s*(\\[[^\\]]*\\])\\s*\\)`))
+          if (match) {
+            try {
+              const arr = JSON.parse(match[1])
+              const firstParam = t.function?.parameters?.required?.[0]
+              if (firstParam) {
+                console.log(`[agent] rescued array-arg tool call: ${t.function.name}`)
+                response.tool_calls = [{ id: `rescued_${Date.now()}`, function: { name: t.function.name, arguments: JSON.stringify({ [firstParam]: arr }) } }]
+                response.content = null
+                break
+              }
+            } catch (_) {} // eslint-disable-line no-empty
+          }
+        }
+      }
+
+      // rescue format 5: toolName(key="value") or toolName("value") Python/pseudo style
+      if (tier !== 'normal' && !response.tool_calls?.length) {
+        for (const t of getToolsForIntent(intent)) {
+          const match = content.match(new RegExp(`${t.function.name}\\s*\\(([^)]+)\\)`))
+          if (match) {
+            const argStr = match[1].trim()
+            const args = {}
+            const kvPairs = argStr.match(/(\w+)\s*=\s*["']?([^,"')]+)["']?/g) || []
+            for (const pair of kvPairs) {
+              const eqIdx = pair.indexOf('=')
+              const k = pair.slice(0, eqIdx).trim()
+              const v = pair.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '')
+              if (k) args[k] = v
+            }
+            if (Object.keys(args).length === 0) {
+              const bare = argStr.replace(/^["']|["']$/g, '').trim()
+              const firstParam = t.function?.parameters?.required?.[0]
+              if (firstParam && bare) args[firstParam] = bare
+            }
+            if (Object.keys(args).length > 0) {
+              console.log(`[agent] rescued kv-style tool call: ${t.function.name}`)
+              response.tool_calls = [{ id: `rescued_kv_${Date.now()}`, function: { name: t.function.name, arguments: JSON.stringify(args) } }]
+              response.content = null
+              break
+            }
+          }
+        }
+      }
+
+      // rescue format 6b: toolName() — no-arg call with empty parens
+      if (tier !== 'normal' && !response.tool_calls?.length) {
+        for (const t of getToolsForIntent(intent)) {
+          if (content === t.function.name || new RegExp(`^${t.function.name}\\s*\\(\\s*\\)$`).test(content)) {
+            console.log(`[agent] rescued no-arg tool call: ${t.function.name}`)
+            response.tool_calls = [{ id: `rescued_noarg_${Date.now()}`, function: { name: t.function.name, arguments: '{}' } }]
+            response.content = null
+            break
+          }
+        }
+      }
+
+      // rescue format 6: ```shell/bash/sh code block``` → runShellCommand (skip tool-function-looking commands)
+      if (tier !== 'normal' && !response.tool_calls?.length) {
+        const intentToolNames = getToolsForIntent(intent).map(t => t.function.name)
+        if (intentToolNames.includes('runShellCommand')) {
+          const shellMatch = content.match(/```(?:shell|bash|sh|zsh)\n([\s\S]*?)\n```/)
+          if (shellMatch) {
+            const cmd = shellMatch[1].trim().split('\n')[0]
+            // skip if it looks like a function call (camelCase name + parens) — those are tool calls, not shell
+            const looksLikeFunctionCall = /^[a-z][a-zA-Z]+\s*\(/.test(cmd)
+            if (cmd && !looksLikeFunctionCall) {
+              console.log(`[agent] rescued shell code block: ${cmd}`)
+              response.tool_calls = [{ id: `shell_rescue_${Date.now()}`, function: { name: 'runShellCommand', arguments: JSON.stringify({ command: cmd }) } }]
+              response.content = null
+            }
+          }
+        }
+      }
+
+      if (!response.tool_calls?.length) {
+        const hasCJK = /[一-鿿぀-ヿ]/.test(content)
+        const looksLikeStructuredOutput = /^\s*[{.[]/.test(content) && content.includes('"') && content.includes(':')
+
+        // "PROMISE WITHOUT ACTION" — THE core reply-machine bug. gemma NARRATES doing something ("I'm
+        // looking that up", "give me a sec", "putting the results together") but calls NO tool, so nothing
+        // actually happens; the next turn it then hallucinates progress or forgets entirely. A real mind
+        // ACTS. So an action-promise with zero tools run is a hallucination → force the tool (below).
+        const PROMISE_RE = /\b(i'?m (looking|searching|finding|pulling|getting|checking|gathering|compiling|putting|working)|let me (search|look|find|check|pull|dig|get)|give me a? ?(sec|second|moment|minute|min)|one (sec|second|moment)|hang on|just a (sec|second|moment)|\bon it\b|fetching|(putting|getting)\b.{0,25}\btogether|i'?ll (find|look|search|get|check|pull))\b/i
+        const promisedAction = calledTools.size === 0 && PROMISE_RE.test(content)
+
+        // "FALSE LIMITATION" — the refusal twin of promise-without-action: gemma claims it can't
+        // ("Can't write to Documents due to permissions") having called NOTHING. A real limitation
+        // report follows a tool error; with zero tools run, a claimed inability is fabricated
+        // (seen live 2026-07-05: writeFile offered at 0.86, never called, permissions invented).
+        const FALSE_LIMIT_RE = /\b(can'?t|cannot|unable to|not able to|don'?t have (?:access|permission)|no (?:access|permission)|permission(?:s)? (?:issue|denied|problem)|not allowed to|restricted)\b/i
+        const claimedLimitation = calledTools.size === 0 && tier !== 'normal' && FALSE_LIMIT_RE.test(content)
+
+        // tool-required intents must call at least one tool before replying
+        // calledTools.size === 0 means no tool ran yet this turn (catches multi-iteration hallucinations)
+        // Skip OVERRIDE if the model asked a REAL clarifying question — but a fake "give me a sec, ok?" is
+        // NOT a real question; a promise or fabricated inability must still be forced to act.
+        const isAskingQuestion = !promisedAction && !claimedLimitation && content.includes('?') && content.length < 200 && calledTools.size === 0
+        const isHallucination = !isAskingQuestion
+          && tier !== 'normal'
+          && iterations < 3
+          && (
+            (TOOL_REQUIRED_INTENTS.has(intent) && calledTools.size === 0)
+            || promisedAction
+            || claimedLimitation
+            || hasCJK
+            || looksLikeStructuredOutput
+          )
+
+        if (isHallucination) {
+          console.log(`[agent] no tool call detected — retrying with OVERRIDE (iter ${iterations})`)
+
+          // Guard against ambient false-triggers: if the model gave a COHERENT reply that music is
+          // already going (e.g. "It's still playing"), respect it — do NOT force-start a new
+          // playlist. This is what made a mis-heard transcript ("Domantic Music Confoon" from
+          // background TV) hijack playback even though gemma itself declined.
+          if (intent === 'system_media' && /\b(still|already|currently)\s+(playing|on|going)\b/i.test(content)) {
+            console.log('[agent] music override skipped — model says already playing (anti false-trigger)')
+            finalResponse = content
+            break
+          }
+
+          // music: force resolved tool call on second retry
+          if (intent === 'system_media' && iterations >= 1) {
+            const cmd = resolveMediaCommand(effectiveMessage)
+            console.log(`[agent] music fallback: forcing ${cmd.name}(${JSON.stringify(cmd.arguments)})`)
+            const syntheticCall = { id: `media_fb_${Date.now()}`, function: { name: cmd.name, arguments: JSON.stringify(cmd.arguments) } }
+            try { finalResponse = String(await executeTool(syntheticCall, userId)) } catch (err) { finalResponse = `❌ ${cmd.name} failed: ${err.message}` }
+            break
+          }
+
+          let overrideContent
+          if (intent === 'system_media') {
+            const cmd = resolveMediaCommand(effectiveMessage)
+            overrideContent = `[HALT] Call ${cmd.name}(${JSON.stringify(cmd.arguments)}) RIGHT NOW. Do not write text. Call the tool.`
+          } else {
+            const availableToolNames = getToolsForIntent(intent).map(t => t.function.name)
+            const shellHint = availableToolNames.includes('runShellCommand')
+              ? ` For terminal/network/process tasks: call runShellCommand with the exact shell command e.g. runShellCommand({command:"ping -c 3 google.com"}).`
+              : ''
+            const priorFake = content ? `\n\nYour previous response was:\n"${content.slice(0, 200)}"\nThis was WRONG — do NOT give instructions or ask questions. Call a tool immediately.` : ''
+            const limitLie = claimedLimitation ? `\nYou claimed you CAN'T do this without calling any tool. That was invented — your tools DO work and DO have access. Call the right tool now; only report a limitation if the tool itself returns an error.` : ''
+            // Give a specific tool hint based on what the user asked
+            const msg = userMessage.toLowerCase()
+            let specificHint = ''
+            if (/process|kill|band|kra|quit|terminate|heavy|ram|memory/.test(msg))
+              specificHint = ' Call getProcessInfo() RIGHT NOW to get the process list.'
+            else if (/battery/.test(msg))
+              specificHint = ' Call getBatteryStatus() RIGHT NOW.'
+            else if (/wifi|network/.test(msg))
+              specificHint = ' Call getWifiNetwork() RIGHT NOW.'
+            else if (/disk|storage|space/.test(msg))
+              specificHint = ' Call getDiskSpace() RIGHT NOW.'
+            else if (/ram|cpu|memory|stats/.test(msg))
+              specificHint = ' Call getSystemStats() RIGHT NOW.'
+            else if (/\b(write|save|create|make)\b.{0,30}\b(file|note|\.txt|\.md)|\b(file|note)\b.{0,20}\b(write|save|create)\b/.test(msg))
+              specificHint = ` Call writeFile({path, content}) RIGHT NOW with an absolute path like ${homedir()}/Documents/<name>. It works — do not claim permission problems.`
+            else if (/\b(read|open|show|find)\b.{0,30}\bfile\b/.test(msg))
+              specificHint = ' Call findFile or readFile RIGHT NOW.'
+            else if (/\b(find|search|look ?up|google|recommend|suggest|best|top|options|where|near me|show me|restaurant|place|hotel|flight|buy|price|cheapest|news|weather|who is|what is|when|how much|compare)\b/.test(msg))
+              specificHint = ` Call webSearch RIGHT NOW with a focused query for what he asked — do NOT describe searching, actually call the tool.`
+            overrideContent = `[HALT]${priorFake}${limitLie}\nDo NOT write text. Do NOT ask questions.${specificHint} Available tools: ${availableToolNames.join(', ')}.${shellHint}`
+          }
+          messages.push({ role: 'user', content: overrideContent })
+          iterations++
+          continue
+        }
+
+        // session fallback: model replied conversationally in an active session
+        const currentSession = loadState().activeSessions?.[userId]
+        if (currentSession && content && iterations < 2) {
+          if (currentSession.type === 'whatsapp') {
+            const syntheticCall = { id: `wa_fb_${Date.now()}`, function: { name: 'sendWhatsAppMessage', arguments: JSON.stringify({ contactName: currentSession.contact, message: effectiveMessage }) } }
+            try { finalResponse = String(await executeTool(syntheticCall, userId)) } catch (err) { finalResponse = `❌ Failed: ${err.message}` }
+            break
+          }
+          if (currentSession.type === 'imessage') {
+            const syntheticCall = { id: `im_fb_${Date.now()}`, function: { name: 'sendIMessage', arguments: JSON.stringify({ contact: currentSession.contact, message: effectiveMessage }) } }
+            try { finalResponse = String(await executeTool(syntheticCall, userId)) } catch (err) { finalResponse = `❌ Failed: ${err.message}` }
+            break
+          }
+        }
+
+        // DETERMINISTIC FOLLOW-THROUGH: if he asked for info and gemma STILL won't call the tool after a
+        // retry, run the web search OURSELVES and feed the results back — never return an empty promise.
+        // This is the difference between a reply-machine and a mind: it finishes the job it committed to.
+        const SEARCH_RE = /\b(find|search|look ?up|google|recommend|suggest|best|top|options|where can|near me|show me|restaurant|place to eat|hotel|flight|cheapest|price of|news about|who is|what is|how much)\b/i
+        if (calledTools.size === 0 && promisedAction && SEARCH_RE.test(userMessage)) {
+          try {
+            const syntheticCall = { id: `search_fb_${Date.now()}`, function: { name: 'webSearch', arguments: JSON.stringify({ query: userMessage.slice(0, 200) }) } }
+            console.log(`[agent] forcing webSearch — gemma promised but didn't act: "${userMessage.slice(0, 50)}"`)
+            const res = String(await executeTool(syntheticCall, userId))
+            calledTools.add('webSearch')
+            messages.push({ role: 'assistant', content: '', tool_calls: [syntheticCall] })
+            messages.push({ role: 'tool', tool_call_id: syntheticCall.id, content: res })
+            iterations++
+            continue   // loop back so gemma summarizes the REAL results instead of a fake promise
+          } catch (e) { console.warn('[agent] forced webSearch failed:', e.message) }
+        }
+
         finalResponse = content
         break
       }
     }
 
-    // deduplicate tool calls — same name + args = skip duplicate
     const seen = new Set()
     const uniqueToolCalls = response.tool_calls.filter(tc => {
       const sig = tc.function.name + tc.function.arguments
@@ -140,26 +1970,40 @@ async function agentLoop(userMessage, userId) {
       return true
     })
 
-    messages.push({
-      role: 'assistant',
-      content: response.content || null,
-      tool_calls: uniqueToolCalls,
-    })
+    // Ollama's gemma chat template expects each tool_call's `arguments` to be an OBJECT. Rescued
+    // calls (from malformed <|tool_call> text) carry it as a JSON STRING — feeding that back on the
+    // next iteration made Ollama 400 with "Value looks like object, but can't find closing '}'", which
+    // KILLED the response mid-turn (tool ran, synthesis never came). Normalize to an object here (the
+    // original uniqueToolCalls keeps string args for executeTool, which handles both).
+    const msgToolCalls = uniqueToolCalls.map(tc => ({
+      ...tc,
+      function: {
+        name: tc.function.name,
+        arguments: typeof tc.function.arguments === 'string'
+          ? (() => { try { return JSON.parse(tc.function.arguments) } catch { return {} } })()
+          : (tc.function.arguments || {}),
+      },
+    }))
+    const assistantMsg = { role: 'assistant', tool_calls: msgToolCalls }
+    if (response.content) assistantMsg.content = response.content
+    messages.push(assistantMsg)
 
     const toolResults = []
     for (const toolCall of uniqueToolCalls) {
       const name = toolCall.function?.name || toolCall.name
       const callSig = `${name}:${JSON.stringify(toolCall.function.arguments)}`
+      console.log(`[agent] executing tool: ${name} | args: ${String(toolCall.function.arguments).slice(0, 120)}`)
       const tTool = Date.now()
-      console.log(`[agent] executing tool: ${name} | args: ${JSON.stringify(toolCall.function.arguments).slice(0, 120)}`)
+
       let toolResult
       if (calledTools.has(callSig)) {
         toolResult = 'Already completed this action. Stop calling tools and respond to the user.'
         lastCallWasError = true
       } else {
+        checkAbort()
         calledTools.add(callSig)
         try {
-          toolResult = await executeTool(toolCall)
+          toolResult = await executeTool(toolCall, userId)
         } catch (err) {
           finalResponse = `Sorry, the ${name} tool failed: ${err.message}`
           lastCallWasError = true
@@ -167,61 +2011,769 @@ async function agentLoop(userMessage, userId) {
           break
         }
       }
-      console.log(`[agent] tool ${name} done in ${Date.now() - tTool}ms`)
-      console.log(`[agent] tool result preview: "${String(toolResult).slice(0, 200)}"`)
+      const toolMs = Date.now() - tTool
+      console.log(`[agent] tool ${name} done in ${toolMs}ms | result: "${String(toolResult).slice(0, 120)}"`)
+      state.lastTool = name  // track for context-aware routing on next message
+
+      // #4 learning loop: remember that this phrasing led to this tool, so selection ranks it
+      // higher next time a similar request comes in. Skip on errors (don't learn from failures).
+      if (!lastCallWasError) {
+        try { const { recordToolSuccess } = await import('./toolSelector.js'); recordToolSuccess(effectiveMessage, name) } catch {}
+      }
+
+      // capture trajectory for fine-tuning dataset
+      if (process.env.CAPTURE_MODE) {
+        try {
+          const entry = { ts: new Date().toISOString(), tool: name, args: toolCall.function.arguments, result: String(toolResult).slice(0, 500), ms: toolMs }
+          appendFileSync(path.join(homedir(), '.junior', 'tool_trajectory.jsonl'), JSON.stringify(entry) + '\n')
+        } catch {}
+      }
+
+      // save active session on successful messaging/music tool
+      const resultStr = String(toolResult)
+      if (name === 'sendWhatsAppMessage' && resultStr.includes('✅')) {
+        try {
+          const args = typeof toolCall.function.arguments === 'string' ? JSON.parse(toolCall.function.arguments) : toolCall.function.arguments
+          const s = loadState()
+          if (!s.activeSessions) s.activeSessions = {}
+          s.activeSessions[userId] = { type: 'whatsapp', contact: args.contactName, since: Date.now() }
+          saveState(s)
+        } catch {}
+      }
+      if (name === 'playMusic' && !resultStr.startsWith('❌')) {
+        const s = loadState()
+        if (!s.activeSessions) s.activeSessions = {}
+        s.activeSessions[userId] = { type: 'music', since: Date.now() }
+        saveState(s)
+      }
+      if (name === 'controlMusic') {
+        try {
+          const ctrlArgs = typeof toolCall.function.arguments === 'string'
+            ? JSON.parse(toolCall.function.arguments) : toolCall.function.arguments
+          const s = loadState()
+          if (!s.activeSessions) s.activeSessions = {}
+          if (['next', 'previous', 'play'].includes(ctrlArgs.action)) {
+            s.activeSessions[userId] = { type: 'music', since: Date.now() }
+          } else {
+            // pause or stop — clear the music session
+            delete s.activeSessions[userId]
+          }
+          saveState(s)
+        } catch {}
+      }
 
       toolResults.push(toolResult)
-      const truncated = String(toolResult).slice(0, 3000)
-      messages.push({ role: 'tool', tool_call_id: toolCall.id, content: truncated })
-    }
+      // Compress oversized tool output to just the relevant facts so the small model isn't drowned.
+      let toolContent = resultStr
+      if (resultStr.length > 2500) {
+        const { digestToolResult } = await import('./toolSelector.js')
+        toolContent = await digestToolResult(effectiveMessage, name, resultStr)
+      }
+      messages.push({ role: 'tool', tool_call_id: toolCall.id, content: toolContent.slice(0, 3000) })
 
-    // capture findFile result → save as pendingAttachmentList
-    for (const tc of uniqueToolCalls) {
-      if ((tc.function?.name || tc.name) === 'findFile') {
-        const r = toolResults[uniqueToolCalls.indexOf(tc)]
-        const paths = String(r).split('\n').filter(l => /^\d+\./.test(l)).map(l => l.replace(/^\d+\.\s*/, '').trim())
-        if (paths.length) {
-          if (!state.pendingAttachmentList) state.pendingAttachmentList = {}
-          state.pendingAttachmentList[userId] = paths
-        }
+      // stream intermediate results (any step after the first tool call)
+      if (send && calledTools.size > 1 && !resultStr.startsWith('Already completed')) {
+        await send(resultStr).catch(() => {})
+        console.log(`[agent] streamed intermediate result: ${name}`)
       }
     }
 
-    const previewResult = toolResults.find(r => String(r).includes('📧 Ready to send:'))
-    if (previewResult) {
-      const lines = String(previewResult).split('\n')
-      const to = lines.find(l => l.trim().startsWith('To:'))?.replace(/.*To:\s*/, '').trim()
-      const subject = lines.find(l => l.trim().startsWith('Subject:'))?.replace(/.*Subject:\s*/, '').trim()
-      const threadId = lines.find(l => l.trim().startsWith('Thread:'))?.replace(/.*Thread:\s*/, '').trim() || null
-      // use pendingAttachment from file selection if not already set by LLM
-      const attachmentFromState = state.pendingAttachments?.[userId] ?? null
-      const attachmentPath = lines.find(l => l.trim().startsWith('Attachment:'))?.replace(/.*Attachment:\s*/, '').trim() || attachmentFromState || null
-      const dashes = lines.reduce((acc, l, i) => l.trim() === '---' ? [...acc, i] : acc, [])
-      const body = dashes.length >= 2 ? lines.slice(dashes[0]+1, dashes[1]).join('\n').trim() : ''
-      if (!state.pendingEmails) state.pendingEmails = {}
-      state.pendingEmails[userId] = { to, subject, body, threadId, attachmentPath }
-      // clear pending attachment once consumed
-      if (attachmentFromState && state.pendingAttachments) delete state.pendingAttachments[userId]
-      console.log('[agent] pending email saved for', userId, ':', to, '| attachment:', attachmentPath)
-      finalResponse = String(previewResult)
+    if (toolResults.some(r => String(r).startsWith('❌'))) {
+      finalResponse = String(toolResults.find(r => String(r).startsWith('❌')))
+      break
+    }
+
+    // Surface tool results that require user input directly — don't let LLM rephrase failures as success
+    const actionRequired = toolResults.find(r => {
+      const s = String(r)
+      return s.includes('Need the password') || s.includes('What\'s the password') ||
+             s.includes('requires a password') || s.includes('Enter the PIN')
+    })
+    if (actionRequired) {
+      finalResponse = String(actionRequired)
+      const ssidM = finalResponse.match(/Need the password for "([^"]+)"/)
+      if (ssidM) state.pendingWifiSSID = ssidM[1]
+      break
+    }
+
+    // playMusic success: use result directly — no LLM needed to rephrase it
+    const playMusicIdx = uniqueToolCalls.findIndex(tc => tc.function.name === 'playMusic')
+    if (playMusicIdx !== -1 && toolResults[playMusicIdx] !== undefined) {
+      finalResponse = String(toolResults[playMusicIdx])
       iterations = MAX_ITERATIONS
       break
+    }
+
+    // messaging sent: stop immediately — goal anchor would trigger a second send
+    const messagingSent = uniqueToolCalls.findIndex(tc =>
+      (tc.function.name === 'sendWhatsAppMessage' || tc.function.name === 'sendIMessage')
+      && String(toolResults[uniqueToolCalls.indexOf(tc)]).startsWith('✅')
+    )
+    if (messagingSent !== -1) {
+      finalResponse = String(toolResults[messagingSent])
+      iterations = MAX_ITERATIONS
+      break
+    }
+
+    if (toolResults.some(r => String(r).includes('📧 Ready to send:'))) {
+      finalResponse = String(toolResults.find(r => String(r).includes('📧 Ready to send:')))
+      iterations = MAX_ITERATIONS
+      break
+    }
+
+    if (toolResults.some(r => String(r).includes('📎 Sent'))) {
+      finalResponse = String(toolResults.find(r => String(r).includes('📎 Sent')))
+      iterations = MAX_ITERATIONS
+      break
+    }
+
+    // mac activity: always show directly, never let LLM loop on it
+    const activityResult = toolResults.find((r, i) => uniqueToolCalls[i]?.function?.name === 'getMacActivity' && !String(r).startsWith('Already completed'))
+    if (activityResult !== undefined) {
+      finalResponse = String(activityResult)
+      iterations = MAX_ITERATIONS
+      break
+    }
+
+    // email summary: always show directly
+    const summaryResult = toolResults.find((r, i) => uniqueToolCalls[i]?.function?.name === 'summarizeEmails')
+    if (summaryResult !== undefined) {
+      finalResponse = String(summaryResult)
+      iterations = MAX_ITERATIONS
+      break
+    }
+
+    // findFile: show list unless an action tool already ran
+    const fileActionTools = new Set(['sendEmail'])
+    if (uniqueToolCalls.some(tc => tc.function.name === 'findFile') && !uniqueToolCalls.some(tc => fileActionTools.has(tc.function.name))) {
+      const idx = uniqueToolCalls.findIndex(tc => tc.function.name === 'findFile')
+      if (toolResults[idx] !== undefined) {
+        finalResponse = String(toolResults[idx])
+        iterations = MAX_ITERATIONS
+        break
+      }
+    }
+
+    // goal anchor: remind model of original goal to prevent drift in long chains
+    if (calledTools.size > 0) {
+      messages.push({
+        role: 'user',
+        content: `[Step ${iterations + 1} complete. Goal: "${effectiveMessage.slice(0, 150)}". If the task is fully done, respond to the user now. If more steps are needed, call the next tool immediately.]`,
+      })
     }
 
     iterations++
   }
 
-  if (!finalResponse) {
-    finalResponse = "I wasn't able to complete that. Please try again."
+  // fabrication guard: block responses that invent real-time context the prompt didn't have
+  if (finalResponse && tier === 'normal') {
+    const liveCtx = getLiveContext()
+    const appFab = !liveCtx.currentApp && /you'?ve been (staring|looking|working) on|just opened|same (line|file|tab) for/i.test(finalResponse)
+    const musicFab = !liveCtx.musicNow && /\bon repeat\b|is (now )?playing|playing right now/i.test(finalResponse)
+    if (appFab || musicFab) {
+      console.log(`[hallucination] blocked fabricated response: "${finalResponse.slice(0, 80)}"`)
+      try {
+        const fixResp = await callLLM([
+          { role: 'system', content: 'You are Junior, a personal AI assistant. The previous response contained invented facts about the user\'s current activity. Respond simply without making up any context. Max 1 sentence.' },
+          { role: 'user', content: effectiveMessage },
+        ], [], model, 0.3)
+        if (fixResp.content?.trim()) finalResponse = fixResp.content.trim()
+      } catch {}
+    }
   }
 
-  state.conversation.push({ role: 'user', content: userMessage })
-  state.conversation.push({ role: 'assistant', content: finalResponse })
-  state.conversation = state.conversation.slice(-20)
-  saveState(state)
+  if (!finalResponse) finalResponse = "I wasn't able to complete that. Please try again."
+
+  // save full turn to capture file when capture mode is active
+  if (process.env.CAPTURE_MODE) {
+    try {
+      const toolSteps = messages
+        .filter(m => m.role === 'assistant' && m.tool_calls?.length)
+        .flatMap(m => m.tool_calls.map(tc => ({
+          tool: tc.function.name,
+          args: tc.function.arguments,
+          result: messages.find(r => r.role === 'tool' && r.tool_call_id === tc.id)?.content ?? '',
+        })))
+      const capEntry = {
+        ts: new Date().toISOString(),
+        message: userMessage,
+        intent,
+        tier,
+        tool_steps: toolSteps,
+        response: finalResponse,
+      }
+      appendFileSync(path.join(homedir(), '.junior', 'captures.jsonl'), JSON.stringify(capEntry) + '\n')
+    } catch {}
+  }
+
+  // FINAL SAFETY NET: never let gemma's leaked special tokens (<|tool_call>, <|"|>, <tool_call|>) reach
+  // the user or the saved history, even if every rescue missed. If stripping empties it, the content was
+  // pure tool-call garbage → give a clean fallback instead of showing raw tokens.
+  if (typeof finalResponse === 'string' && /<\/?\|?tool_call\|?>|<tool_call\|?>|<\|[^|>]*\|>/i.test(finalResponse)) {
+    const cleaned = stripGemmaTokens(finalResponse).replace(/["\s]+/g, ' ').trim()
+    console.log(`[agent] ⚠ sanitized leaked tokens from final response (was: "${finalResponse.slice(0, 60)}")`)
+    finalResponse = cleaned.length > 4 ? cleaned : "On it — let me pull that up."
+  }
+
+  const endState = loadState()
+  endState.conversation.push({ role: 'user', content: userMessage })
+  endState.conversation.push({ role: 'assistant', content: finalResponse })
+  endState.conversation = endState.conversation.length > 48 ? endState.conversation.slice(16) : endState.conversation
+  // Clear pending wifi SSID on successful connection
+  if (endState.pendingWifiSSID && finalResponse && !finalResponse.includes('Need the password')) {
+    delete endState.pendingWifiSSID
+  }
+  saveState(endState)
 
   console.log(`[agent] total time: ${Date.now() - t0}ms`)
   return finalResponse
+}
+
+// Detect a DEEP-research request → { topic, exhaustive }. Two ways in:
+//  (1) explicit trigger ("go deep on X", "everything about X", "all the data on X") — conservative,
+//      "research jobs"/"whats the weather" won't fire.
+//  (2) a rich real-world lookup with constraints ("find restaurants in london, veg, pizza") — these
+//      deserve multi-source research, and we KEEP the full query so constraints (veg≠vegan) survive.
+const DEEP_TRIGGER = /\b(deep search|go deep|deep[- ]?dive|dig (?:deep|into)|research (?:this|it|that|deeply|thoroughly|everything)|deeply research|explore everything|(?:tell|give) me everything|full (?:breakdown|rundown|research)|everything (?:about|on)|really (?:deep|research)|all the (?:data|info|information)|everything you can|find me all)\b/i
+const RICH_FIND = /\b(find|recommend|suggest|look for|where (?:can|do|to)|which|best|top)\b/i
+const FIND_NOUN = /\b(restaurants?|cafes?|eateries|diners?|places?|spots?|hotels?|stays?|bars?|pubs?|shops?|stores?|gyms?|clinics?|doctors?|dentists?|products?|laptops?|phones?|headphones?|cameras?|shoes?|sneakers?|clothing|clothes|jackets?|watches?|bags?|things to (?:do|see|eat)|activities|tours?|courses?|gadgets?)\b/i
+// "deep search" (Manvir's keyword) = MAX info, scour everything → always exhaustive.
+const EXHAUSTIVE_RE = /\b(deep search|all the (?:data|info|information)|everything (?:you can|there is|about|on)|all of it|as much as (?:you can|possible)|exhaustive|the deepest|no stone|scour)\b/i
+function detectDeepRequest(msg) {
+  if (typeof msg !== 'string') return null
+  const isRichFind = RICH_FIND.test(msg) && FIND_NOUN.test(msg) && msg.split(/\s+/).length >= 5
+  const hasDeepTrigger = DEEP_TRIGGER.test(msg)
+  if (!isRichFind && !hasDeepTrigger) return null
+  const exhaustive = EXHAUSTIVE_RE.test(msg) || (hasDeepTrigger && !isRichFind)
+
+  // A find-me/best-X-with-constraints query is a RECOMMENDATION (names + dishes/specs), even when
+  // phrased as "deep search best sneakers…" — keep the full query so constraints survive; "deep
+  // search" just cranks the depth.
+  if (isRichFind) {
+    const topic = msg.replace(/^\s*(deep search|go deeper?|deep[- ]?dive|dig deep|research)\s*(on|for|into|about)?\s*/i, '')
+      .replace(/[?.!]+$/, '').trim()
+    return { topic: topic.length >= 2 ? topic : msg.trim(), exhaustive, kind: 'recommend' }
+  }
+  // Otherwise it's a general/factual deep dive → strip the trigger words to get the topic.
+  let t
+  const after = msg.match(/\b(?:about|on|into|of|regarding|for)\s+(.+)$/i)
+  if (after) t = after[1]
+  else t = msg.replace(/\b(go deep|deep[- ]?dive|dig deep|dig into|research|deeply|thoroughly|everything|explore|tell me|give me|full breakdown|full rundown|full research|really deep|really|all the data|all the info|all the information|find me all|deep search|please|junior|and|the)\b/gi, ' ')
+  t = t.replace(/[?.!]+$/, '').replace(/\s+/g, ' ').trim()
+  if (t.length >= 2) return { topic: t, exhaustive: true, kind: 'general' }
+  return null
+}
+
+// ── CONTINUOUS-LOOP WRAPPER ─────────────────────────────────────────────────────
+// The persistent brain around the per-turn agent. READ working memory → BIND the message to any open
+// loop (accept an offer / answer a status query) → run the core turn WITH that context → then WRITE:
+// record new offers, close fulfilled loops, and enforce the honesty guard (no hollow "in a bit").
+// This is what gives Junior memory of past AND present across turns instead of firing on trigger.
+async function agentLoop(userMessage, userId, opts = {}) {
+  const wc = loadWC()
+  let effective = userMessage
+  let bound = null
+
+  // ── PRE: credential reply — a web task is parked waiting for a login ──
+  // Highest priority: when webPilot asked for a login, the very next message is treated
+  // as the credentials (or a cancel). Nothing else should intercept it.
+  try {
+    const { hasPendingCredentialRequest, hasPendingSubscription, parseCredentials, parseOtpCode, resumeWithCredentials, resumeWithOtp, resumeWithSubscription, resumeWithPlan, resumeWithPaymentApproval, cancelCredentialRequest } = await import('./webPilot.js')
+
+    // SAVE CARD (Manvir authorised: card details stored ENCRYPTED in the macOS Keychain; CVV is
+    // NEVER stored — asked fresh at each pay). Checked BEFORE the payment gate so "save card ..."
+    // isn't swallowed as an approval. Reply echoes last-4 only; the number itself is never logged.
+    if (/\b(save|store|add)\b.{0,20}\bcard\b/i.test(userMessage)) {
+      const numM = userMessage.match(/\b((?:\d[ -]?){13,19})\b/)
+      const expM = userMessage.match(/\b(0?[1-9]|1[0-2])\s*\/\s*(\d{2,4})\b/)
+      if (numM && expM) {
+        const num = numM[1].replace(/[ -]/g, '')
+        const exp = `${expM[1].padStart(2, '0')}/${expM[2].slice(-2)}`
+        const { savePaymentProfile } = await import('../tools/keychain.js')
+        const ok = await savePaymentProfile({ cardNumber: num, expiry: exp, name: 'Manvir Singh' })
+        setFocus(wc, 'payment'); saveWC(wc)
+        return ok
+          ? `Card saved — •••• ${num.slice(-4)}, exp ${exp}, encrypted in your Mac's Keychain. I never store the CVV: at pay time reply "approve <cvv>". ${hasPendingSubscription() ? 'Ready when you are — "approve <cvv>" to finish this payment.' : ''}`
+          : `Couldn't write to the Keychain — nothing saved. Try again?`
+      }
+      return `To save it I need the number and expiry — like: save card 4111 1111 1111 1111 exp 12/27. (Stored encrypted in the Keychain; CVV never stored.)`
+    }
+
+    // Paywall follow-up: a play task hit a plan wall and asked. subscription → plan → payment(approval).
+    const subPending = hasPendingSubscription()
+    if (subPending) {
+      if (subPending.stage === 'subscription') {
+        resumeWithSubscription(userMessage).catch(e => console.error('[wc] subscription resume error:', e.message))
+        setFocus(wc, 'subscription'); saveWC(wc)
+        return /\b(no|skip|cancel|nah|don'?t)\b/i.test(userMessage)
+          ? `Okay — skipping the ${subPending.domain} plan.`
+          : `On it — opening ${subPending.domain}'s plans and pulling the options + prices. One sec.`
+      }
+      if (subPending.stage === 'plan') {
+        resumeWithPlan(userMessage).catch(e => console.error('[wc] plan resume error:', e.message))
+        setFocus(wc, 'subscription'); saveWC(wc)
+        return `Setting up that ${subPending.domain} plan and taking it to the payment step — I'll show you the total and will NOT pay until you approve.`
+      }
+      // stage 'payment' — HARD approval gate. Charge ONLY on a clear approve; cancel on a clear no;
+      // anything ambiguous (a question) re-asks and charges NOTHING (browser stays parked).
+      const isApprove = /\b(approve|approved|pay( now| it)?|confirm|go ahead|do it|yes,? ?(pay|approve|go)|haan|kar do)\b/i.test(userMessage)
+      const isCancel = /\b(no|cancel|stop|don'?t|skip|abort|nahi|rehne de)\b/i.test(userMessage)
+      if (isApprove || isCancel) {
+        resumeWithPaymentApproval(userMessage).catch(e => console.error('[wc] payment approval error:', e.message))
+        setFocus(wc, 'payment'); saveWC(wc)
+        return isApprove
+          ? `Approved — paying${subPending.total ? ` ${subPending.total}` : ''} on ${subPending.domain}: filling your saved card, then reading the bank OTP from your Messages. I'll confirm only when the site shows it went through.`
+          : `Okay — NOT paying. Cancelling the ${subPending.domain} plan. Nothing charged.`
+      }
+      return `You're at the ${subPending.domain} payment step${subPending.total ? ` (${subPending.total})` : ''}. Reply "approve <cvv>" (like "approve 123") to pay — I'll fill your saved card and read the bank OTP from your Messages — or "no" to cancel. I won't charge anything until you say approve.`
+    }
+    const pending = hasPendingCredentialRequest()
+    if (pending) {
+      if (/\b(cancel|stop|nevermind|never mind|forget it|rehne de)\b/i.test(userMessage)) {
+        cancelCredentialRequest(); setFocus(wc, 'web task'); saveWC(wc)
+        return `Okay — dropped the ${pending.domain} login. Nothing saved.`
+      }
+      // Stage 2: waiting on the OTP code (auto-read couldn't get it) — the reply is the digits.
+      if (pending.stage === 'otp') {
+        const code = parseOtpCode(userMessage)
+        if (code) {
+          resumeWithOtp(code).catch(e => console.error('[wc] otp resume error:', e.message))
+          setFocus(wc, pending.goal); saveWC(wc)
+          return `Got it — typing ${code} into ${pending.domain} and finishing "${pending.goal}". One sec.`
+        }
+        return `Still need the ${pending.domain} code — reply with just the digits it texted you, or say "cancel".`
+      }
+      // Stage 1: waiting on the login (number, or user/pass).
+      const creds = parseCredentials(userMessage)
+      if (creds) {
+        resumeWithCredentials(creds).catch(e => console.error('[wc] resume error:', e.message))
+        setFocus(wc, pending.goal); saveWC(wc)
+        return creds.phone
+          ? `Got it — entering your number on ${pending.domain}. If it can't read the OTP itself, I'll ask you for it here.`
+          : `Got it — signing in to ${pending.domain} and finishing "${pending.goal}". I've saved the login so this is the last time you'll type it.`
+      }
+      return `I'm still waiting on the ${pending.domain} login for "${pending.goal}". Send it like "user: yourID pass: yourpass" (or the mobile number), or say "cancel".`
+    }
+    // Same, for a parked ORDER waiting on a login.
+    const { hasPendingOrderCredentials, resumeOrderWithCredentials, cancelOrderCredentials } = await import('./actionLayer.js')
+    const ord = hasPendingOrderCredentials()
+    if (ord) {
+      if (/\b(cancel|stop|nevermind|never mind|forget it|rehne de)\b/i.test(userMessage)) {
+        cancelOrderCredentials(); setFocus(wc, 'order'); saveWC(wc)
+        return `Okay — dropped the ${ord.domain} login. Order paused, nothing saved.`
+      }
+      const creds = parseCredentials(userMessage)
+      if (creds) {
+        resumeOrderWithCredentials(creds).catch(e => console.error('[wc] order resume error:', e.message))
+        setFocus(wc, ord.productName); saveWC(wc)
+        return `Got it — signing in to ${ord.domain}, reading the OTP from your Messages, and taking the ${ord.productName} order to the pay step. I'll show you the total before anything is paid.`
+      }
+      return `Still need the ${ord.domain} login for the ${ord.productName} order — send it like "user: yourID pass: yourpass", or "cancel".`
+    }
+  } catch (e) { console.error('[wc] credential-gate error:', e.message) }
+
+  // ── PRE: WEATHER — always tool-backed, never a fabricated context answer ──
+  // Weather used to rely on the LLM choosing webSearch; it often answered from the injected GPS
+  // location ("Pathlawa") without calling anything, then failed to place the hamlet. Deterministic
+  // gate: any weather question → webSearch (which has the live open-meteo fast-path, city from the
+  // message or the owner profile). Reliable, instant, real numbers.
+  try {
+    if (/\b(weather|temperature|forecast|mausam|how (?:hot|cold)|raining|will it rain)\b/i.test(userMessage) && userMessage.length < 90) {
+      const { webSearch } = await import('../tools/webSearch.js')
+      const hits = await webSearch(userMessage, 3)
+      const live = hits.find(h => /LIVE WEATHER/i.test(h.snippet || ''))
+      if (live) {
+        setFocus(wc, 'weather'); saveWC(wc)
+        return live.snippet.replace(/^LIVE WEATHER\s*/i, '').trim()
+      }
+    }
+  } catch (e) { console.error('[wc] weather-gate error:', e.message) }
+
+  // ── PRE: web actions — open a site / play a movie on a streaming site (FAST, deterministic) ──
+  // Fixes three things at once: (1) blind "<name>.com" guessing (z5 → z5.com instead of ZEE5),
+  // (2) 100s+ latency from routing this through the LLM + research pipeline, (3) "play movie on
+  // zee5" never actually driving the site. Resolve the REAL url, then open (instant) or hand to
+  // webPilot (search → open title → play → login-park). Music/video verbs on mac/youtube/spotify
+  // are excluded here — they have their own fast handlers downstream.
+  try {
+    let m = userMessage.trim().replace(/^\s*(?:hey\s+)?junior[,: ]+/i, '')
+    m = m.replace(/\b(?:in|on|using|via)\s+(?:the\s+)?(?:google\s+)?(?:chrome|browser|safari)\b/gi, ' ')
+         .replace(/^\s*open\s+chrome\s*(?:,|and|then|&)?\s*/i, '')
+         // Strip a trailing device/browser target ("... on mac", "use chrome") — the webPilot opens on
+         // the Mac anyway, and leaving it in made "play X on zee5 ON MAC" grab "mac" as the site → music.
+         .replace(/\s+(?:on|using)\s+(?:the\s+|my\s+)?(?:mac|macbook|laptop|computer|pc)\b/gi, ' ')
+         .replace(/\buse\s+(?:the\s+)?(?:chrome|browser|safari)\b/gi, ' ')
+         .replace(/\s+/g, ' ').trim()
+
+    const HAS_DEDICATED = /^(youtube|yt|spotify|apple\s*music|gaana|wynk|saavn|jiosaavn)$/i   // own handlers
+    const IS_DEVICE = /^(the\s+|my\s+)?(mac|macbook|laptop|computer|pc|phone|mobile|speakers?|tv|iphone|ipad|x|13|6s)$/i
+    // Known OTT/streaming brands — detect ANYWHERE in the message, not just as a trailing "on X".
+    const STREAM_SITE_RE = /\b(zee5|z5|zee\s?5|netflix|hotstar|jio\s?hotstar|prime\s?video|primevideo|amazon\s?prime|sony\s?liv|sonyliv|jio\s?cinema|jiocinema|aha|mx\s?player|mxplayer|chaupal)\b/i
+
+    const { resolveSiteUrl, isKnownSite } = await import('../tools/resolveSite.js')
+
+    // PRIMARY: a known streaming site is named → this is a movie/show request. Pull the title by
+    // removing the verbs/site/connector words. Handles "play X on zee5", "on zee5 play X", "watch X zee5".
+    const siteHit = m.match(STREAM_SITE_RE)
+    if (siteHit && /\b(play|watch|stream|open|dekh|laga|chala)\w*/i.test(m)) {
+      const siteWord = siteHit[1].replace(/\s+/g, '')
+      const title = m
+        .replace(STREAM_SITE_RE, ' ')
+        .replace(/\b(play|watch|stream|open|start|put on|go ?to|launch|dekh\w*|laga\w*|chala\w*)\b/gi, ' ')
+        .replace(/\b(on|in|at|using|the|a|an|my|movie|film|show|episode|series|use|please|pls|for me|hun|na)\b/gi, ' ')
+        .replace(/[,.!?"']/g, ' ').replace(/\s+/g, ' ').trim()
+      if (title.length >= 2) {
+        const startUrl = await resolveSiteUrl(siteWord, { streaming: true })
+        const dom = (() => { try { return new URL(startUrl).hostname.replace(/^www\./, '') } catch { return siteWord } })()
+        const { startWebTask } = await import('./webPilot.js')
+        await startWebTask(`On ${dom}, find the movie "${title}" and play it — search for it, open the title, and press play. If a login is needed, ask for it.`, { startUrl })
+        setFocus(wc, `play ${title}`); saveWC(wc)
+        console.log(`[wc] streaming gate: "${title}" on ${dom} (${startUrl})`)
+        return `On it — opening ${dom} and getting "${title}" playing. First time takes a moment while I find the way around the site; I'll ask for your login if it's needed (and read the OTP from your Messages), and tell you the moment it's on.`
+      }
+    }
+
+    // FALLBACK for UNKNOWN sites: "open <site> and/then play|search <movie>" (site not in the OTT list).
+    const os = m.match(/\b(?:open|go to|goto|launch)\s+([a-z0-9][a-z0-9 .+&'-]{1,25}?)\s*(?:,|and|then|&)\s*(?:search(?:\s+for)?|play|watch|find)\s+(?:the\s+)?(?:movie\s+)?(.+?)\s*$/i)
+    if (os) {
+      let siteWord = os[1].trim(); let movie = os[2].trim()
+      const streamingIntent = /\b(movie|film|watch|stream|show|episode|series|season|web ?series)\b/i.test(userMessage)
+      if (!HAS_DEDICATED.test(siteWord) && !IS_DEVICE.test(siteWord) && streamingIntent) {
+        movie = movie.replace(/\b(movie|film|show|please|pls|for me)\b/gi, '').replace(/["'.]+$/, '').trim()
+        const startUrl = await resolveSiteUrl(siteWord, { streaming: true })
+        const dom = (() => { try { return new URL(startUrl).hostname.replace(/^www\./, '') } catch { return siteWord } })()
+        const { startWebTask } = await import('./webPilot.js')
+        await startWebTask(`On ${dom}, find the movie "${movie}" and play it — search for it, open the title, and press play. If a login is needed, ask for it.`, { startUrl })
+        setFocus(wc, `play ${movie}`); saveWC(wc)
+        console.log(`[wc] streaming gate (open): "${movie}" on ${dom}`)
+        return `On it — opening ${dom} and getting "${movie}" playing. I'll ask for your login if it's needed (and read the OTP from your Messages), and tell you the moment it's on.`
+      }
+    }
+
+    // (2b) UNIVERSAL SITE — login + account questions on ANY website ("log into leetcode",
+    // "open leetcode and sign in", "how many questions have I solved on leetcode"). These never
+    // reached webPilot before (only streaming had a gate), so Junior "could never". The generic
+    // machinery (auth-wall detect → Keychain/Safari creds → OTP → park-for-creds; probeAnswer +
+    // playbook save for info goals) already works on any domain — this gate just routes to it.
+    {
+      const loginM = m.match(/(?:^|\band\s+)(?:log|sign)\s?(?:in|into|in to)\b(?:\s+(?:to|into|my|the))*\s+([a-z0-9][a-z0-9 .+&'-]{1,25}?)(?:\s+account)?\s*$/i)
+        || m.match(/^\s*(?:open|go to|goto|launch)\s+(?:the\s+)?([a-z0-9][a-z0-9 .+&'-]{1,25}?)\s+and\s+(?:log|sign)\s?in\b.*$/i)
+      const infoM = !loginM && m.match(/\b(?:how (?:many|much)|what(?:'s| is)?|check|fetch|show(?: me)?|download|grab|pull|get(?: me)?|kitne|kinne)\b.{0,80}?\b(?:on|in|from)\s+(?:my\s+)?([a-z0-9][a-z0-9.+&-]{1,20})(?:\s+(?:account|profile))?\s*\??$/i)
+      const siteW = (loginM?.[1] || infoM?.[1] || '').trim()
+      // A captured "site" that's actually a day/tool-noun ("on monday", "from lpu" in an email
+      // question) must fall through to normal tools, not the web pilot.
+      const NOT_A_SITE = /\b(whatsapp|imessage|messages?|mail|gmail|emails?|inbox|calendar|spotify|reminders?|files?|folders?|photos?|songs?|music|battery|disk|wifi|steps?|sleep|phone|mac|monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|yesterday|tomorrow|week|month)\b/i
+      const TOOL_QUESTION = /\b(emails?|inbox|reminders?|calendar|events?|songs?|playlist|battery|disk|wifi|steps|sleep|heart|screen ?time|(?:files?|folders?)\s+(?:on|in)\s+(?:my\s+)?(?:mac|documents|desktop|downloads))\b/i
+      if (siteW && !IS_DEVICE.test(siteW) && !HAS_DEDICATED.test(siteW) && !STREAM_SITE_RE.test(siteW)
+          && !NOT_A_SITE.test(siteW) && !(infoM && TOOL_QUESTION.test(m))) {
+        const startUrl = await resolveSiteUrl(siteW)
+        const dom = (() => { try { return new URL(startUrl).hostname.replace(/^www\./, '') } catch { return siteW } })()
+        const goal = loginM
+          ? `On ${dom}, sign in to Manvir's account: find the Sign in / Log in button, open the login form, and sign in. If credentials are needed and none are stored, ask for them.`
+          : `On ${dom}, find out: "${userMessage.trim()}". Sign in first if the site requires it (ask for credentials if none are stored). Answer with the exact number/text from the page.`
+        const { startWebTask } = await import('./webPilot.js')
+        await startWebTask(goal, { startUrl })
+        setFocus(wc, `${dom} ${loginM ? 'login' : 'lookup'}`); saveWC(wc)
+        console.log(`[wc] universal-site gate (${loginM ? 'login' : 'info'}): ${dom}`)
+        return loginM
+          ? `On it — opening ${dom} and signing you in. If I don't have your login saved I'll ask for it here, and I'll read any OTP from your Messages.`
+          : `On it — checking that on ${dom} for you. If it needs your login I'll ask, and I'll come back with the exact answer.`
+      }
+    }
+
+    // (3) plain "open <site>" — resolve the REAL url and open instantly. Scoped to web signals so
+    // app-opens ("open spotify") aren't hijacked: fire only if it's a known site, a domain, or the
+    // message names a browser/website.
+    const openM = m.match(/^\s*(?:open|go to|goto|launch|visit|pull up)\s+(?:the\s+)?([a-z0-9][a-z0-9 .+&'-]{1,25}?)\s*(?:website|site|page|dot com)?\s*$/i)
+    if (openM) {
+      const nameW = openM[1].trim()
+      const webSignal = /\b(chrome|browser|website|the site|web ?page|\.com|\.in|\.net|\.org)\b/i.test(userMessage) || isKnownSite(nameW) || /\.[a-z]{2,}$/i.test(nameW)
+      if (webSignal && !IS_DEVICE.test(nameW) && !HAS_DEDICATED.test(nameW)) {
+        const url = await resolveSiteUrl(nameW)
+        const dom = (() => { try { return new URL(url).hostname.replace(/^www\./, '') } catch { return nameW } })()
+        const call = { id: `open_${Date.now()}`, function: { name: 'openURL', arguments: JSON.stringify({ url }) } }
+        await executeTool(call, userId)
+        setFocus(wc, `open ${dom}`); saveWC(wc)
+        console.log(`[wc] open-site gate: "${nameW}" → ${url}`)
+        return `Opened ${dom}.`
+      }
+    }
+  } catch (e) { console.error('[wc] web-action gate error:', e.message) }
+
+  // ── PRE: DEEP research → async, delivered when ready ──
+  try {
+    const deep = detectDeepRequest(userMessage)
+    if (deep) {
+      const { startDeepResearch, getScreenKnown } = await import('./deepResearch.js')
+      await startDeepResearch(deep.topic, { known: getScreenKnown(), exhaustive: deep.exhaustive, kind: deep.kind })
+      setFocus(wc, deep.topic); saveWC(wc)
+      console.log(`[wc] deep research started (async, exhaustive=${deep.exhaustive}): "${deep.topic}"`)
+      const scope = deep.exhaustive ? "everything I can find" : "a deep dive"
+      return `On it — pulling ${scope} on this across the web, reddit and forums, with what's verified vs not (and where each bit came from). It's a proper deep search so it'll take a couple of minutes — I'll send it the moment it's ready.`
+    }
+  } catch (e) { console.error('[wc] deep-request error:', e.message) }
+
+  // ── PRE: task-ledger query — "what tasks have I given you / what have you done for me" ──
+  // Answered from the permanent append-only ledger in CODE (no model, can't hallucinate).
+  try {
+    if (/\b(what|which|list|show)\b.{0,40}\b(tasks?|things)\b.{0,30}\b(gave|given|asked|assigned)\b|\btasks? i('ve| have)? (given|asked)\b|\bwhat (have|did) you (done|do) for me\b/i.test(userMessage)) {
+      const entries = readTaskLedger({ limit: 15 })
+      if (entries.length) {
+        const fmt = e => {
+          const d = new Date(e.ts).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })
+          return `• [${d}] ${e.kind === 'delivered' ? '✅' : '⏳'} ${e.action || e.topic}`
+        }
+        setFocus(wc, 'task ledger'); saveWC(wc)
+        return `Here's the task record (⏳ taken on, ✅ delivered):\n${entries.map(fmt).join('\n')}`
+      }
+    }
+  } catch (e) { console.error('[wc] ledger-query error:', e.message) }
+
+  // ── PRE: control commands — "turn off political news", "don't read my chat with X" ──
+  // Deterministic switchboard: every Junior flow has a switch (src/config/controls.js);
+  // this gate flips them from plain language. No model involved.
+  try {
+    const { handleControlCommand } = await import('../config/controls.js')
+    const ctl = handleControlCommand(userMessage)
+    if (ctl.handled) { setFocus(wc, 'controls'); saveWC(wc); return ctl.reply }
+  } catch (e) { console.error('[wc] control-command error:', e.message) }
+
+  // ── PRE: buy on a KNOWN shopping site → deterministic adapter path (NOT the gemma loop) ──
+  // A 4B model can't reliably drive a multi-step purchase (it loops on scrolling). For the
+  // trusted retailers we have selectors for, skip the LLM: build the search URL, open the first
+  // real product, run add-to-cart→checkout deterministically, park for login if needed, pay-gate.
+  try {
+    const bm = userMessage.match(/\b(?:buy|order|purchase|get me|shop for)\s+(.+?)\s+(?:from|on|at)\s+(amazon|flipkart|myntra)\b/i)
+    if (bm) {
+      const query = bm[1].replace(/^(a|an|the|me|some)\s+/i, '').replace(/[?.!]+$/, '').trim()
+      const siteWord = bm[2]
+      const { searchAndPrepare, knownShoppingSite } = await import('./actionLayer.js')
+      const site = knownShoppingSite(siteWord)
+      if (site && query.length >= 3 && !/^(it|this|that|one)$/i.test(query)) {
+        setFocus(wc, 'order'); saveWC(wc)
+        ;(async () => {
+          const { deliver } = await import('../utils/deliver.js')
+          try {
+            const r = await searchAndPrepare({ site, query, onLog: s => console.log(`[action] ${query}: ${s}`) })
+            await deliver(r.message || (r.ok ? 'At the pay step — say "approve" to place it.' : "Couldn't set up that order."), { topic: 'order', title: '🛒 Junior' })
+          } catch (e) { await deliver(`Hit a snag ordering ${query}: ${e.message}`, { topic: 'order', title: '🛒 Junior' }) }
+        })()
+        return `On it — finding "${query}" on ${siteWord} and taking it to the pay step. I'll ask for your login if it's needed (and read the OTP from your Messages myself), then show you the total before anything's charged.`
+      }
+    }
+  } catch (e) { console.error('[wc] buy-gate error:', e.message) }
+
+  // ── PRE: web pilot — "get my X from <site>", "do X on <site>", "my playbooks" ──
+  // Junior drives a real browser to the goal (explore → act → extract), delivered async;
+  // learns the route so repeats are instant. Gated tight so normal chat isn't hijacked.
+  try {
+    if (/\b(my (web )?playbooks|what (web )?tasks can you do|routes you know)\b/i.test(userMessage)) {
+      const { listPlaybooks } = await import('./webPilot.js')
+      const pbs = listPlaybooks()
+      return pbs.length
+        ? `Web routes I've learned (instant replay):\n${pbs.map(p => `• ${p.goal} — ${p.steps} steps, run ${p.runs}×`).join('\n')}`
+        : `No web routes learned yet. Ask me something like "get my assignment marks from ums.lpu.in" — I'll figure it out and remember the route.`
+    }
+    // trigger: an explicit fetch/do phrased against a website (has a URL or "from <site>")
+    const WEB_TASK_RE = /\b(get|fetch|check|find|show|download|do|log ?in to|open and|pull)\b.{0,60}\b(from|on|at|in)\s+((?:https?:\/\/)?[a-z0-9-]+\.[a-z]{2,}[^\s]*)/i
+    const wm = userMessage.match(WEB_TASK_RE)
+    if (wm) {
+      let ctlOn = true
+      try { const { getControl } = await import('../config/controls.js'); ctlOn = getControl('web.pilot') } catch {}
+      if (ctlOn) {
+        const rawSite = wm[3]
+        const startUrl = rawSite.startsWith('http') ? rawSite : `https://${rawSite}`
+        const goal = userMessage.replace(/^\s*(junior[,: ]+)?(please\s+)?/i, '').replace(/[?.!]+$/, '').trim()
+        const { startWebTask } = await import('./webPilot.js')
+        await startWebTask(goal, { startUrl })
+        setFocus(wc, goal); saveWC(wc)
+        const dom = (() => { try { return new URL(startUrl).hostname.replace(/^www\./, '') } catch { return 'the site' } })()
+        return `On it — opening ${dom} and working through this. First time takes a couple of minutes while I find the way (I'll remember it after); I'll send the result the moment I have it.`
+      }
+    }
+  } catch (e) { console.error('[wc] web-pilot gate error:', e.message) }
+
+  // ── PRE: price-watch wishlist — "i want to buy X" / "what am i tracking" ──
+  try {
+    let m = userMessage.match(/\b(?:i want to buy|track (?:the )?price of|price[- ]track|watch (?:the )?price of|add to (?:my )?wishlist)\s+(?:a |an |the )?(.{3,60}?)[?.!]*$/i)
+    if (m) {
+      const { addWant } = await import('../observer/priceWatch.js')
+      const w = addWant(m[1])
+      if (w) { setFocus(wc, 'price watch'); saveWC(wc); return `Watching it — I'll check ${w.what} prices daily and tell you when it genuinely drops. "my wishlist" shows everything I'm tracking.` }
+    }
+    m = userMessage.match(/\b(?:stop tracking|remove from (?:my )?wishlist|don'?t track)\s+(?:the )?(.{3,60}?)[?.!]*$/i)
+    if (m) {
+      const { removeWant } = await import('../observer/priceWatch.js')
+      const n = removeWant(m[1])
+      return n ? `Dropped — not tracking ${m[1].trim()} anymore.` : `I wasn't tracking anything matching "${m[1].trim()}".`
+    }
+    if (/\b(my wishlist|what am i tracking|price watch(es)? list|tracked prices)\b/i.test(userMessage)) {
+      const { listWants } = await import('../observer/priceWatch.js')
+      const ws = listWants()
+      return ws.length
+        ? `Tracking ${ws.length}:\n${ws.map(w => `• ${w.what}${w.lastPrice ? ` — ~₹${w.lastPrice.toLocaleString('en-IN')}` : ' — first price check pending'}`).join('\n')}`
+        : `Nothing on the watch list yet — say "i want to buy X" and I'll track its price.`
+    }
+  } catch (e) { console.error('[wc] price-watch gate error:', e.message) }
+
+  // ── PRE: screen recall — "what was that error I saw / find the link I had open" ──
+  try {
+    if (/\bwhat was that\b|\bfind (?:the|that) .{2,40}\bi (?:saw|had|was reading)\b|\bwhat did i see about\b|\bscreen (?:memory|recall)\b/i.test(userMessage)) {
+      const { searchScreenMemory } = await import('../observer/screenMemory.js')
+      const hits = searchScreenMemory(userMessage)
+      if (hits.length) {
+        setFocus(wc, 'screen recall'); saveWC(wc)
+        const when = ts => new Date(ts).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Asia/Kolkata' })
+        return `From your screen:\n${hits.map(h => `• [${when(h.ts)} · ${h.app}] ${h.snippet}`).join('\n')}`
+      }
+      // no hits → fall through to the normal brain (it may still answer from context)
+    }
+  } catch (e) { console.error('[wc] screen-recall gate error:', e.message) }
+
+  // ── PRE: ambient recall — "what was said about X / who mentioned Y" ──
+  try {
+    if (/\bwhat (was|got) (said|discussed|mentioned)\b|\bwho (said|mentioned|was talking about)\b|\bconversation about\b|\bambient (memory|recall)\b/i.test(userMessage)) {
+      const { searchAmbient, ambientOn } = await import('../observer/ambientMemory.js')
+      const hits = searchAmbient(userMessage)
+      if (hits.length) {
+        setFocus(wc, 'ambient recall'); saveWC(wc)
+        const when = ts => new Date(ts).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Asia/Kolkata' })
+        return `Heard around you:\n${hits.map(h => `• [${when(h.ts)}] "${h.text}"`).join('\n')}`
+      }
+      if (!ambientOn()) return `Ambient memory is off right now — say "turn on ambient memory" and I'll start keeping searchable recall of room conversation (your switch, your call).`
+      // on but nothing matched → fall through to the brain
+    }
+  } catch (e) { console.error('[wc] ambient-recall error:', e.message) }
+
+  // ── PRE: day-summary query — "what did I do today / mera din kaisa tha" ──
+  // Answered from the day ledger in CODE (built from real observed sessions — no model,
+  // no hallucination). Yesterday variants covered in EN/HI/PA.
+  try {
+    const DAY_RE = /\b(what|kya|ki)\b.{0,30}\b(did|do|kitta|kiya|kari?)\b.{0,20}\b(today|yesterday|aaj|kall?|this week)\b|\bmera din\b|\bmy day\b|\b(day|daily) (summary|report|review)\b|\bhow was my (day|week)\b|\bmy week\b|\bis hafte\b|\baaj (maine )?(kya|ki) (kiya|kitta)\b/i
+    // "what did YOU do today" asks about Junior, not his day — don't hijack it.
+    const aboutJunior = /\byou\b|\btu(ssi|m)?ne\b/i.test(userMessage) && !/\b(i|maine|main)\b/i.test(userMessage)
+    if (DAY_RE.test(userMessage) && !aboutJunior) {
+      const { buildDayLedger, readDayLedger, renderDayStory } = await import('../observer/dayLedger.js')
+      const wantsYesterday = /yesterday|\bkall?\b(?!.*aa)/i.test(userMessage) && !/today|aaj/i.test(userMessage)
+      let ledger
+      if (wantsYesterday) {
+        const y = new Date(Date.now() - 86400000).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+        ledger = readDayLedger(y) || buildDayLedger(y)
+      } else {
+        ledger = buildDayLedger()   // live rebuild — always current
+      }
+      if (ledger) {
+        setFocus(wc, 'day summary'); saveWC(wc)
+        // Conversational story, not the data block — this reply gets SPOKEN on the phone
+        let reply = renderDayStory(ledger, { today: !wantsYesterday })
+        // Week-scale asks ("how was my week", "is haftey kya kiya") get the trend story too
+        if (/\bweek\b|hafte|haftey/i.test(userMessage)) {
+          try {
+            const { renderTrendStory } = await import('../observer/dayLedger.js')
+            const trend = renderTrendStory()
+            reply += trend ? `\n\n${trend}` : `\n\nWeek-over-week trends need a bit more history — I started keeping full day records on July 4th, so real comparisons kick in around the 13th.`
+          } catch {}
+        }
+        return reply
+      }
+    }
+  } catch (e) { console.error('[wc] day-summary error:', e.message) }
+
+  // (Latency-report gate REMOVED 2026-07-05 — it polluted the chat; diagnostics live on the HUD's
+  //  /hud/latency endpoint, and /command drops the poll before it ever reaches here.)
+
+  // ── PRE: bind to an open loop ──
+  try {
+    // A pending confirmation OWNS the next yes/no: "yes" to "Reply 'yes' to send" must reach the
+    // core's confirmation handler — the binder once accepted a stale open OFFER instead and the
+    // email never sent (seen live 2026-07-05).
+    let confirmationPending = false
+    try {
+      const s = loadState()
+      confirmationPending = !!(s.pendingEmails?.[userId] || s.pendingAttachmentList?.[userId] || s.pendingEmailList?.[userId])
+    } catch {}
+    if (typeof userMessage === 'string' && !isDecline(userMessage)
+        && !(confirmationPending && isAffirmation(userMessage))) {
+      bound = bindReference(wc, userMessage)
+      if (bound?.type === 'accept' && bound.loop) {
+        // If the anticipatory layer already PREFETCHED this (result stashed), hand it over instantly.
+        const pre = getFreshResult(wc, bound.loop.topic)
+        if (pre) {
+          closeLoop(wc, bound.loop.id); setFocus(wc, bound.loop.topic); saveWC(wc)
+          return pre.summary
+        }
+        effective = toActionRequest(bound.loop.action)      // "yes do that" → the real action
+        bound.loop.kind = 'promise'
+        console.log(`[wc] accepted offer → running: "${effective}"`)
+      } else if (bound?.type === 'status') {
+        // Keywords matched results on SEVERAL topics → one cheap E4B referent-pick instead of
+        // guessing (the "two topics share a word" failure). Deterministic pick stays the fallback.
+        if (bound.candidates?.length > 1) {
+          try {
+            const opts = bound.candidates.map((c, i) => `${i}: ${c.topic} (${c.action || 'delivered'})`).join('\n')
+            const raw = await callLLM([
+              { role: 'system', content: 'Pick which prior result the user is asking about. Return ONLY JSON like {"i":0}. If genuinely unclear, {"i":-1}.' },
+              { role: 'user', content: `User asked: "${userMessage}"\nPrior results:\n${opts}` },
+            ], null, MODEL_MAP.normal, 0)
+            const m = String(typeof raw === 'string' ? raw : raw?.content || '').match(/-?\d+/)
+            const i = m ? parseInt(m[0], 10) : -1
+            if (i >= 0 && bound.candidates[i]) bound.result = bound.candidates[i]
+            console.log(`[wc] ambiguous referent → picked ${i}`)
+          } catch (e) { console.warn('[wc] referent pick failed, using latest match:', e.message) }
+        }
+        if (bound.result) {                                  // we actually delivered before → recall it
+          setFocus(wc, bound.result.topic); saveWC(wc)
+          return `Here's what I found on ${bound.result.topic || 'that'} earlier:\n\n${bound.result.summary}`
+        }
+        if (bound.loop) {                                    // promised but never delivered → do it NOW
+          effective = toActionRequest(bound.loop.action)
+          console.log(`[wc] status query with no result → running now: "${effective}"`)
+        }
+      }
+    }
+  } catch (e) { console.error('[wc] pre-bind error:', e.message) }
+
+  // ── CORE turn (with working memory injected into the model's context) ──
+  let wmNote = ''
+  try { wmNote = renderForPrompt(wc) } catch (e) { console.error('[wc] render failed:', e.message) }
+  let reply
+  try {
+    reply = await agentLoopCore(effective, userId, { ...opts, wmNote })
+  } catch (e) {
+    console.error('[agent] core turn crashed:', e.message)
+    reply = "Something broke on my side mid-turn — send that again and I'll take another run at it."
+  }
+
+  // ── POST: honesty guard + record loops/results/focus ──
+  try {
+    const actionText = bound?.loop ? toActionRequest(bound.loop.action) : effective
+
+    if (typeof reply === 'string' && isHollowDeferral(reply)) {
+      // Junior narrated future work but delivered nothing → actually do it now (or be honest).
+      const real = await runResearchNow(actionText)
+      if (real) {
+        reply = real
+        if (bound?.loop) closeLoop(wc, bound.loop.id)
+        recordResult(wc, { topic: bound?.loop?.topic, action: actionText, summary: real })
+      } else {
+        reply = "I couldn't pull that together just now — want me to try again, or come at it a different way?"
+        if (!bound?.loop) recordPromise(wc, { text: reply, action: actionText })
+      }
+    } else if (bound?.type === 'accept' || (bound?.type === 'status' && bound.loop)) {
+      // Delivered a real answer to an accepted/asked action → close the loop + remember the result.
+      if (bound.loop) closeLoop(wc, bound.loop.id)
+      if (typeof reply === 'string') recordResult(wc, { topic: bound?.loop?.topic, action: actionText, summary: reply })
+    }
+
+    // Did this reply make a NEW offer? Record it so the next "yes" binds to something real.
+    const offer = detectOffer(reply)
+    if (offer) recordOffer(wc, { text: reply, action: offer.action, topic: offer.topic, source: 'chat' })
+
+    setFocus(wc, bound?.loop?.topic || undefined)
+    saveWC(wc)
+  } catch (e) { console.error('[wc] post error:', e.message) }
+
+  return reply
 }
 
 export { agentLoop }

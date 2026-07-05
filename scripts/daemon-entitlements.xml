@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Remove all sandbox restrictions — required for jailbreak daemons -->
+    <key>com.apple.private.security.no-sandbox</key>
+    <true/>
+    <!-- Platform app — bypasses some iOS restrictions -->
+    <key>platform-application</key>
+    <true/>
+    <!-- Network -->
+    <key>com.apple.security.network.client</key>
+    <true/>
+    <!-- Media control -->
+    <key>com.apple.mediaremote.set-nowplaying-info</key>
+    <true/>
+    <key>com.apple.mediaremote.external-artwork-validation</key>
+    <true/>
+    <!-- HID event monitoring — read volume-button presses system-wide (PTT trigger) -->
+    <key>com.apple.private.hid.client.event-monitor</key>
+    <true/>
+    <key>com.apple.private.hid.client.service-monitor</key>
+    <true/>
+    <!-- Microphone — grant the daemon mic access without a TCC prompt (Phase 2 capture) -->
+    <key>com.apple.security.device.microphone</key>
+    <true/>
+    <key>com.apple.private.tcc.allow</key>
+    <array>
+        <string>kTCCServiceMicrophone</string>
+    </array>
+</dict>
+</plist>

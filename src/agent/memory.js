@@ -1,11 +1,22 @@
 import fs from 'fs/promises'
+import { readFileSync } from 'fs'
 import path from 'path'
-import { fileURLToPath } from 'url'
+import { FILES, MEMORY_FILES, MEMORY_FACTS_DIR } from '../constants.js'
+import { getProtectedKeys } from '../memory/behavioral/schema.js'
+import { writeFact, validateFact, isProtectedKey, DEFAULT_TTL, canonKey, fuzzyMatchKey } from '../memory/factMemory.js'
+import { writeJsonAtomic } from '../utils/atomicWrite.js'
+import { MODELS } from '../constants.js'
+import { OLLAMA_URL } from '../constants.js'
 
-const __filename = fileURLToPath(import.meta.url)
-const __dirname = path.dirname(__filename)
-const PROJECT_ROOT = path.join(__dirname, '..', '..')
-const INDEX_FILE = path.join(PROJECT_ROOT, 'src', 'memory', 'index.json')
+const INDEX_FILE = MEMORY_FILES.INDEX
+const CORE_FILE  = FILES.IDENTITY_CORE
+
+let _identityCache = null
+function loadIdentityCore() {
+  if (_identityCache) return _identityCache
+  try { _identityCache = JSON.parse(readFileSync(CORE_FILE, 'utf8')) } catch { _identityCache = {} }
+  return _identityCache
+}
 
 async function readIndex() {
   try {
@@ -23,6 +34,12 @@ async function readMemoryFile(filePath) {
   }
 }
 
+// Atomic write: these files ARE Manvir's long-term memory — a crash mid-write must never leave a
+// truncated category file (readMemoryFile's catch would treat it as empty → data loss).
+async function writeMemoryFile(filePath, obj) {
+  writeJsonAtomic(filePath, obj)
+}
+
 function nowIST() {
   return new Date().toLocaleString('en-CA', {
     timeZone: 'Asia/Kolkata',
@@ -34,11 +51,12 @@ async function ensureCategory(index, category) {
   if (!index[category]) {
     index[category] = {
       description: `Auto-created category for ${category}`,
-      file: `src/memory/${category}.json`,
+      file: `${category}.json`,
     }
-    await fs.writeFile(INDEX_FILE, JSON.stringify(index, null, 2))
+    await fs.mkdir(MEMORY_FACTS_DIR, { recursive: true })
+    await writeMemoryFile(INDEX_FILE, index)
   }
-  return path.join(PROJECT_ROOT, index[category].file)
+  return path.join(MEMORY_FACTS_DIR, path.basename(index[category].file))
 }
 
 async function getMemoryIndex() {
@@ -55,17 +73,19 @@ async function loadContext(categories = [], query = '') {
       // slash syntax: "people/karam" → return only that key's data
       const [catName, keyName] = cat.split('/')
       if (!index[catName]) continue
-      const filePath = path.join(PROJECT_ROOT, index[catName].file)
+      const filePath = path.join(MEMORY_FACTS_DIR, path.basename(index[catName].file))
       const data = await readMemoryFile(filePath)
+      // exact first, then fuzzy — "people/harmander" must find "harmander_bhaji"
       const matchedKey = Object.keys(data).find(k => k.toLowerCase() === keyName.toLowerCase())
+        || fuzzyMatchKey(Object.keys(data), keyName)
+        || Object.keys(data).find(k => canonKey(k).startsWith(canonKey(keyName)))
       context[cat] = matchedKey ? data[matchedKey] : null
     } else {
       if (!index[cat]) continue
-      const filePath = path.join(PROJECT_ROOT, index[cat].file)
+      const filePath = path.join(MEMORY_FACTS_DIR, path.basename(index[cat].file))
       const data = await readMemoryFile(filePath)
       if (!query) {
-        // no query = browse mode: return key names only, no values
-        context[cat] = { keys: Object.keys(data), description: index[cat].description }
+        context[cat] = data
       } else {
         const relevant = extractRelevant(data, query)
         context[cat] = { description: index[cat].description, data: relevant }
@@ -90,245 +110,183 @@ function extractRelevant(memoryData, query) {
   return topKeys.reduce((acc, k) => { acc[k] = memoryData[k]; return acc }, {})
 }
 
+// The model sometimes passes key="manvir" + field=<the real fact name> — that nests a blob
+// under "manvir" and recall/delete never find it. Flatten: the field IS the key.
+function unpackSelfKey(key, field) {
+  if (/^(manvir|me|my|self|user)$/i.test(String(key).trim()) && field && field !== 'value') {
+    return { key: field, field: 'value' }
+  }
+  return { key, field: field || 'value' }
+}
+
 async function addMemory(category, key, field, value) {
+  // Guard: reject command-artifacts / empty / echo values before they ever hit disk. Same
+  // validateFact used by writeFact + extraction, so every write path is protected.
+  if (!validateFact(field, value)) {
+    return `Skipped — "${value}" looks like a command or transient note, not a durable fact.`
+  }
+  ;({ key, field } = unpackSelfKey(key, field))
   const index = await readIndex()
-  const normalizedKey = key.toLowerCase().trim()
   const filePath = await ensureCategory(index, category)
   const existing = await readMemoryFile(filePath)
+  const existingKey = fuzzyMatchKey(Object.keys(existing), key) || canonKey(key)
 
-  const existingKey = Object.keys(existing).find(
-    k => k.toLowerCase() === normalizedKey
-  ) || normalizedKey
+  if (!existing[existingKey] || typeof existing[existingKey] !== 'object') existing[existingKey] = {}
 
-  if (!existing[existingKey]) existing[existingKey] = {}
-
-  if (existing[existingKey][field] !== undefined) {
-    return `Field "${field}" already exists for ${key}. Use updateMemory to change it.`
-  }
-
+  // UPSERT — "add but it exists" friction made the model retry in circles; a personal fact
+  // store has one truth per key, so add and update are the same write.
+  const verb = existing[existingKey][field] !== undefined ? 'Updated' : 'Added'
   existing[existingKey][field] = value
   existing[existingKey].last_updated = nowIST()
-  await fs.writeFile(filePath, JSON.stringify(existing, null, 2))
-  return `Added ${category}/${normalizedKey}.${field} = "${value}"`
+  await writeMemoryFile(filePath, existing)
+  return `${verb} ${category}/${existingKey}.${field} = "${value}"`
 }
 
 async function updateMemory(category, key, field, value) {
+  ;({ key, field } = unpackSelfKey(key, field))
   const index = await readIndex()
-  const normalizedKey = key.toLowerCase().trim()
-
   if (!index[category]) return `Category "${category}" does not exist.`
 
-  const filePath = path.join(PROJECT_ROOT, index[category].file)
+  const filePath = path.join(MEMORY_FACTS_DIR, path.basename(index[category].file))
   const existing = await readMemoryFile(filePath)
-
-  const existingKey = Object.keys(existing).find(
-    k => k.toLowerCase() === normalizedKey
-  ) || normalizedKey
-
+  const existingKey = fuzzyMatchKey(Object.keys(existing), key) || canonKey(key)
   const normalizedField = field.toLowerCase().trim()
-  const now = nowIST()
 
-  if (!existing[existingKey]) existing[existingKey] = {}
-
-  // field doesn't exist — add it instead of failing (upsert behaviour)
-  if (existing[existingKey][normalizedField] === undefined) {
-    existing[existingKey][normalizedField] = value
-    existing[existingKey].last_updated = now
-    await fs.writeFile(filePath, JSON.stringify(existing, null, 2))
-    return `Added ${category}/${normalizedKey}.${normalizedField} = "${value}"`
-  }
-
+  if (!existing[existingKey] || typeof existing[existingKey] !== 'object') existing[existingKey] = {}
+  const verb = existing[existingKey][normalizedField] !== undefined ? 'Updated' : 'Added'
   existing[existingKey][normalizedField] = value
-  existing[existingKey].last_updated = now
-  await fs.writeFile(filePath, JSON.stringify(existing, null, 2))
-  return `Updated ${category}/${normalizedKey}.${normalizedField} = "${value}"`
+  existing[existingKey].last_updated = nowIST()
+  await writeMemoryFile(filePath, existing)
+  return `${verb} ${category}/${existingKey}.${normalizedField} = "${value}"`
 }
 
 async function deleteMemory(category, key, field = null) {
+  ;({ key, field } = unpackSelfKey(key, field))
   const index = await readIndex()
-  const normalizedKey = key.toLowerCase().trim()
-
   if (!index[category]) return `Category "${category}" does not exist.`
 
-  const filePath = path.join(PROJECT_ROOT, index[category].file)
+  const filePath = path.join(MEMORY_FACTS_DIR, path.basename(index[category].file))
   const existing = await readMemoryFile(filePath)
+  const existingKey = fuzzyMatchKey(Object.keys(existing), key)
 
-  const existingKey = Object.keys(existing).find(
-    k => k.toLowerCase() === normalizedKey
-  )
+  if (!existingKey) {
+    // Honest failure the model can't gloss over — "Done." after a miss buried the truth.
+    return `NOT DELETED — no memory matching "${key}" exists in ${category}. Tell the user you couldn't find it.`
+  }
 
-  if (!existingKey) return `Key "${key}" not found in ${category}.`
-
-  if (field) {
-    if (existing[existingKey][field] === undefined) return `Field "${field}" not found for ${key}.`
+  if (field && field !== 'value' && existing[existingKey]?.[field] !== undefined) {
     delete existing[existingKey][field]
-    await fs.writeFile(filePath, JSON.stringify(existing, null, 2))
-    return `Deleted field "${field}" from ${category}/${normalizedKey}`
-  } else {
-    delete existing[existingKey]
-    await fs.writeFile(filePath, JSON.stringify(existing, null, 2))
-    return `Deleted ${category}/${normalizedKey} entirely`
+    await writeMemoryFile(filePath, existing)
+    return `Deleted field "${field}" from ${category}/${existingKey}`
   }
+  delete existing[existingKey]
+  await writeMemoryFile(filePath, existing)
+  return `Deleted ${category}/${existingKey} entirely`
 }
 
-function fuzzyMatchKey(existingKeys, newKey) {
-  const n = newKey.toLowerCase()
-  for (const k of existingKeys) {
-    const e = k.toLowerCase()
-    if (e === n) return k
-    if (e.includes(n) || n.includes(e)) return k
-    // word overlap — if they share 2+ words, treat as same topic
-    const eWords = e.split('_')
-    const nWords = n.split('_')
-    const shared = eWords.filter(w => w.length > 2 && nWords.includes(w))
-    if (shared.length >= 2) return k
-  }
-  return null
-}
-
-async function extractAndSaveMemory(userMessage) {
+async function extractAndSaveMemory(userMessage, assistantResponse = '') {
   const ops = []
   try {
+    // STEP 1 — Classify the message before hitting Ollama
+    const msgLower = (userMessage || '').toLowerCase().trim()
+    const isCommand = /^(open|play|send|email|remind|search|find|get|check|show|fetch|start|stop|create|make|set|turn|read|write|delete|close|quit|kill|list|add|update|download|upload|run|launch|navigate|call|book|schedule|move|copy|save|pause|next|previous|volume|mute|reply|forward|share|import|export|summarize|translate|convert)\b/.test(msgLower)
+      || /\b(remind me|open |play |send |search for)\b/.test(msgLower)
+    if (isCommand) {
+      console.log('[memory] skipped — command detected')
+      return []
+    }
+    const isQuestion = /^(what|who|when|where|why|how|is there|are there|is it|can you|do you|does|did|will|would|should|could|tell me|can i|am i)\b/.test(msgLower) || msgLower.endsWith('?')
+    if (isQuestion) {
+      console.log('[memory] skipped — question detected')
+      return []
+    }
+
+    // STEP 2 — Extract facts via Ollama
+    const contextLines = [`User said: "${userMessage}"`]
+    if (assistantResponse) contextLines.push(`Assistant said: "${assistantResponse.slice(0, 300)}"`)
+
     const messages = [
       {
         role: 'system',
-        content: 'You are a fact extractor. Return ONLY a valid JSON array. No explanation, no markdown, no extra text.',
+        content: 'You are a fact extractor. Return ONLY a valid JSON array of objects. No explanation, no markdown fences, no extra text. If nothing to extract, return []',
       },
       {
         role: 'user',
-        content: `Extract facts from this message: "${userMessage}"
+        content: `Extract persistent facts (true in 6 months) from this message. Skip commands, questions, reminders, one-time events, time-references like "tomorrow".
 
-Return a JSON array. Each object must have: category, key, field, value, source (always "user").
+${contextLines.join('\n')}
 
-Examples of correct extraction:
-"karam moved to Delhi" → [{"category":"people","key":"karam","field":"lives_in","value":"Delhi","source":"user"}]
-"my favourite movie is Interstellar" → [{"category":"preferences","key":"movie","field":"favourite","value":"Interstellar","source":"user"}]
-"Priya is my college friend" → [{"category":"people","key":"priya","field":"relation","value":"college friend","source":"user"}]
-"I now sleep at 11pm" → [{"category":"behaviour","key":"sleep_pattern","field":"bedtime","value":"11pm","source":"user"}]
-"I now work at Google" → [{"category":"personal","key":"work","field":"employer","value":"Google","source":"user"}]
-"my favourite sport is tennis" → [{"category":"preferences","key":"sport","field":"favourite","value":"tennis","source":"user"}]
+Return a JSON array. Each object must have exactly: category, key, value. Use lowercase_underscore for keys.
+
+Examples of CORRECT output:
+"my favourite food is rajma chawal" → [{"category":"preferences","key":"favourite_food","value":"rajma chawal"}]
+"karam moved to Delhi" → [{"category":"people","key":"karam_location","value":"Delhi"}]
+"I usually sleep late" → [{"category":"behaviour","key":"sleep_habit","value":"sleeps late"}]
+"I now work at Google" → [{"category":"personal","key":"employer","value":"Google"}]
+"Priya lives in Mumbai" → [{"category":"people","key":"priya_city","value":"Mumbai"}]
 
 Category rules:
-- Facts about Manvir → category "personal", key = topic like "work", "family", "health", "education", "age"
-- Facts about another person → category "people", key = their first name in lowercase
-- Manvir's preferences, likes/dislikes → category "preferences", key = topic like "sport", "food", "colour", "music", "movie"
-- Manvir's habits/patterns → category "behaviour", key like "sleep_pattern", "work_habit"
-- Goals/targets → category "goals"; events/deadlines → category "schedule"
+- Manvir's facts → "personal" (work, family, education) or "behaviour" (habits) or "preferences" (likes/dislikes)
+- Another person's facts → "people" (key = personname_field)
+- Career targets → "goals"; scheduled events → "schedule"
 
-Rules:
-- key and field: lowercase with underscores, short (1-3 words)
-- source must always be "user"
-- "I now X", "X moved to Y", "actually X", "I got a new X" are facts — extract them
-- Return [] ONLY for: questions, greetings, task requests ("fetch emails", "set reminder"), or messages with no concrete fact`,
+If no persistent fact, return exactly: []`,
       },
     ]
 
-    console.log('[memory] using ollama for extraction')
-    const res = await fetch('http://localhost:11434/api/chat', {
+    console.log('[memory] extracting facts via ollama')
+    const res = await fetch(OLLAMA_URL + '/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'qwen2.5:7b', messages, stream: false }),
+      body: JSON.stringify({ model: MODELS.GEMMA, messages, stream: false }),
+      // extraction is auxiliary — it must never hang the turn on a stuck socket
+      signal: AbortSignal.timeout(30000),
     })
     if (!res.ok) throw new Error(`Ollama error: ${res.status}`)
     const data = await res.json()
-    const response = data.message
-    console.log('[memory] extractor raw:', response.content?.slice(0, 200))
-    let raw = response.content || '[]'
-    raw = raw.replace(/```json|```/g, '').trim()
-    const parsed = JSON.parse(raw)
+    const raw = (data.message?.content || '[]').replace(/```json|```/g, '').trim()
+    console.log('[memory] extractor raw:', raw.slice(0, 200))
+
+    let parsed
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      const arrMatch = raw.match(/\[[\s\S]*\]/)
+      try { parsed = arrMatch ? JSON.parse(arrMatch[0]) : [] } catch { return [] }
+    }
     if (!Array.isArray(parsed)) return []
 
-    // Fix A: validate each fact has required shape before using it
-    const facts = parsed.filter(f => {
-      const valid = f && typeof f === 'object' && f.category && f.key && f.field && f.value
-      if (!valid) console.log('[memory] dropped malformed fact:', JSON.stringify(f))
-      return valid
-    })
+    const facts = parsed
+      .map(item => typeof item === 'string' ? (() => { try { return JSON.parse(item) } catch { return null } })() : item)
+      .filter(f => f && typeof f === 'object' && f.category && f.key && f.value !== undefined)
 
-    console.log(`[memory] extracted facts: ${facts.length}`)
+    console.log(`[memory] ${facts.length} fact(s) extracted`)
 
-    const SOURCE_PRIORITY = { user: 3, email: 2, notification: 1, observation: 0 }
-    const now = new Date().toLocaleString('en-CA', {
-      timeZone: 'Asia/Kolkata',
-      hour12: false,
-    }).replace(',', '')
-
-    const index = await readIndex()
-
+    // STEP 3 — Validate and persist each fact
     for (const fact of facts) {
-      if (!fact.category || !fact.key) continue
-      if (!fact.field) fact.field = 'value'
+      const key = String(fact.key).toLowerCase().trim()
+      const value = fact.value
 
-      const normalizedKey = fact.key.toLowerCase().trim()
-      const normalizedField = fact.field.toLowerCase().trim()
-
-      // create category if new
-      if (!index[fact.category]) {
-        index[fact.category] = {
-          description: `Auto-created category for ${fact.category}`,
-          file: `src/memory/${fact.category}.json`,
-        }
-        await fs.writeFile(INDEX_FILE, JSON.stringify(index, null, 2))
-      }
-
-      const filePath = path.join(PROJECT_ROOT, index[fact.category].file)
-      const existing = await readMemoryFile(filePath)
-
-      // Fix B: fuzzy key match — catches near-duplicates like testing_activity vs testing_activities
-      const exactKey = Object.keys(existing).find(k => k.toLowerCase() === normalizedKey)
-      const existingKey = exactKey || fuzzyMatchKey(Object.keys(existing), normalizedKey)
-      if (existingKey && existingKey !== normalizedKey) {
-        console.log(`[memory] fuzzy matched "${normalizedKey}" → "${existingKey}"`)
-      }
-
-      // handle explicit delete
-      if (fact.delete === true) {
-        if (existingKey && existing[existingKey][normalizedField] !== undefined) {
-          delete existing[existingKey][normalizedField]
-          existing[existingKey].last_updated = now
-          await fs.writeFile(filePath, JSON.stringify(existing, null, 2))
-          ops.push(`Deleted ${fact.category}/${normalizedKey}.${normalizedField}`)
-        }
+      // a. validateFact
+      if (!validateFact(key, value)) {
+        console.log(`[memory] validateFact rejected: ${key}`)
         continue
       }
 
-      const newPriority = SOURCE_PRIORITY[fact.source || 'user'] ?? 0
+      // b. isProtectedKey
+      if (isProtectedKey(key)) {
+        console.log(`[memory] skipped — protected key: ${key}`)
+        continue
+      }
 
-      if (!existingKey) {
-        // key doesn't exist — add entire entry
-        existing[normalizedKey] = {
-          [normalizedField]: fact.value,
-          last_updated: now,
-          source: fact.source || 'user',
-        }
-        await fs.writeFile(filePath, JSON.stringify(existing, null, 2))
-        ops.push(`Added ${fact.category}/${normalizedKey}.${normalizedField} = "${fact.value}"`)
-
-      } else if (existing[existingKey][normalizedField] === undefined) {
-        // field doesn't exist — add field
-        existing[existingKey][normalizedField] = fact.value
-        existing[existingKey].last_updated = now
-        await fs.writeFile(filePath, JSON.stringify(existing, null, 2))
-        ops.push(`Added ${fact.category}/${normalizedKey}.${normalizedField} = "${fact.value}"`)
-
-      } else {
-        // field exists — check source priority and timestamp
-        const existingPriority = SOURCE_PRIORITY[existing[existingKey].source] ?? 0
-        const existingTime = existing[existingKey].last_updated || ''
-
-        if (newPriority > existingPriority || (newPriority === existingPriority && now > existingTime)) {
-          if (existing[existingKey][normalizedField] !== fact.value) {
-            existing[existingKey][normalizedField] = fact.value
-            existing[existingKey].last_updated = now
-            existing[existingKey].source = fact.source || 'user'
-            await fs.writeFile(filePath, JSON.stringify(existing, null, 2))
-            ops.push(`Updated ${fact.category}/${normalizedKey}.${normalizedField} = "${fact.value}"`)
-          } else {
-            ops.push(`Skipped ${fact.category}/${normalizedKey}.${normalizedField} — same value`)
-          }
-        } else {
-          ops.push(`Skipped ${fact.category}/${normalizedKey}.${normalizedField} — lower priority/older`)
-        }
+      // c+d. writeFact with TTL
+      try {
+        const ttl_days = DEFAULT_TTL[fact.category] ?? 365
+        writeFact(fact.category, key, value, { source: 'user', ttl_days })
+        console.log(`[memory] saved ${fact.category}/${key}`)
+        ops.push(`Saved ${fact.category}/${key} = "${String(value).slice(0, 60)}"`)
+      } catch (err) {
+        console.warn(`[memory] writeFact failed for ${fact.category}/${key}:`, err.message)
       }
     }
   } catch (err) {

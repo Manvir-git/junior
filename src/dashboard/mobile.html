@@ -1,0 +1,836 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Junior">
+<meta name="theme-color" content="#0a0f1e">
+<link rel="manifest" href="/manifest.json">
+<title>Junior</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+:root{
+  --bg:#0a0f1e;--bg2:#111827;--card:#1e293b;--accent:#60a5fa;--text:#e2e8f0;
+  --muted:#94a3b8;--green:#4ade80;--red:#f87171;--orange:#fb923c;
+  --yellow:#fbbf24;--purple:#c084fc;--border:#1e293b;
+  --bot-bubble:#1e293b;--user-bubble:#1d4ed8;
+  --safe-top:env(safe-area-inset-top);--safe-bot:env(safe-area-inset-bottom);
+  --safe-left:env(safe-area-inset-left);--safe-right:env(safe-area-inset-right);
+}
+html,body{height:100%;background:var(--bg);color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text',system-ui,sans-serif;
+  font-size:16px;overflow:hidden;overscroll-behavior:none}
+
+/* ── Shell ── */
+#app{display:flex;flex-direction:column;height:100%;
+  padding-top:var(--safe-top);padding-bottom:var(--safe-bot)}
+
+/* ── Header ── */
+#header{
+  display:flex;align-items:center;gap:10px;
+  padding:12px 16px 10px;background:var(--bg);
+  border-bottom:1px solid var(--border);flex-shrink:0;position:relative;z-index:10}
+#header-avatar{
+  width:38px;height:38px;border-radius:50%;background:linear-gradient(135deg,#1d4ed8,#7c3aed);
+  display:flex;align-items:center;justify-content:center;font-size:17px;font-weight:800;
+  color:#fff;letter-spacing:-0.5px;flex-shrink:0;font-family:-apple-system,sans-serif}
+#header-info{flex:1;min-width:0}
+#header-name{font-size:16px;font-weight:700}
+#header-status{font-size:12px;color:var(--muted);margin-top:1px;display:flex;align-items:center;gap:5px}
+.status-dot{width:7px;height:7px;border-radius:50%;background:var(--green)}
+.status-dot.red{background:var(--red)}
+.status-dot.yellow{background:var(--yellow)}
+#header-actions{display:flex;gap:8px}
+.hdr-btn{width:34px;height:34px;border-radius:50%;border:none;background:var(--card);
+  color:var(--muted);font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center}
+
+/* ── Slide-in panels ── */
+#overlay{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:30;display:none;opacity:0;transition:opacity .25s}
+#overlay.show{display:block;opacity:1}
+.panel{position:fixed;top:0;right:0;bottom:0;width:min(320px,92vw);background:var(--bg2);
+  z-index:40;transform:translateX(100%);transition:transform .3s cubic-bezier(.4,0,.2,1);
+  overflow-y:auto;padding-top:var(--safe-top);padding-right:var(--safe-right);
+  padding-bottom:calc(20px + var(--safe-bot))}
+.panel.open{transform:translateX(0)}
+.panel-header{display:flex;align-items:center;justify-content:space-between;padding:16px;
+  border-bottom:1px solid var(--border);position:sticky;top:0;background:var(--bg2);z-index:1}
+.panel-title{font-size:17px;font-weight:700}
+.panel-close{width:32px;height:32px;border-radius:50%;border:none;background:var(--card);
+  color:var(--muted);font-size:18px;cursor:pointer}
+.panel-body{padding:16px}
+
+/* ── Messages ── */
+#messages{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;
+  padding:12px 12px 8px;display:flex;flex-direction:column;gap:2px}
+.msg-group{display:flex;flex-direction:column;margin-bottom:6px}
+.bubble{max-width:82%;padding:10px 13px;border-radius:18px;font-size:15px;
+  line-height:1.45;word-break:break-word;white-space:pre-wrap;position:relative}
+.bubble a{color:var(--accent)}
+.msg-user{align-items:flex-end}
+.msg-user .bubble{background:var(--user-bubble);color:#fff;
+  border-bottom-right-radius:5px;margin-left:auto}
+.msg-bot{align-items:flex-start}
+.msg-bot .bubble{background:var(--bot-bubble);color:var(--text);
+  border-bottom-left-radius:5px}
+.msg-proactive .bubble{background:linear-gradient(135deg,#1e3a5f,#1e293b);
+  border:1px solid #2d4a7a;color:var(--text)}
+.msg-tool .bubble{background:#111;border:1px solid var(--border);
+  color:var(--muted);font-size:13px;font-family:monospace}
+.msg-time{font-size:11px;color:var(--muted);margin-top:3px;padding:0 4px}
+.msg-user .msg-time{text-align:right}
+
+/* thinking bubble */
+.thinking .bubble::after{content:'';display:inline-block;
+  width:5px;height:5px;margin-left:4px;background:var(--muted);
+  border-radius:50%;animation:blink 1s infinite}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.2}}
+
+/* date divider */
+.date-divider{text-align:center;font-size:11px;color:var(--muted);
+  padding:8px 0;margin:4px 0}
+
+/* ── Quick suggestions (shown when input empty) ── */
+#suggestions{
+  display:flex;gap:8px;overflow-x:auto;padding:8px 12px 4px;flex-shrink:0;
+  scrollbar-width:none;-webkit-overflow-scrolling:touch}
+#suggestions::-webkit-scrollbar{display:none}
+.sug{white-space:nowrap;padding:7px 13px;background:var(--card);border-radius:20px;
+  border:1px solid var(--border);color:var(--text);font-size:13px;cursor:pointer;
+  transition:background .15s;flex-shrink:0}
+.sug:active{background:var(--accent);color:#0a0f1e}
+
+/* ── Input bar ── */
+#input-bar{
+  display:flex;align-items:flex-end;gap:8px;padding:8px 12px;
+  background:var(--bg);border-top:1px solid var(--border);flex-shrink:0}
+#input{
+  flex:1;padding:10px 14px;background:var(--card);border:1.5px solid var(--border);
+  border-radius:22px;color:var(--text);font-size:16px;outline:none;resize:none;
+  max-height:120px;overflow-y:auto;-webkit-appearance:none;line-height:1.4}
+#input:focus{border-color:rgba(96,165,250,.5)}
+#send-btn{
+  width:40px;height:40px;border-radius:50%;background:var(--accent);
+  border:none;color:#0a0f1e;font-size:20px;cursor:pointer;flex-shrink:0;
+  display:flex;align-items:center;justify-content:center;transition:opacity .15s}
+#send-btn:disabled{opacity:.4;cursor:default}
+#send-btn.active{background:var(--red)}
+
+/* ── Status bar (collapsible) ── */
+#status-bar{
+  display:flex;align-items:center;gap:8px;
+  padding:6px 14px;background:var(--bg2);font-size:12px;color:var(--muted);
+  flex-shrink:0;cursor:pointer;overflow:hidden;white-space:nowrap}
+#status-bar span{overflow:hidden;text-overflow:ellipsis}
+.status-pill{padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;flex-shrink:0}
+.sp-green{background:#14532d;color:var(--green)}
+.sp-red{background:#450a0a;color:var(--red)}
+.sp-yellow{background:#451a03;color:var(--yellow)}
+
+/* ── Panel: Control ── */
+.ctrl-section{margin-bottom:20px}
+.ctrl-label{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px}
+.mode-row{display:flex;gap:6px}
+.mode-btn{flex:1;padding:9px 6px;border-radius:10px;border:1.5px solid var(--border);
+  background:none;color:var(--muted);font-size:12px;font-weight:500;cursor:pointer;text-align:center}
+.mode-btn.active{border-color:var(--accent);color:var(--accent);background:#1e3a5f}
+.action-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.act-btn{padding:11px 10px;border-radius:10px;border:none;background:var(--card);
+  color:var(--text);font-size:13px;cursor:pointer;text-align:left;display:flex;flex-direction:column;gap:3px}
+.act-btn .ab-ico{font-size:18px}
+.toggle-row{display:flex;align-items:center;justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--border)}
+.toggle-row:last-child{border-bottom:none}
+.toggle-info .ti-l{font-size:14px;font-weight:500}
+.toggle-info .ti-d{font-size:12px;color:var(--muted)}
+.toggle{position:relative;width:42px;height:25px;flex-shrink:0}
+.toggle input{opacity:0;width:0;height:0}
+.slider{position:absolute;inset:0;background:#334155;border-radius:13px;cursor:pointer;transition:.25s}
+.slider:before{content:'';position:absolute;width:19px;height:19px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.25s}
+input:checked+.slider{background:var(--accent)}
+input:checked+.slider:before{transform:translateX(17px)}
+
+/* ── Panel: Info ── */
+.info-card{background:var(--card);border-radius:12px;padding:12px;margin-bottom:10px}
+.ic-label{font-size:11px;color:var(--muted);margin-bottom:4px}
+.ic-val{font-size:16px;font-weight:600}
+.ic-sub{font-size:12px;color:var(--muted);margin-top:2px}
+.info-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}
+
+/* ── Toast ── */
+#toast{position:fixed;bottom:calc(90px + var(--safe-bot));left:50%;transform:translateX(-50%) translateY(8px);
+  background:var(--card);border:1px solid var(--border);color:var(--text);
+  padding:9px 16px;border-radius:12px;font-size:13px;opacity:0;transition:all .25s;
+  z-index:100;white-space:nowrap;pointer-events:none;max-width:90vw;text-align:center}
+#toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+
+/* ── Scrollbar ── */
+#messages::-webkit-scrollbar{width:3px}
+#messages::-webkit-scrollbar-track{background:transparent}
+#messages::-webkit-scrollbar-thumb{background:var(--border);border-radius:3px}
+</style>
+</head>
+<body>
+<div id="app">
+
+  <!-- Header -->
+  <div id="header">
+    <div id="header-avatar">J</div>
+    <div id="header-info">
+      <div id="header-name">Junior</div>
+      <div id="header-status">
+        <span class="status-dot" id="status-dot"></span>
+        <span id="status-text">connecting…</span>
+      </div>
+    </div>
+    <div id="header-actions">
+      <button class="hdr-btn" id="btn-notif" title="Notifications" style="position:relative" onclick="openNotifPanel()">
+        🔔<span id="notif-badge" style="display:none;position:absolute;top:2px;right:2px;width:8px;height:8px;border-radius:50%;background:#ef4444"></span>
+      </button>
+      <button class="hdr-btn" id="btn-info" title="Status">📊</button>
+      <button class="hdr-btn" id="btn-control" title="Controls">⚙️</button>
+    </div>
+  </div>
+
+  <!-- Live status bar -->
+  <div id="status-bar" id="status-bar-wrap">
+    <span id="sb-activity">Loading…</span>
+  </div>
+
+  <!-- Messages -->
+  <div id="messages"></div>
+
+  <!-- Quick suggestions -->
+  <div id="suggestions">
+    <button class="sug" data-cmd="what are my plans">plans</button>
+    <button class="sug" data-cmd="play music">play music</button>
+    <button class="sug" data-cmd="check my emails">emails</button>
+    <button class="sug" data-cmd="morning briefing">briefing</button>
+    <button class="sug" data-cmd="what do you know about me">what you know</button>
+    <button class="sug" data-cmd="play romantic songs">romantic</button>
+    <button class="sug" data-cmd="what song is playing">now playing</button>
+    <button class="sug" data-cmd="next song">next</button>
+  </div>
+
+  <!-- Input -->
+  <div id="input-bar">
+    <textarea id="input" rows="1" placeholder="Message Junior…" autocomplete="off" autocorrect="off" autocapitalize="sentences"></textarea>
+    <button id="send-btn" disabled>↑</button>
+  </div>
+
+</div>
+
+<!-- Overlay -->
+<div id="overlay"></div>
+
+<!-- Control panel -->
+<div class="panel" id="panel-control">
+  <div class="panel-header">
+    <span class="panel-title">Control</span>
+    <button class="panel-close" id="close-control">✕</button>
+  </div>
+  <div class="panel-body">
+    <div class="ctrl-section">
+      <div class="ctrl-label">Mode</div>
+      <div class="mode-row">
+        <button class="mode-btn" data-mode="active">🟢 Active</button>
+        <button class="mode-btn" data-mode="passive">🔵 Passive</button>
+        <button class="mode-btn" data-mode="private">🔴 Private</button>
+      </div>
+    </div>
+    <div class="ctrl-section">
+      <div class="ctrl-label">Actions</div>
+      <div class="action-grid">
+        <button class="act-btn" data-action="morning_briefing"><span class="ab-ico">🌅</span>Morning briefing</button>
+        <button class="act-btn" data-action="proactive"><span class="ab-ico">💬</span>Trigger proactive</button>
+        <button class="act-btn" data-action="recommendation_check"><span class="ab-ico">📋</span>Check recs</button>
+        <button class="act-btn" data-action="clear_recs"><span class="ab-ico">🗑</span>Clear rec history</button>
+      </div>
+    </div>
+    <div class="ctrl-section">
+      <div class="ctrl-label">Features</div>
+      <div id="perm-list"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Info panel -->
+<div class="panel" id="panel-info">
+  <div class="panel-header">
+    <span class="panel-title">Status</span>
+    <button class="panel-close" id="close-info">✕</button>
+  </div>
+  <div class="panel-body" id="info-body">Loading…</div>
+</div>
+
+<!-- Notification panel -->
+<div class="panel" id="panel-notif">
+  <div class="panel-header">
+    <span class="panel-title">Notifications</span>
+    <button class="panel-close" id="close-notif">✕</button>
+  </div>
+  <div class="panel-body" id="notif-body">
+    <div id="notif-list-mobile" style="display:flex;flex-direction:column;gap:10px"></div>
+  </div>
+</div>
+
+<!-- Notification toast banner -->
+<div id="notif-toast" style="display:none;position:fixed;top:calc(env(safe-area-inset-top) + 8px);left:12px;right:12px;z-index:100;
+  background:linear-gradient(135deg,#1e3a5f,#1e293b);border:1px solid #2d4a7a;border-radius:14px;
+  padding:12px 16px;box-shadow:0 4px 20px rgba(0,0,0,0.6);cursor:pointer">
+  <div id="notif-toast-topic" style="font-size:10px;font-weight:700;text-transform:uppercase;opacity:0.5;margin-bottom:3px"></div>
+  <div id="notif-toast-text" style="font-size:14px;line-height:1.4"></div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+// ── Config ────────────────────────────────────────────────────────────────────
+const BASE = ''
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {})
+}
+
+// ── State ─────────────────────────────────────────────────────────────────────
+let sending = false
+let lastTs = null
+let currentMode = 'active'
+let sseConn = null
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+function toast(msg, dur = 2500) {
+  const el = document.getElementById('toast')
+  el.textContent = msg
+  el.classList.add('show')
+  clearTimeout(el._t)
+  el._t = setTimeout(() => el.classList.remove('show'), dur)
+}
+
+async function api(p, method = 'GET', body = null) {
+  const opts = { method, headers: { 'Content-Type': 'application/json' } }
+  if (body) opts.body = JSON.stringify(body)
+  const r = await fetch(BASE + p, opts)
+  if (!r.ok) throw new Error(await r.text())
+  return r.json()
+}
+
+function timeStr(iso) {
+  if (!iso) return ''
+  const d = new Date(iso)
+  const h = d.getHours(), m = d.getMinutes()
+  return `${h % 12 || 12}:${String(m).padStart(2,'0')} ${h >= 12 ? 'PM' : 'AM'}`
+}
+
+function timeAgo(iso) {
+  if (!iso) return ''
+  const s = Math.round((Date.now() - new Date(iso)) / 1000)
+  if (s < 60)    return 'just now'
+  if (s < 3600)  return Math.round(s / 60) + 'm ago'
+  if (s < 86400) return Math.round(s / 3600) + 'h ago'
+  return Math.round(s / 86400) + 'd ago'
+}
+
+function escHtml(s) {
+  return String(s)
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/\n/g,'<br>')
+    .replace(/\*\*(.+?)\*\*/g,'<b>$1</b>')
+    .replace(/\*(.+?)\*/g,'<i>$1</i>')
+    .replace(/`(.+?)`/g,'<code>$1</code>')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\)]+)\)/g,'<a href="$2" target="_blank">$1</a>')
+}
+
+// ── Message rendering ─────────────────────────────────────────────────────────
+const msgsEl = document.getElementById('messages')
+
+function scrollBottom(force = false) {
+  const el = msgsEl
+  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 150
+  if (force || nearBottom) el.scrollTop = el.scrollHeight
+}
+
+// Minimal, SAFE markdown → HTML. Escapes everything first, then re-introduces only a whitelist of
+// tags (bold, italic, code, headers, links, lists). Raw HTML never passes through here — that's
+// handled separately via a sandboxed iframe. So there's no XSS path even on hostile model output.
+function mdToHtml(src) {
+  let h = escHtml(src)
+  h = h.replace(/```(\w*)\n?([\s\S]*?)```/g, (m, lang, code) => `<pre style="background:#0b1220;border:1px solid #334155;border-radius:10px;padding:10px;overflow:auto;font-size:13px"><code>${code.replace(/\n$/, '')}</code></pre>`)
+  h = h.replace(/^### (.*)$/gm, '<div style="font-weight:600;margin:6px 0">$1</div>')
+       .replace(/^## (.*)$/gm, '<div style="font-weight:700;font-size:1.05em;margin:8px 0">$1</div>')
+       .replace(/^# (.*)$/gm, '<div style="font-weight:700;font-size:1.1em;margin:8px 0">$1</div>')
+  h = h.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+       .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>')
+       .replace(/`([^`]+)`/g, '<code style="background:#1e293b;padding:1px 5px;border-radius:4px;font-size:13px">$1</code>')
+  h = h.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+  h = h.replace(/(?:^|\n)((?:[-*] .+(?:\n|$))+)/g, (m, block) => {
+    const items = block.trim().split('\n').map(l => `<li>${l.replace(/^[-*]\s+/, '')}</li>`).join('')
+    return `\n<ul style="margin:4px 0 4px 18px;padding:0">${items}</ul>`
+  })
+  h = h.replace(/\n{2,}/g, '<br><br>').replace(/([^>])\n(?![<])/g, '$1<br>')
+  return h
+}
+
+// Render a message: markdown text + any ```html fenced block as a SANDBOXED card (HTML+CSS only,
+// scripts blocked → safe to render model-generated HTML). This is how Junior "makes UI in chat".
+function renderRich(el, content) {
+  const parts = String(content).split(/```html\n([\s\S]*?)```/g)
+  el.innerHTML = ''
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 1) {
+      const frame = document.createElement('iframe')
+      frame.setAttribute('sandbox', '')   // no allow-scripts → JS can't run → XSS-safe
+      frame.style.cssText = 'width:100%;border:1px solid #334155;border-radius:12px;background:#0b1220;height:260px;margin:6px 0'
+      frame.srcdoc = `<style>body{margin:0;padding:12px;font-family:-apple-system,system-ui,sans-serif;color:#e5e7eb;font-size:14px;background:#0b1220}*{box-sizing:border-box}</style>${parts[i]}`
+      el.appendChild(frame)
+    } else if (parts[i].trim()) {
+      const seg = document.createElement('div')
+      seg.innerHTML = mdToHtml(parts[i])
+      el.appendChild(seg)
+    }
+  }
+}
+
+function addBubble(msg, prepend = false) {
+  const { role, content, ts } = msg
+  if (!content) return null
+
+  const group = document.createElement('div')
+  group.className = `msg-group msg-${role === 'user' ? 'user' : role === 'tool' ? 'tool' : role === 'proactive' ? 'proactive' : 'bot'}`
+  if (msg.id) group.dataset.id = msg.id
+
+  const bubble = document.createElement('div')
+  bubble.className = 'bubble'
+  try { renderRich(bubble, content) } catch { bubble.innerHTML = escHtml(content) }
+
+  const time = document.createElement('div')
+  time.className = 'msg-time'
+  time.textContent = timeStr(ts)
+
+  group.appendChild(bubble)
+  group.appendChild(time)
+
+  if (prepend) {
+    msgsEl.insertBefore(group, msgsEl.firstChild)
+  } else {
+    msgsEl.appendChild(group)
+  }
+  return group
+}
+
+function addThinking() {
+  const group = document.createElement('div')
+  group.className = 'msg-group msg-bot thinking'
+  group.id = 'thinking-bubble'
+  const bubble = document.createElement('div')
+  bubble.className = 'bubble'
+  bubble.textContent = 'Thinking'
+  group.appendChild(bubble)
+  msgsEl.appendChild(group)
+  scrollBottom(true)
+  return group
+}
+
+function removeThinking() {
+  document.getElementById('thinking-bubble')?.remove()
+}
+
+function addDateDivider(text) {
+  const div = document.createElement('div')
+  div.className = 'date-divider'
+  div.textContent = text
+  msgsEl.appendChild(div)
+}
+
+// ── Load history ──────────────────────────────────────────────────────────────
+async function loadHistory() {
+  try {
+    const data = await api('/api/chat/history?limit=60')
+    msgsEl.innerHTML = ''
+    if (!data.messages.length) {
+      addBubble({ role: 'bot', content: 'Hey Manvir 👋 What\'s up?', ts: new Date().toISOString() })
+      return
+    }
+    let lastDate = ''
+    for (const msg of data.messages) {
+      const d = new Date(msg.ts).toLocaleDateString('en-IN', { weekday:'long', day:'numeric', month:'short' })
+      if (d !== lastDate) { addDateDivider(d); lastDate = d }
+      addBubble(msg)
+    }
+    lastTs = data.messages[data.messages.length - 1]?.ts ?? null
+    scrollBottom(true)
+  } catch (e) {
+    addBubble({ role: 'bot', content: 'Hey Manvir 👋 Ready.', ts: new Date().toISOString() })
+  }
+}
+
+// ── SSE connection ────────────────────────────────────────────────────────────
+function connectSSE() {
+  if (sseConn) sseConn.close()
+  sseConn = new EventSource('/api/chat/events')
+
+  sseConn.onopen = () => {
+    document.getElementById('status-dot').className = 'status-dot'
+    document.getElementById('status-text').textContent = 'connected'
+  }
+
+  sseConn.onmessage = (e) => {
+    try {
+      const msg = JSON.parse(e.data)
+      if (msg.type === 'connected') return
+      // SSE only delivers proactive messages — all other messages come from HTTP response
+      if (msg.role !== 'proactive') return
+      addBubble(msg)
+      scrollBottom()
+      try { navigator.vibrate?.(80) } catch {}
+    } catch {}
+  }
+
+  sseConn.onerror = () => {
+    document.getElementById('status-dot').className = 'status-dot red'
+    document.getElementById('status-text').textContent = 'reconnecting…'
+    setTimeout(connectSSE, 3000)
+  }
+}
+
+// ── Notification panel ────────────────────────────────────────────────────────
+let _notifUnread = false
+let _notifSSE = null
+
+function openNotifPanel() {
+  openPanel('notif')
+  _notifUnread = false
+  document.getElementById('notif-badge').style.display = 'none'
+  loadNotifHistory()
+}
+
+function renderNotifCard(n) {
+  const topicColors = {health:'#f87171',music:'#a78bfa',focus:'#60a5fa',
+    hydration:'#34d399',workout:'#fb923c',sleep:'#818cf8',energy:'#fbbf24',general:'#60a5fa'}
+  const color = topicColors[n.topic] ?? '#60a5fa'
+  const ago = timeAgoMobile(n.ts)
+  return `<div style="background:var(--card);border-radius:12px;padding:12px 14px;border-left:3px solid ${color}">
+    <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:${color};margin-bottom:5px">${n.topic}</div>
+    <div style="font-size:14px;line-height:1.4">${n.text}</div>
+    <div style="font-size:11px;color:var(--muted);margin-top:5px">${ago}</div>
+  </div>`
+}
+
+function timeAgoMobile(iso) {
+  const diff = Math.floor((Date.now() - new Date(iso).getTime()) / 1000)
+  if (diff < 60) return 'just now'
+  if (diff < 3600) return Math.floor(diff/60) + 'm ago'
+  if (diff < 86400) return Math.floor(diff/3600) + 'h ago'
+  return Math.floor(diff/86400) + 'd ago'
+}
+
+async function loadNotifHistory() {
+  try {
+    const r = await fetch('/api/notifications?limit=30')
+    const { notifications } = await r.json()
+    const el = document.getElementById('notif-list-mobile')
+    if (!notifications.length) { el.innerHTML = '<div style="text-align:center;opacity:0.4;padding:24px;font-size:14px">No notifications yet</div>'; return }
+    el.innerHTML = notifications.map(renderNotifCard).join('')
+  } catch {}
+}
+
+function showNotifToast(n) {
+  const toast = document.getElementById('notif-toast')
+  document.getElementById('notif-toast-topic').textContent = n.topic
+  document.getElementById('notif-toast-text').textContent = n.text
+  toast.style.display = 'block'
+  toast.onclick = () => { toast.style.display = 'none'; openNotifPanel() }
+  try { navigator.vibrate?.([60, 30, 60]) } catch {}
+  clearTimeout(toast._timer)
+  toast._timer = setTimeout(() => { toast.style.display = 'none' }, 7000)
+}
+
+function connectNotifSSE() {
+  if (_notifSSE) _notifSSE.close()
+  _notifSSE = new EventSource('/api/notifications/stream')
+  _notifSSE.onmessage = (e) => {
+    try {
+      const n = JSON.parse(e.data)
+      if (n.type === 'connected') return
+      showNotifToast(n)
+      _notifUnread = true
+      document.getElementById('notif-badge').style.display = 'block'
+      const list = document.getElementById('notif-list-mobile')
+      if (document.getElementById('panel-notif').classList.contains('open')) {
+        list.insertAdjacentHTML('afterbegin', renderNotifCard(n))
+        document.getElementById('notif-badge').style.display = 'none'
+        _notifUnread = false
+      }
+    } catch {}
+  }
+  _notifSSE.onerror = () => setTimeout(connectNotifSSE, 5000)
+}
+
+connectNotifSSE()
+document.getElementById('close-notif').onclick = () => closePanel('notif')
+
+// ── Send message ──────────────────────────────────────────────────────────────
+async function sendMessage(text) {
+  text = text.trim()
+  if (!text || sending) return
+
+  sending = true
+  document.getElementById('send-btn').disabled = true
+  document.getElementById('send-btn').textContent = '●'
+
+  // Optimistic user bubble
+  const userMsg = { role: 'user', content: text, ts: new Date().toISOString() }
+  addBubble(userMsg)
+  scrollBottom(true)
+
+  // Show thinking
+  const thinkEl = addThinking()
+
+  try {
+    const data = await api('/api/chat/send', 'POST', { text })
+    removeThinking()
+    const now = new Date().toISOString()
+
+    // Show intermediate steps (tool results like "Playing music…")
+    if (data.steps?.length) {
+      for (const step of data.steps) {
+        // Only show steps that differ from the final response (avoid dupe)
+        if (step.content && step.content !== data.response) {
+          addBubble({ role: 'tool', content: step.content, ts: step.ts ?? now })
+        }
+      }
+    }
+
+    // Show final response
+    if (data.response) {
+      addBubble({ role: 'assistant', content: data.response, ts: now })
+    } else if (data.error) {
+      addBubble({ role: 'assistant', content: data.error, ts: now })
+    }
+
+    scrollBottom(true)
+  } catch (err) {
+    removeThinking()
+    addBubble({ role: 'assistant', content: '❌ ' + err.message, ts: new Date().toISOString() })
+    scrollBottom(true)
+  } finally {
+    sending = false
+    document.getElementById('send-btn').disabled = false
+    document.getElementById('send-btn').textContent = '↑'
+  }
+}
+
+// ── Input handling ────────────────────────────────────────────────────────────
+const inputEl = document.getElementById('input')
+const sendBtn = document.getElementById('send-btn')
+
+inputEl.addEventListener('input', () => {
+  // Auto-grow textarea
+  inputEl.style.height = 'auto'
+  inputEl.style.height = Math.min(inputEl.scrollHeight, 120) + 'px'
+  sendBtn.disabled = !inputEl.value.trim()
+  document.getElementById('suggestions').style.display = inputEl.value.trim() ? 'none' : 'flex'
+})
+
+inputEl.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault()
+    const text = inputEl.value
+    inputEl.value = ''
+    inputEl.style.height = 'auto'
+    sendBtn.disabled = true
+    document.getElementById('suggestions').style.display = 'flex'
+    sendMessage(text)
+  }
+})
+
+sendBtn.addEventListener('click', () => {
+  const text = inputEl.value
+  inputEl.value = ''
+  inputEl.style.height = 'auto'
+  sendBtn.disabled = true
+  document.getElementById('suggestions').style.display = 'flex'
+  sendMessage(text)
+})
+
+document.querySelectorAll('.sug').forEach(btn => {
+  btn.addEventListener('click', () => sendMessage(btn.dataset.cmd))
+})
+
+// ── Live status bar ───────────────────────────────────────────────────────────
+async function updateStatusBar() {
+  try {
+    const data = await api('/api/live')
+    const activity = data.activity?.what || 'idle'
+    const music = data.music?.title ? `🎵 ${data.music.title}` : ''
+    const mode = data.junior?.mode || 'active'
+    const canSpeak = data.roomState?.canSpeak
+    const msgs = data.junior?.messagesToday ?? 0
+
+    const pill = `<span class="status-pill ${canSpeak ? 'sp-green' : 'sp-red'}">${mode}</span>`
+    const text = [activity, music].filter(Boolean).join(' · ')
+    document.getElementById('status-bar').innerHTML =
+      `${pill} <span style="flex:1;overflow:hidden;text-overflow:ellipsis">${text}</span> <span style="flex-shrink:0;color:var(--muted)">${msgs}/10</span>`
+
+    const dot = document.getElementById('status-dot')
+    if (dot.classList.contains('red')) {} // don't override SSE status
+    currentMode = mode
+    updateModeButtons()
+  } catch {}
+}
+
+// ── Panels ────────────────────────────────────────────────────────────────────
+function openPanel(id) {
+  document.getElementById('panel-' + id).classList.add('open')
+  document.getElementById('overlay').style.display = 'block'
+  setTimeout(() => document.getElementById('overlay').style.opacity = '1', 10)
+  if (id === 'info')    loadInfoPanel()
+  if (id === 'control') loadControlPanel()
+}
+
+function closePanel(id) {
+  document.getElementById('panel-' + id).classList.remove('open')
+  const ov = document.getElementById('overlay')
+  ov.style.opacity = '0'
+  setTimeout(() => { ov.style.display = 'none' }, 250)
+}
+
+document.getElementById('btn-info').addEventListener('click', () => openPanel('info'))
+document.getElementById('btn-control').addEventListener('click', () => openPanel('control'))
+document.getElementById('close-control').addEventListener('click', () => closePanel('control'))
+document.getElementById('close-info').addEventListener('click', () => closePanel('info'))
+document.getElementById('overlay').addEventListener('click', () => {
+  closePanel('control'); closePanel('info'); closePanel('notif')
+})
+
+// ── Control panel ─────────────────────────────────────────────────────────────
+function updateModeButtons() {
+  document.querySelectorAll('.mode-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.mode === currentMode)
+  })
+}
+
+document.querySelectorAll('.mode-btn').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    try {
+      await api('/api/chat/send', 'POST', { text: btn.dataset.mode + ' mode' })
+      currentMode = btn.dataset.mode
+      updateModeButtons()
+      toast('Mode: ' + btn.dataset.mode)
+    } catch { toast('Failed') }
+  })
+})
+
+document.querySelectorAll('.act-btn[data-action]').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    if (btn.dataset.action === 'proactive') {
+      toast('Triggering…')
+      try {
+        const d = await api('/api/proactive', 'POST', {})
+        toast(d.message ? '✓ ' + d.message.slice(0, 50) : d.reason || '✓')
+      } catch { toast('Failed') }
+      return
+    }
+    toast('Running…')
+    try {
+      const d = await api('/api/trigger', 'POST', { action: btn.dataset.action })
+      toast(d.result?.summary || '✓')
+    } catch { toast('Failed') }
+  })
+})
+
+async function loadControlPanel() {
+  const el = document.getElementById('perm-list')
+  try {
+    const data = await api('/api/memory')
+    const perms = data.permissions ?? {}
+    const items = [
+      { key: 'proactiveRecs',   l: 'Proactive messages', d: 'Ambient nudges every 20 min' },
+      { key: 'morningBriefing', l: 'Morning briefing',   d: 'When you wake up' },
+      { key: 'musicQueue',      l: 'Music mood alerts',  d: 'Sad music pattern detection' },
+      { key: 'healthChecks',    l: 'Health alerts',      d: 'HRV / HR anomalies' },
+      { key: 'focusChecks',     l: 'Focus nudges',       d: 'Session awareness' },
+      { key: 'workoutChecks',   l: 'Workout reminder',   d: 'When overdue' },
+      { key: 'sleepChecks',     l: 'Sleep nudges',       d: 'Past sleep time' },
+    ]
+    el.innerHTML = items.map(item => `
+      <div class="toggle-row">
+        <div class="toggle-info"><div class="ti-l">${item.l}</div><div class="ti-d">${item.d}</div></div>
+        <label class="toggle">
+          <input type="checkbox" data-perm="${item.key}" ${perms[item.key] !== false ? 'checked' : ''}>
+          <span class="slider"></span>
+        </label>
+      </div>`).join('')
+
+    el.querySelectorAll('input[data-perm]').forEach(chk => {
+      chk.addEventListener('change', async () => {
+        try {
+          await api('/api/permissions/toggle', 'POST', { key: chk.dataset.perm, value: chk.checked })
+          toast((chk.checked ? 'Enabled' : 'Disabled') + ': ' + chk.dataset.perm)
+        } catch { toast('Failed') }
+      })
+    })
+  } catch { el.innerHTML = '<div style="color:var(--muted)">Failed to load</div>' }
+}
+
+// ── Info panel ────────────────────────────────────────────────────────────────
+async function loadInfoPanel() {
+  const el = document.getElementById('info-body')
+  try {
+    const [live, status] = await Promise.all([api('/api/live'), api('/api/status')])
+    const a  = live.activity  ?? {}
+    const m  = live.music     ?? {}
+    const w  = live.weather   ?? {}
+    const h  = live.health    ?? {}
+    const jr = live.junior    ?? {}
+    const rm = live.roomState ?? {}
+
+    let html = '<div class="info-grid">'
+    const card = (label, val, sub = '') =>
+      `<div class="info-card"><div class="ic-label">${label}</div><div class="ic-val">${val}</div>${sub ? `<div class="ic-sub">${sub}</div>` : ''}</div>`
+
+    html += card('Mode', jr.mode || 'active')
+    html += card('Speak', rm.signal || '?', rm.reason || '')
+    html += card('Msgs today', `${jr.messagesToday ?? 0} / 10`)
+    html += card('Last spoke', jr.lastSpokenAt ? timeAgo(jr.lastSpokenAt) : 'never')
+    if (w.temp_C != null) html += card('Weather', `${w.temp_C}°C`, w.weatherDesc || '')
+    if (h.hrv) html += card('HRV', h.hrv, h.energySignal || '')
+    html += '</div>'
+
+    if (m.title) {
+      html += `<div class="info-card"><div class="ic-label">Now playing</div>
+        <div class="ic-val">${m.title}</div>
+        <div class="ic-sub">${m.artist || ''} · ${m.source || ''}</div></div>`
+    }
+
+    html += `<div class="info-card"><div class="ic-label">Activity</div>
+      <div class="ic-val" style="font-size:14px">${a.what || 'Unknown'}</div>
+      <div class="ic-sub">${a.category || ''} ${a.sessionMinutes ? '· ' + a.sessionMinutes + 'min' : ''}</div></div>`
+
+    // Processes
+    const procs = (status.processes ?? []).filter(p => p.name.startsWith('junior'))
+    if (procs.length) {
+      html += `<div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;margin:12px 0 8px">Processes</div>`
+      html += procs.map(p => {
+        const up = p.status === 'online'
+        return `<div style="display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid var(--border)">
+          <span style="font-size:13px">${p.name.replace('junior-','')}</span>
+          <span style="font-size:11px;padding:2px 8px;border-radius:8px;background:${up?'#14532d':'#450a0a'};color:${up?'#4ade80':'#f87171'}">${p.status}</span>
+        </div>`
+      }).join('')
+    }
+
+    el.innerHTML = html
+  } catch (e) {
+    el.innerHTML = `<div style="color:var(--muted)">Failed: ${e.message}</div>`
+  }
+}
+
+// ── Init ──────────────────────────────────────────────────────────────────────
+loadHistory()
+connectSSE()
+updateStatusBar()
+setInterval(updateStatusBar, 20000)
+</script>
+</body>
+</html>

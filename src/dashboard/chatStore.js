@@ -1,0 +1,60 @@
+import fs from 'fs'
+import path from 'path'
+import { homedir } from 'os'
+import { EventEmitter } from 'events'
+
+const CHAT_FILE   = path.join(homedir(), '.junior', 'mobile_chat.jsonl')
+const NOTIFY_FILE = path.join(homedir(), '.junior', 'notifications.jsonl')
+
+// In-process bus — server endpoints subscribe; writes broadcast to all SSE clients
+export const chatBus = new EventEmitter()
+chatBus.setMaxListeners(50)
+
+// Notification bus — proactive messages, alerts, summaries
+export const notifyBus = new EventEmitter()
+notifyBus.setMaxListeners(50)
+
+export function pushNotification(text, topic = 'general', title = 'Junior') {
+  const entry = { text, topic, title, ts: new Date().toISOString(), read: false }
+  try { fs.appendFileSync(NOTIFY_FILE, JSON.stringify(entry) + '\n') } catch {}
+  notifyBus.emit('notification', entry)
+  return entry
+}
+
+export function loadNotifications(limit = 50) {
+  try {
+    return fs.readFileSync(NOTIFY_FILE, 'utf8').trim().split('\n')
+      .filter(Boolean).map(l => { try { return JSON.parse(l) } catch { return null } })
+      .filter(Boolean).slice(-limit).reverse()
+  } catch { return [] }
+}
+
+export function appendMessage(role, content, meta = {}) {
+  const entry = {
+    role,
+    content,
+    ts: new Date().toISOString(),
+    ...meta,
+  }
+  try { fs.appendFileSync(CHAT_FILE, JSON.stringify(entry) + '\n') } catch {}
+  // Only broadcast proactive messages via SSE — user/assistant/tool are handled
+  // by the HTTP response directly, broadcasting causes duplicate bubbles.
+  if (role === 'proactive') chatBus.emit('message', entry)
+  return entry
+}
+
+export function loadHistory(limit = 60) {
+  try {
+    const lines = fs.readFileSync(CHAT_FILE, 'utf8').trim().split('\n').filter(Boolean)
+    const all = lines.map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+
+    // Dedup: collapse consecutive messages with identical content+role
+    const deduped = []
+    for (const msg of all) {
+      const prev = deduped[deduped.length - 1]
+      if (prev && prev.role === msg.role && prev.content === msg.content) continue
+      deduped.push(msg)
+    }
+    return deduped.slice(-limit)
+  } catch { return [] }
+}

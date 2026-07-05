@@ -1,0 +1,475 @@
+import './utils/processGuard.js'
+import cron from 'node-cron'
+import { readFileSync, existsSync, statSync } from 'fs'
+import { spawn } from 'child_process'
+import path from 'path'
+import os from 'os'
+
+const SPOTIFY_TASTE = path.join(os.homedir(), '.junior', 'spotify_taste.json')
+
+// CRITICAL: these crons are top-level SIDE EFFECTS, so EVERY process that imports this file (junior-bot
+// imports startScheduler from here via index.js) was starting the WHOLE cron suite — including the
+// proactive reasoner — so Junior ran it in multiple processes and DOUBLE-SPOKE. Only the dedicated
+// junior-scheduler entrypoint (node src/scheduler.js) should run them. Elsewhere, `schedule` is a no-op.
+// pm2 runs scripts through a wrapper, so process.argv[1] is pm2's launcher, not our script — the real
+// entry is in process.env.pm_exec_path. Check both so this works under pm2 AND when run directly.
+const _entry = process.env.pm_exec_path || process.argv[1] || ''
+const RUN_CRONS = _entry.endsWith('scheduler.js')
+const schedule = RUN_CRONS ? cron.schedule.bind(cron) : () => ({ stop() {}, start() {} })
+console.log(RUN_CRONS
+  ? `[scheduler] ✅ CRONS ACTIVE (scheduler process, entry: ${_entry})`
+  : `[scheduler] crons disabled — imported by another process (entry: ${_entry})`)
+
+// ── Day ledger — "what did Manvir do today" synthesis ────────────────────────────
+// Timeline blocks, away gaps, category totals, music-while-doing-what, watch list.
+// Rebuilt every 30 min so chat/memory answers stay near-live; yesterday finalised at
+// 03:10 IST (his day often crosses midnight).
+schedule('*/30 * * * *', async () => {
+  try {
+    const { buildDayLedger } = await import('./observer/dayLedger.js')
+    buildDayLedger()
+  } catch (e) { console.warn('[scheduler] day ledger error:', e.message) }
+})
+schedule('10 3 * * *', async () => {
+  try {
+    const { buildDayLedger } = await import('./observer/dayLedger.js')
+    const y = new Date(Date.now() - 86400000).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+    buildDayLedger(y)
+    console.log('[scheduler] yesterday ledger finalised')
+  } catch (e) { console.warn('[scheduler] ledger finalise error:', e.message) }
+})
+
+// ── NIGHTLY RELIABILITY CHECK (3:47am) — run the 16-gate harness against the live system and
+// alert Manvir ONLY if something's red. Catches a regression while he sleeps instead of him
+// hitting it live. Result logged to ~/.junior/reliability_history.jsonl either way.
+schedule('47 3 * * *', async () => {
+  try {
+    const { spawn } = await import('child_process')
+    const { join } = await import('path'); const { homedir } = await import('os'); const fs = await import('fs')
+    const script = join(homedir(), 'Documents', 'junior', 'scripts', 'reliability_test.mjs')
+    if (!fs.existsSync(script)) return
+    const ps = spawn('node', [script], { timeout: 10 * 60 * 1000 })
+    let out = ''
+    ps.stdout.on('data', d => { out += d })
+    ps.on('close', async (code) => {
+      const summary = (out.match(/\d+\/\d+ passing.*/) || ['(no summary)'])[0]
+      const failed = (out.match(/FAILED: (.+)/) || [])[1] || ''
+      try { fs.appendFileSync(join(homedir(), '.junior', 'reliability_history.jsonl'), JSON.stringify({ ts: new Date().toISOString(), code, summary, failed }) + '\n') } catch {}
+      console.log(`[scheduler] nightly reliability: ${summary}`)
+      if (code !== 0 && failed) {
+        const { deliver } = await import('./utils/deliver.js')
+        await deliver(`Heads up — overnight self-check found a problem: ${failed} failing (${summary}). Everything else is fine; worth a look when you're up.`, { topic: 'system', title: '🔧 Junior', transactional: true })
+      }
+    })
+  } catch (e) { console.warn('[scheduler] nightly reliability error:', e.message) }
+})
+
+// ── Price watch — daily sweep on things he wants to buy + gentle resurfacing ─────
+schedule('20 * * * *', async () => {
+  if (hourIST() !== 11) return
+  try {
+    const { checkPrices, resurfaceWants } = await import('./observer/priceWatch.js')
+    await checkPrices()
+    await resurfaceWants()
+  } catch (e) { console.warn('[scheduler] price watch error:', e.message) }
+})
+
+// ── Weekly trend story — "watching up, coding down — trade?" ─────────────────────
+// Sunday 19:00 IST once enough ledger days exist. renderTrendStory returns null until
+// a comparable previous week is banked, so this stays silent for the first ~10 days.
+schedule('0 * * * 0', async () => {
+  if (hourIST() !== 19) return
+  try {
+    const { getControl } = await import('./config/controls.js')
+    if (!getControl('brief.trends')) return
+    const { renderTrendStory } = await import('./observer/dayLedger.js')
+    const story = renderTrendStory()
+    if (!story) return
+    const { deliver } = await import('./utils/deliver.js')
+    await deliver(`Your week, in trends: ${story}`, { topic: 'week trends', title: 'Junior · trends' })
+    console.log('[scheduler] weekly trend story delivered')
+  } catch (e) { console.warn('[scheduler] trend story error:', e.message) }
+})
+
+// ── Commitment nudges — "lets meet at 5pm" becomes a 4:15 push, not just a memory ──
+// Extraction (commitmentTracker via the WhatsApp reader) fills commitments.jsonl with
+// dueDate/dueTime; until now NOTHING acted on the time — commitments only surfaced in
+// the morning brief and chat context. This cron closes the loop.
+const NUDGED_FILE = path.join(os.homedir(), '.junior', 'commitment_nudges.json')
+schedule('*/10 * * * *', async () => {
+  try {
+    const { getControl } = await import('./config/controls.js')
+    if (!getControl('proactive.commitmentNudges')) return
+    const { getOpenCommitments } = await import('./memory/commitmentTracker.js')
+    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+    let nudged = {}
+    try { nudged = JSON.parse(readFileSync(NUDGED_FILE, 'utf8')) } catch {}
+    for (const c of getOpenCommitments(3)) {
+      if (c.dueDate !== today || !c.dueTime || nudged[c.id]) continue
+      const due = new Date(`${c.dueDate}T${c.dueTime}:00+05:30`).getTime()
+      const minsLeft = (due - Date.now()) / 60000
+      if (minsLeft < -10 || minsLeft > 45) continue   // nudge inside the 45-min window
+      const who = c.person ? c.person.replace(/_/g, ' ') : 'someone'
+      const title = minsLeft < 0 ? 'Happening now' : `In ${Math.round(minsLeft)} min`
+      const h24 = parseInt(c.dueTime); const min = c.dueTime.split(':')[1] || '00'
+      const t12 = `${h24 % 12 === 0 ? 12 : h24 % 12}${min !== '00' ? ':' + min : ''} ${h24 < 12 ? 'am' : 'pm'}`
+      const body = `${c.what}${c.direction === 'them' ? ` (${who} promised)` : c.direction === 'mutual' ? ` — with ${who}` : ''} at ${t12}`
+      try {
+        const { sendApnsPush, isApnsConfigured } = await import('./tools/apnsPush.js')
+        if (isApnsConfigured()) await sendApnsPush({ title, body, data: { kind: 'commitment', id: c.id } })
+      } catch {}
+      console.log(`[scheduler] commitment nudge: ${body}`)
+      nudged[c.id] = new Date().toISOString()
+    }
+    // keep the nudged map small
+    const keep = Object.entries(nudged).slice(-100)
+    const fsMod = await import('fs')
+    fsMod.writeFileSync(NUDGED_FILE, JSON.stringify(Object.fromEntries(keep)))
+  } catch (e) { console.warn('[scheduler] commitment nudge error:', e.message) }
+})
+
+// ── Spotify taste refresh — SLEEP-SAFE (staleness-based, not fixed-time) ──────────
+// Fires every 30 min whenever the Mac is awake; only refreshes if the data is >12h old.
+// So if the Mac was asleep through the "right" time, it just catches up on the next awake
+// tick — no missed run, no dependence on a wall-clock slot. Uses the saved refresh token
+// (headless, no re-auth). Then rebuilds the profile so the phone gets the updated taste.
+schedule('*/30 * * * *', async () => {
+  try {
+    const ageH = existsSync(SPOTIFY_TASTE) ? (Date.now() - statSync(SPOTIFY_TASTE).mtimeMs) / 3.6e6 : 999
+    if (ageH < 12) return
+    console.log(`[scheduler] spotify taste stale (${ageH.toFixed(1)}h) — refreshing`)
+    await new Promise(res => {
+      const p = spawn('node', ['scripts/sync_spotify_taste.mjs'], { cwd: process.cwd(), stdio: 'ignore' })
+      p.on('close', res); p.on('error', res)
+    })
+    const { buildMusicProfile } = await import('./music/profileBuilder.js')
+    buildMusicProfile()
+    console.log('[scheduler] spotify taste + profile refreshed')
+  } catch (e) { console.warn('[scheduler] spotify taste refresh error:', e.message) }
+})
+
+const DIGEST_FILE = path.join(os.homedir(), '.junior', 'job_digest.json')
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+function todayISTStr() {
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+}
+
+function hourIST() {
+  const d = new Date()
+  // Works regardless of system timezone: adds the IST offset from UTC
+  const istMs = d.getTime() + (d.getTimezoneOffset() + 330) * 60000
+  return new Date(istMs).getHours()
+}
+
+// Check job_digest.json's generatedAt — if it's from today (IST) discovery already ran
+function discoveryRanToday() {
+  try {
+    const digest = JSON.parse(readFileSync(DIGEST_FILE, 'utf8'))
+    const digestDate = new Date(digest.generatedAt)
+      .toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+    return digestDate === todayISTStr()
+  } catch { return false }
+}
+
+async function runDiscoveryOnce(source) {
+  try { const { getControl } = await import('./config/controls.js'); if (!getControl('jobs.digest')) return } catch {}
+  if (discoveryRanToday()) {
+    console.log(`[scheduler] discovery already ran today (trigger: ${source})`)
+    return
+  }
+  console.log(`[scheduler] running discovery — trigger: ${source}`)
+  try {
+    const { runDiscovery } = await import('./jobDiscovery.js')
+    await runDiscovery()
+  } catch (e) {
+    console.error('[scheduler] discovery error:', e.message)
+  }
+}
+
+// ── Discovery: evening pre-sleep + morning fallback ───────────────────────────
+// Evening window  21:00–02:00 IST: fires before Mac sleeps (freshest data).
+// Morning fallback 06:00–07:00 IST: catches any day where overnight run missed.
+// Once-per-day guard: discoveryRanToday() checks job_digest.json generatedAt.
+
+schedule('*/30 * * * *', async () => {
+  const h = hourIST()
+  const inEveningWindow   = h >= 21 || h < 2   // 21:00–02:00 IST
+  const inMorningFallback = h >= 6  && h < 7   // 06:00–07:00 IST
+  if (!inEveningWindow && !inMorningFallback) return
+  await runDiscoveryOnce(inEveningWindow ? 'evening_idle' : 'morning_fallback')
+})
+
+// ── Mark stale unacknowledged proactive items as 'ignored' every 6h ──────────
+
+schedule('0 */6 * * *', async () => {
+  try {
+    const { markStaleAsIgnored } = await import('./memory/interactionLedger.js')
+    markStaleAsIgnored()
+    console.log('[scheduler] marked stale proactive items as ignored')
+  } catch (e) {
+    console.warn('[scheduler] markStaleAsIgnored error:', e.message)
+  }
+})
+
+// ── Expire commitments whose due window has passed ────────────────────────────
+
+schedule('30 */6 * * *', async () => {
+  try {
+    const { expireStaleCommitments } = await import('./memory/commitmentTracker.js')
+    expireStaleCommitments()
+    console.log('[scheduler] commitment expiry check done')
+  } catch (e) {
+    console.warn('[scheduler] expireStaleCommitments error:', e.message)
+  }
+})
+
+// ── Open-ended proactive reasoner — every 25 min, waking hours ────────────────
+// Junior looks at the full picture (present moment + everything it knows about Manvir) and
+// decides FREELY whether there's anything genuinely worth saying — like a real presence, not
+// a rules engine. Silence is the usual, correct answer. Speaks via voice when it does.
+schedule('*/10 * * * *', async () => {
+  const h = hourIST()
+  if (h < 8 || h >= 23) return   // don't speak at night
+  try {
+    const { runProactiveReasoner } = await import('./recommendations/proactiveReasoner.js')
+    const r = await runProactiveReasoner()
+    if (r.spoke) console.log(`[proactive] spoke: "${r.message}"`)
+    // Observability: log when a real GATE fired (value bar / fatigue / learned / quiet / cap) so we can
+    // SEE the fixes working. Skip the boring routine skips ("no change" / "min gap") to avoid noise.
+    else if (r.reason && !/no change|min gap|cannot speak|nothing worth/.test(r.reason)) {
+      console.log(`[proactive] held back — ${r.reason}`)
+    }
+  } catch (e) {
+    console.warn('[scheduler] proactiveReasoner error:', e.message)
+  }
+})
+
+// ── Anticipatory auto-explore — every 5 min, waking hours ─────────────────────
+// While Manvir is genuinely researching something in the browser, Junior quietly looks it up in the
+// background and stashes the answer in working memory, then drops ONE light "want the rundown?" offer.
+// Accepting it hands over the prefetched answer instantly. Hard-gated (rate limit + topic dedup +
+// research-only signal) so it reduces his work without nagging.
+schedule('*/5 * * * *', async () => {
+  const h = hourIST()
+  if (h < 8 || h >= 23) return
+  try {
+    const { runAutoExplore } = await import('./agent/autoExplore.js')
+    const r = await runAutoExplore()
+    if (r?.explored) console.log(`[auto-explore] prefetched + offered: "${r.topic}"`)
+  } catch (e) { console.warn('[scheduler] autoExplore error:', e.message) }
+})
+
+// ── Daily routine materialiser — 05:30 IST (00:00 UTC) ───────────────────────
+// If Manvir has a saved Junior-designed routine, re-create today's reminders from it so the
+// schedule actually recurs every day (Apple Reminders one-offs don't repeat on their own).
+schedule('0 0 * * *', async () => {   // 00:00 UTC ≈ 05:30 IST
+  try {
+    if (!existsSync(path.join(os.homedir(), '.junior', 'daily_routine.json'))) return
+    const { materializeRoutine } = await import('./agent/taskEngine.js')
+    const r = materializeRoutine({})
+    if (r.total) console.log(`[scheduler] daily routine materialised — ${r.ok}/${r.total} reminders`)
+  } catch (e) { console.warn('[scheduler] routine materialise error:', e.message) }
+})
+
+// ── Behavioral model refresh — every 4h ──────────────────────────────────────
+// Keeps behavioral_model.json (habits/patterns → habit insights, morning brief, music) current.
+// Was only written by manual/one-off runs, so it sat ~20h stale and Junior reasoned on old patterns.
+schedule('15 */4 * * *', async () => {
+  try {
+    const { runLearningPass } = await import('./memory/behavioral/learningPass.js')
+    await runLearningPass()
+    console.log('[scheduler] behavioral model refreshed')
+  } catch (e) { console.warn('[scheduler] learningPass error:', e.message) }
+})
+
+// ── Routine learning — daily 03:30 + on scheduler start ──────────────────────
+// learnRoutine (wake/sleep/coding-minutes/place patterns from Mac activity + phone pings) lived
+// in observer/index.js, which NO pm2 service runs — so it never executed and schedule.json stayed
+// "{}" forever ("Junior doesn't know my routine"). The scheduler is the process that actually runs.
+schedule('30 3 * * *', async () => {
+  try {
+    const { learnRoutine } = await import('./observer/routineObserver.js')
+    const r = learnRoutine()
+    console.log(`[scheduler] routine learned: wake=${r?.typical?.wake || 'need more data'} sleep=${r?.typical?.sleep || 'need more data'}`)
+  } catch (e) { console.warn('[scheduler] learnRoutine error:', e.message) }
+})
+import('./observer/routineObserver.js')
+  .then(({ learnRoutine }) => learnRoutine())
+  .catch(e => console.warn('[scheduler] learnRoutine startup error:', e.message))
+
+// ── Self-heal — every 45 min ─────────────────────────────────────────────────
+// Actively probes critical tools (web/email/calendar) + repairs stale data pipelines, and tells
+// Manvir (once, not nagging) about anything only he can fix (a re-auth). This is what makes the
+// detection+repair code that already existed actually RUN — before, nothing did, so outages
+// (WhatsApp zombie, Gmail path bug, dead webSearch) sat unnoticed until manually checked.
+schedule('*/45 * * * *', async () => {
+  try {
+    const { runSelfHeal } = await import('./health/selfHeal.js')
+    await runSelfHeal()
+  } catch (e) {
+    console.warn('[scheduler] selfHeal error:', e.message)
+  }
+})
+
+// ── Continuous world-monitoring — hourly, waking hours ────────────────────────
+// Junior scans a rotating slice of his watchlist (Manvir's field, projects, places, things he
+// wants, plus world/India/tech/markets lanes) against CREDIBLE sources only. Fresh, validated
+// developments land in world_feed.json, which the proactive reasoner reads and tells Manvir about.
+// All local (qwen + DuckDuckGo) — no paid API. Rotation spreads a full sweep across the day.
+schedule('20 */1 * * *', async () => {
+  const h = hourIST()
+  if (h < 7 || h >= 24) return   // scan through the day; reasoner gates when it actually speaks
+  try {
+    const { getControl } = await import('./config/controls.js')
+    if (!getControl('news.scan')) return
+    const { scanWorld } = await import('./observer/worldMonitor.js')
+    const r = await scanWorld()
+    if (r.fresh) console.log(`[world] scanned ${r.scanned} topics, ${r.fresh} fresh validated developments`)
+  } catch (e) {
+    console.warn('[scheduler] worldMonitor error:', e.message)
+  }
+})
+
+// ── World brief — the news actually reaches Manvir ────────────────────────────────
+// The monitor collected validated news for weeks while 30 fresh items sat unsurfaced:
+// world items only entered the proactive reasoner as raw material, competing with every
+// other signal for its ONE message slot — and always losing. Jobs had their own digest
+// lane, so "I only ever hear job news." News he explicitly asked for doesn't need to win
+// a lottery: three deterministic drops a day, diverse categories, conversational.
+schedule('40 * * * *', async () => {
+  const h = hourIST()
+  if (![9, 14, 20].includes(h)) return
+  try {
+    const { getControl } = await import('./config/controls.js')
+    if (!getControl('news.worldBrief')) return
+    const { getRankedWorld, markWorldSurfaced } = await import('./observer/worldMonitor.js')
+    const items = getRankedWorld({ max: 4 })
+    if (items.length < 2) return   // don't drop a "brief" with one stale line
+    const openers = { 9: 'While you were starting your day', 14: 'Afternoon check on the world', 20: 'Evening world check' }
+    const lines = items.map(w => {
+      const src = w.sources?.[0] ? ` (${String(w.sources[0]).replace(/^https?:\/\/(www\.)?/, '').split('/')[0]})` : ''
+      return `• ${String(w.summary).slice(0, 220)}${w.corroborated ? '' : ' — single source, lightly held'}${src}`
+    })
+    const msg = `${openers[h]} — ${items.length} things worth knowing:\n${lines.join('\n')}`
+    const { deliver } = await import('./utils/deliver.js')
+    await deliver(msg, { topic: 'world brief', title: 'Junior · world' })
+    markWorldSurfaced(items)
+    console.log(`[world] brief delivered — ${items.length} items (${items.map(i => i.cat).join(', ')})`)
+  } catch (e) { console.warn('[scheduler] world brief error:', e.message) }
+})
+
+// ── Deep person-profile enrichment — nightly 2:40 IST ─────────────────────────
+// Distils each person's conversation history into a deep profile (facts, memories,
+// interests, expertise, open loops) so Junior actually KNOWS people for personal tasks.
+schedule('40 21 * * *', async () => {   // 21:10 UTC ≈ 02:40 IST
+  try {
+    const { enrichAllPeople } = await import('./observer/personEnricher.js')
+    const r = await enrichAllPeople({ limit: 80 })
+    console.log(`[scheduler] enriched ${r.enriched} people profiles`)
+  } catch (e) {
+    console.warn('[scheduler] personEnricher error:', e.message)
+  }
+})
+
+// ── Conversation fact-miner — every 4h, waking hours ──────────────────────────
+// Makes memory GROW: reviews recent chat for durable facts Manvir stated and writes them through
+// the same validation everything else uses. Watermarked (no reprocessing). Garbage can't get in
+// (validateFact + nightly sanitize). New facts are source:'conversation' (lower trust, expiring).
+schedule('40 */4 * * *', async () => {
+  const h = hourIST()
+  if (h < 9 || h >= 23) return
+  try {
+    const { mineConversationFacts } = await import('./memory/conversationMiner.js')
+    const r = await mineConversationFacts()
+    if (r.written) console.log(`[scheduler] conversation miner — ${r.written} new fact(s) from ${r.scanned} msgs`)
+  } catch (e) {
+    console.warn('[scheduler] conversationMiner error:', e.message)
+  }
+})
+
+// ── Habit analysis + change explanation — nightly 2:20 IST ────────────────────
+// Refresh the longitudinal habit trends (focus/health/sleep), then explain any SIGNIFICANT shift
+// (the "why did my habits change" layer) and stash insights for the proactive reasoner to surface.
+schedule('50 20 * * *', async () => {   // 20:50 UTC ≈ 02:20 IST
+  try {
+    const { runHabitAnalysis } = await import('./recommendations/habitTracker.js')
+    await runHabitAnalysis().catch(() => {})
+    const { runHabitChangeAnalysis } = await import('./recommendations/habitChangeExplainer.js')
+    const r = await runHabitChangeAnalysis()
+    if (r.insights?.length) console.log(`[scheduler] habit insights: ${r.insights.map(i => `${i.metric} ${i.direction} ${Math.abs(i.pctChange)}%`).join(', ')}`)
+  } catch (e) {
+    console.warn('[scheduler] habit analysis error:', e.message)
+  }
+})
+
+// ── Memory sanitizer — nightly 2:50 IST ───────────────────────────────────────
+// Idempotent invariant enforcer: drops garbage/command-artifacts, normalises key spelling,
+// keeps each canonical fact in ONE category, prunes expired. Defense-in-depth so the fact store
+// stays clean even if a bad write slips through. Safe — only cleans, never invents data.
+schedule('50 21 * * *', async () => {   // 21:20 UTC ≈ 02:50 IST
+  try {
+    const { sanitizeMemory } = await import('./memory/sanitizeMemory.js')
+    const changes = sanitizeMemory({ apply: true })
+    if (changes.length) console.log(`[scheduler] memory sanitized — ${changes.length} fixes: ${changes.slice(0, 8).join(', ')}`)
+  } catch (e) {
+    console.warn('[scheduler] sanitizeMemory error:', e.message)
+  }
+})
+
+// ── Self-healing data-source health check — every 6h ──────────────────────────
+// Flags any pipeline (ingestion, music, activity, learning) that has gone stale, so a
+// dead source never again fails silently for weeks.
+schedule('15 */6 * * *', async () => {
+  try {
+    const { runDataHealthCheck } = await import('./health/dataSourceMonitor.js')
+    // deliver() = feed + push + dedup in one call. (The old hook appended to
+    // notifications.jsonl, which now belongs to the PHONE notification capture —
+    // health alerts were about to pollute that stream and get "mined".)
+    const notify = async (msg) => {
+      try {
+        const { deliver } = await import('./utils/deliver.js')
+        await deliver(msg, { topic: 'system health', title: 'Junior · system' })
+      } catch {}
+    }
+    const { getControl: _gc } = await import('./config/controls.js')
+    await runDataHealthCheck(_gc('system.healthAlerts') ? notify : null)   // report always written; alerts switchable
+    // Whole-system self-heal: supervisor checks processes + pipelines + tools + deps,
+    // auto-restarts what's safe, and makes ONE budgeted Claude call for anything left.
+    const { getControl } = await import('./config/controls.js')
+    if (getControl('system.selfHeal')) {
+      const { runSystemRepair } = await import('./health/repairAgent.js')
+      await runSystemRepair(notify)
+    }
+  } catch (e) {
+    console.warn('[scheduler] dataHealthCheck error:', e.message)
+  }
+})
+
+// ── Memory watchdog — cull runaway idevicesyslog ─────────────────────────────
+// idevicesyslog (iPhone USB log streamer, from libimobiledevice/Xcode — NOT spawned by Junior and NOT
+// used by it) leaks to GBs over hours and orphans to launchd, quietly eating RAM. Junior can't fix its
+// spawner (it's external), so we guard the machine instead: every 20 min, kill any idevicesyslog that
+// has ballooned past 400 MB. A small/fresh one (active iPhone debugging) is left alone — only runaways
+// get culled, so this never disrupts a legit session, it just stops the leak from ever mattering.
+schedule('*/20 * * * *', () => {
+  try {
+    const ps = spawn('bash', ['-c', "ps -axo pid=,rss=,comm= | grep -i idevicesyslog | grep -v grep"])
+    let out = ''
+    ps.stdout.on('data', d => { out += d })
+    ps.on('close', () => {
+      for (const line of out.trim().split('\n').filter(Boolean)) {
+        const [pid, rssKb] = line.trim().split(/\s+/)
+        if (Number(rssKb) > 400 * 1024) {   // >400 MB RSS = leaked
+          try { process.kill(Number(pid), 'SIGTERM') ; console.log(`[watchdog] culled runaway idevicesyslog pid ${pid} (${Math.round(rssKb/1024)}MB)`) } catch {}
+        }
+      }
+    })
+  } catch (e) { console.warn('[scheduler] idevicesyslog watchdog error:', e.message) }
+})
+
+// ── Backward-compat export — scheduling is top-level now, this is a no-op ─────
+export function startScheduler() {
+  console.log('[scheduler] crons active — discovery: evening_idle (21-02 IST) + morning_fallback (06-07 IST)')
+}

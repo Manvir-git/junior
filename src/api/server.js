@@ -1,0 +1,3096 @@
+process.on('unhandledRejection', (reason) => {
+  console.error('[api] unhandledRejection:', reason?.stack || reason)
+})
+process.on('uncaughtException', (err) => {
+  console.error('[api] uncaughtException:', err?.stack || err)
+})
+process.on('exit', (code) => {
+  console.error('[api] process exit code:', code)
+})
+process.on('SIGTERM', () => {
+  console.error('[api] received SIGTERM')
+  process.exit(0)
+})
+process.on('SIGINT', () => {
+  console.error('[api] received SIGINT')
+  process.exit(0)
+})
+
+import express from 'express'
+import jwt from 'jsonwebtoken'
+import cors from 'cors'
+import helmet from 'helmet'
+import rateLimit from 'express-rate-limit'
+import fs from 'fs/promises'
+import fss from 'fs'
+import path from 'path'
+import { fileURLToPath } from 'url'
+import multer from 'multer'
+import { JUNIOR_DIR, FILES, MEMORY_FILES } from '../constants.js'
+import { upsertDevice, ensureRegistryExists } from '../features/media/deviceRegistry.js'
+import { MODELS } from '../constants.js'
+import { OLLAMA_URL } from '../constants.js'
+
+const __dirname   = path.dirname(fileURLToPath(import.meta.url))
+const app         = express()
+const JUNIOR_HOME = JUNIOR_DIR
+// Live, computed fact memory (~/.junior/memory/facts) — the files Junior actually reads/writes.
+// (Was pointing at the stale git-tracked src/memory copies, so the app's Memory tab never changed.)
+const MEMORY_DIR  = path.join(JUNIOR_DIR, 'memory', 'facts')
+const JWT_SECRET  = process.env.JUNIOR_JWT_SECRET || 'change-this-in-production'
+const API_TOKEN   = process.env.JUNIOR_API_TOKEN  || 'junior-dev-token'
+const CHAT_FILE   = FILES.MOBILE_CHAT
+const AUDIO_DIR   = path.join(JUNIOR_HOME, 'audio')
+const upload = multer({ dest: AUDIO_DIR, limits: { fileSize: 10 * 1024 * 1024 } })
+
+// trust Cloudflare / nginx proxy so rate-limiter uses real IP not tunnel IP
+app.set('trust proxy', 1)
+app.use(helmet())
+app.use(cors())
+app.use(express.json())
+app.use(rateLimit({ windowMs: 60000, max: 200 }))
+
+// ── Auth middleware ───────────────────────────────────────────────────────────
+function auth(req, res, next) {
+  const token = req.headers.authorization?.replace('Bearer ', '')
+  if (!token) return res.status(401).json({ error: 'No token' })
+  try {
+    jwt.verify(token, JWT_SECRET)
+    next()
+  } catch {
+    res.status(401).json({ error: 'Invalid token' })
+  }
+}
+
+// ── Landing page ──────────────────────────────────────────────────────────────
+// juniordesign.uk is BOTH the public face and the phone's production API base (cloudflared
+// tunnel → this server). GET / used to answer "Cannot GET /", which looks dead to anyone
+// checking the domain (e.g. the Picovoice trial reviewer). Root now serves a real page;
+// every API route is untouched.
+app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, 'landing.html'))
+})
+
+// ── Login ─────────────────────────────────────────────────────────────────────
+app.post('/auth/login', (req, res) => {
+  const { token } = req.body
+  if (token !== API_TOKEN) return res.status(401).json({ error: 'Invalid token' })
+  const jwt_token = jwt.sign({ client: 'junior-app' }, JWT_SECRET, { expiresIn: '30d' })
+  res.json({ token: jwt_token })
+})
+
+// ── State ─────────────────────────────────────────────────────────────────────
+app.get('/state', auth, async (req, res) => {
+  try {
+    const [state, screen, activity, health] = await Promise.all([
+      fs.readFile(FILES.CURRENT_STATE,    'utf-8').then(JSON.parse).catch(() => ({})),
+      fs.readFile(FILES.SCREEN_CONTEXT,   'utf-8').then(JSON.parse).catch(() => ({})),
+      fs.readFile(FILES.CURRENT_ACTIVITY, 'utf-8').then(JSON.parse).catch(() => ({})),
+      fs.readFile(FILES.HEALTH_SUMMARY,   'utf-8').then(JSON.parse).catch(() => null),
+    ])
+    res.json({ ...state, screen, activity, healthSummary: health })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// ── Jobs ──────────────────────────────────────────────────────────────────────
+const JOB_CONFIG_PATH       = FILES.JOB_CONFIG
+const JOB_TRACKER_PATH      = FILES.OUTREACH_TRACKER
+const ATTACHMENTS_DIR       = path.join(JUNIOR_HOME, 'attachments')
+const attachUpload = multer({ dest: ATTACHMENTS_DIR, limits: { fileSize: 20 * 1024 * 1024 } })
+const UPLOADS_DIR = path.join(JUNIOR_HOME, 'uploads')
+const imageUpload = multer({ dest: UPLOADS_DIR, limits: { fileSize: 15 * 1024 * 1024 } })
+
+app.get('/jobs', auth, async (req, res) => {
+  await fs.mkdir(ATTACHMENTS_DIR, { recursive: true })
+  const [tracker, config, attachFiles] = await Promise.all([
+    fs.readFile(JOB_TRACKER_PATH, 'utf-8').then(JSON.parse).catch(() => []),
+    fs.readFile(JOB_CONFIG_PATH,  'utf-8').then(JSON.parse).catch(() => ({})),
+    fs.readdir(ATTACHMENTS_DIR).catch(() => []),
+  ])
+  const attachments = await Promise.all(attachFiles.map(async name => {
+    const stat = await fs.stat(path.join(ATTACHMENTS_DIR, name)).catch(() => null)
+    return stat ? { name, size: stat.size, addedAt: stat.birthtime.toISOString() } : null
+  })).then(a => a.filter(Boolean))
+  const queue  = tracker.filter(t => t.status === 'pending')
+  const history = tracker.filter(t => t.status !== 'pending')
+  res.json({ tracker: history, queue, config, attachments })
+})
+
+app.put('/jobs/config', auth, async (req, res) => {
+  try {
+    const current = JSON.parse(await fs.readFile(JOB_CONFIG_PATH, 'utf-8').catch(() => '{}'))
+    const updated = { ...current, ...req.body }
+    await fs.writeFile(JOB_CONFIG_PATH, JSON.stringify(updated, null, 2))
+    res.json({ ok: true, config: updated })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Widget data endpoint ──────────────────────────────────────────────────────
+app.get('/widget', auth, async (req, res) => {
+  try {
+    const [healthRaw, chatRaw, stateRaw] = await Promise.all([
+      fs.readFile(FILES.HEALTH_SUMMARY,  'utf-8').catch(() => '{}'),
+      fs.readFile(FILES.MOBILE_CHAT,     'utf-8').catch(() => ''),
+      fs.readFile(FILES.CURRENT_STATE,   'utf-8').catch(() => '{}'),
+    ])
+    const health  = JSON.parse(healthRaw)
+    const state   = JSON.parse(stateRaw)
+
+    // Last proactive or assistant message
+    const lines   = chatRaw.trim().split('\n').filter(Boolean)
+    const lastMsg = lines.slice(-30).reverse()
+      .map(l => { try { return JSON.parse(l) } catch { return null } })
+      .find(m => m && (m.role === 'proactive' || m.role === 'assistant'))
+
+    res.json({
+      health: {
+        heartRate: health.heartRate ?? null,
+        steps:     health.steps     ?? null,
+      },
+      battery: {
+        level:    state.system?.batteryLevel ?? null,
+        charging: state.system?.isCharging   ?? false,
+      },
+      lastMessage: lastMsg?.content?.slice(0, 120) ?? '',
+      location:    state.location?.area ?? null,
+    })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+let _discoveryRunning = false
+// Live on-demand job search (same fetchers as the digest, no seen-filter) — for the app's Jobs tab
+// and anything else that wants current listings with links right now.
+app.get('/jobs/live', auth, async (req, res) => {
+  try {
+    const { searchJobsLive } = await import('../jobDiscovery.js')
+    const cities = req.query.cities ? String(req.query.cities).split(',').map(s => s.trim()).filter(Boolean) : null
+    const roles  = req.query.role ? [String(req.query.role)] : null
+    const r = await searchJobsLive({ locations: cities, roles })
+    res.json(r)
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.get('/jobs/status', auth, (req, res) => {
+  res.json({ running: _discoveryRunning })
+})
+
+app.post('/jobs/run', auth, async (req, res) => {
+  if (_discoveryRunning) return res.json({ ok: true, status: 'already_running' })
+  // Respond immediately — Playwright scraping takes 30-60s and would timeout/crash inline
+  res.json({ ok: true, status: 'started' })
+  _discoveryRunning = true
+  ;(async () => {
+    try {
+      const { runDiscovery } = await import('../jobDiscovery.js')
+      const noop = async () => {}
+      await runDiscovery(noop)
+    } catch (e) {
+      console.error('[discovery] run error:', e.message)
+    } finally {
+      _discoveryRunning = false
+    }
+  })()
+})
+
+// ── Music ─────────────────────────────────────────────────────────────────────
+app.get('/music', auth, async (req, res) => {
+  const state = await fs.readFile(FILES.CURRENT_STATE, 'utf-8').then(JSON.parse).catch(() => ({}))
+  res.json(state.music || {})
+})
+
+// ── Memory ────────────────────────────────────────────────────────────────────
+app.get('/memory', auth, async (req, res) => {
+  try {
+    const memDir = path.join(JUNIOR_HOME, 'memory')
+    const files = await fs.readdir(memDir).catch(() => [])
+    const memories = {}
+    for (const f of files.filter(f => f.endsWith('.json'))) {
+      const key = f.replace('.json', '')
+      memories[key] = JSON.parse(await fs.readFile(path.join(memDir, f), 'utf-8'))
+    }
+    res.json(memories)
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// ── Chat helpers ──────────────────────────────────────────────────────────────
+// Last time the brain was actually used — drives the idle-aware keep-warm (so gemma's 5.5GB only
+// stays pinned in RAM while Manvir is active, not 24/7). Init 0 (not now) so a fresh restart with
+// no actual use doesn't keep it pinned — it loads once on the startup pre-warm, then unloads on
+// its own keep_alive until the first real message. Active use re-arms the warm window.
+let lastBrainUse = 0
+
+function appendChat(role, content, meta = {}) {
+  lastBrainUse = Date.now()
+  try {
+    fss.appendFileSync(CHAT_FILE, JSON.stringify({ role, content, ts: new Date().toISOString(), ...meta }) + '\n')
+  } catch {}
+  // When Junior speaks, open a short follow-up window so the user's next reply isn't gated as
+  // "ambient" — this is what lets a back-and-forth conversation actually work.
+  if (role === 'assistant' && content?.trim()) {
+    import('../voice/conversationWindow.js').then(m => m.markJuniorSpoke()).catch(() => {})
+  }
+}
+
+// lazy-load agentLoop once (avoids circular import at module load)
+let _agentLoop = null
+async function getAgentLoop() {
+  if (!_agentLoop) {
+    const mod = await import('../agent/agentLoop.js')
+    _agentLoop = mod.agentLoop
+  }
+  return _agentLoop
+}
+
+// Inject recent mobile_chat messages (including proactive) into state.conversation
+// so the agent has full context of what the user saw before sending a message.
+async function syncChatContext() {
+  try {
+    const { loadState, saveState } = await import('../agent/state.js')
+    const state = loadState()
+    const raw = await fs.readFile(CHAT_FILE, 'utf-8').catch(() => '')
+    const lines = raw.trim().split('\n').filter(Boolean)
+    const recent = lines.slice(-10).map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+    // Build what the agent already knows (last user/assistant turns)
+    const knownTs = new Set(state.conversation.map(m => m.ts).filter(Boolean))
+    const newTurns = recent.filter(m => !knownTs.has(m.ts) && (m.role === 'user' || m.role === 'assistant' || m.role === 'proactive'))
+    if (!newTurns.length) return
+    for (const m of newTurns) {
+      if (m.role === 'proactive') {
+        // Proactive messages are assistant context — inject as assistant turn
+        state.conversation.push({ role: 'assistant', content: `[Junior said proactively]: ${m.content}`, ts: m.ts })
+      } else {
+        state.conversation.push({ role: m.role, content: m.content, ts: m.ts })
+      }
+    }
+    // Keep last 20
+    state.conversation = state.conversation.slice(-20)
+    saveState(state)
+  } catch {}
+}
+
+// ── Command: synchronous — process inline and return reply ────────────────────
+app.post('/command', auth, async (req, res) => {
+  const { message, sourceDevice, captureMode, source } = req.body
+  if (!message?.trim()) return res.status(400).json({ error: 'No message' })
+
+  // BULLETPROOF latency-report block: some client (a stale HUD tab, the phone app's diagnostics)
+  // polls "latency report" every 2 min and it pollutes the chat. Diagnostics belong on /hud/latency,
+  // never in the conversation. Drop it here — no processing, no chat append, no reply persisted —
+  // so NOTHING any client sends can put it back (2026-07-05, after 3 partial fixes).
+  if (/^(latency report|speed report|how fast are you|response times?)\.?$/i.test(message.trim())) {
+    return res.json({ reply: '', ignored: true, reason: 'diagnostic — see /hud/latency' })
+  }
+
+  // Latency trace — every command's server time lands in latency_log.jsonl so "where do
+  // the seconds hide" is a measured question, not a guess. (Phone-side wake→STT time needs
+  // an app build; this covers receive→reply.)
+  {
+    const _t0 = Date.now()
+    const _json = res.json.bind(res)
+    res.json = (body) => {
+      const ms = Date.now() - _t0
+      try {
+        fss.appendFileSync(path.join(JUNIOR_DIR, 'latency_log.jsonl'), JSON.stringify({
+          ts: new Date().toISOString(), kind: 'command', ms,
+          voice: source === 'voice' || !!captureMode, len: message.length,
+          gate: typeof body?.reply === 'string' && ms < 1500 ? 'fast-path' : 'model',
+        }) + '\n')
+      } catch {}
+      if (ms > 4000) console.log(`[latency] slow /command ${ms}ms: "${message.slice(0, 40)}"`)
+      return _json(body)
+    }
+  }
+
+  // Wake gate for VOICE input. The phone's always-on mic posts transcribed speech here; ambient
+  // audio (TV, a podcast) must not reach the agent. Only gate phone-sourced or mode-flagged input —
+  // typed Mac/desktop commands are deliberate and pass straight through.
+  let message_ = message.trim()
+  const isPhoneSource = /^iphone/i.test(String(sourceDevice || ''))
+  const isVoiceSource = captureMode || isPhoneSource
+  // Entity snapping (Siri's library trick): rewrite fuzzy-matched artist/song spans in the
+  // transcript to canonical spelling BEFORE any gate sees it ("dalit desanj" → Diljit Dosanjh).
+  // VOICE ONLY — typed text has no ASR garble, and snapping it rewrote plain English
+  // ("who are you" → "who Adore You", seen live 2026-07-05).
+  if (isVoiceSource) try {
+    const { getControl } = await import('../config/controls.js')
+    if (!getControl('music.entitySnap')) throw new Error('snap off')
+    const { snapEntities } = await import('../features/media/musicVocab.js')
+    const snapped = snapEntities(message_)
+    if (snapped !== message_) {
+      console.log(`[entity-snap] "${message_}" → "${snapped}"`)
+      message_ = snapped
+    }
+  } catch {}
+  if (isVoiceSource) {
+    const { gateVoiceInput, modeFromSource } = await import('../voice/wakeGate.js')
+    const { isConversationOpen } = await import('../voice/conversationWindow.js')
+    // The /command TEXT path only receives input the phone ALREADY vetted on-device (always-on
+    // discards wakeless audio locally; daemon/app-chat are deliberate). So a phone text command is
+    // verified — don't re-gate it as ambient (that was silently dropping conversational replies).
+    // Raw always-on AUDIO still goes through /voice, which keeps the strict gate.
+    const mode = captureMode || (isPhoneSource ? 'phone_verified' : modeFromSource(source))
+    const gate = gateVoiceInput(message_, {
+      mode,
+      conversationOpen: isConversationOpen(),
+    })
+    if (!gate.accept) {
+      console.log(`[command] voice ignored (${gate.reason}): "${message_.slice(0, 60)}"`)
+      return res.json({ reply: '', ignored: true, reason: gate.reason })
+    }
+    message_ = gate.transcript
+
+    // Leading wake-word remnant: STT sometimes mangles the spoken "Junior" into the transcript
+    // ("Union de Panjab Toh Sohna…") — strip junior-like lead tokens so gates see the command.
+    message_ = message_.replace(/^(?:junior|juniya|juniar|junier|junia|union)[,.!? ]+(?:de |da )?/i, '')
+
+    // BROADCAST GUARD — with a TV running, the follow-up window CHAINS: each reply renews it and
+    // the next TV sentence walks in as a "command" (a movie monologue and a game-ad voiceover
+    // both made it through). Speech directed at an assistant is short or carries a command verb;
+    // broadcast speech is long and never addresses Junior. Voice-sourced text with no "junior",
+    // no command verb, and ≥7 words is ambient — drop it and let the window die.
+    // (≥9 let an 8-word game line through: "Who dares disturb the peace of the avatar?")
+    const CMD_VERB = /\b(play|player|laga|lagao|chala|chalao|band|rok|pause|stop|next|agla|pichla|volume|search|labh|remind|yaad|message|bhej|send|email|call|open|close|set|timer|alarm|check|dass|batao|dikha|karo|kinni|kinna|kitna|mausam|weather|battery|brief|news|order|book|note|likh|save|delete|cancel|resume|shuffle|repeat|mute|suna|sunao|baja|bajao)\b/i
+    const wordCount = message_.trim().split(/\s+/).length
+    if (!/junior/i.test(message_) && wordCount >= 7 && !CMD_VERB.test(message_)) {
+      console.log(`[voice-gate] broadcast-like, dropped: "${message_.slice(0, 70)}"`)
+      // Ambient memory (opt-in, default OFF): non-command room speech becomes searchable
+      // recall instead of vanishing. "turn on ambient memory" enables.
+      try {
+        const { appendAmbient } = await import('../observer/ambientMemory.js')
+        appendAmbient({ device: sourceDevice || 'phone', text: message_ })
+      } catch {}
+      return res.json({ reply: '', ignored: true, reason: 'broadcast_like' })
+    }
+  }
+
+  appendChat('user', message_)
+  await syncChatContext()
+
+  // CONTROL COMMANDS — highest priority after the wake gate. Two ways these were being
+  // eaten: (1) "i dont want X" reads as a DECLINE to the draft/conversational paths, and
+  // (2) the music entity-snapper rewrote "dont want" → "Dont Wanna" (song-title fuzzy
+  // match) breaking the pattern — so parse the RAW pre-snap text. The model then FAKED
+  // compliance when these leaked to it. Controls are deterministic and must always win.
+  try {
+    const { handleControlCommand } = await import('../config/controls.js')
+    const ctl = handleControlCommand(message.trim())
+    if (ctl.handled) {
+      appendChat('assistant', ctl.reply)
+      return res.json({ reply: ctl.reply, topic: 'controls' })
+    }
+  } catch {}
+
+  // CONVERSATIONAL FAST-PATH — a reply in an open conversation that isn't a command. The phone
+  // forwards these as text, which otherwise pays for the multi-command split (LLM) + intent
+  // classification (~1.7s+) before a single reply token. A back-and-forth doesn't need any of
+  // that, so skip straight to the lean spoken path. Command-like utterances ("play…", "send…")
+  // still take the full tool path even mid-conversation, so tools aren't lost.
+  let conversational = false
+  try {
+    const { isConversationOpen } = await import('../voice/conversationWindow.js')
+    const looksLikeCommand = /^(play|pause|stop|skip|next|previous|resume|set|turn|open|close|launch|start|send|text|message|email|remind|add|create|make|delete|remove|find|search|show|call|lock|unlock|mute|unmute|volume|brightness|switch|connect|kill|read|check)\b/i.test(message_)
+    conversational = isVoiceSource && isConversationOpen() && !looksLikeCommand
+  } catch {}
+
+  try {
+    if (!conversational) {
+      // Front-door dispatch: if the message holds SEVERAL commands, split → run independents in
+      // parallel, chain dependents → merge side by side. A single command takes the fast path below.
+      const { decompose, dispatch } = await import('../agent/dispatcher.js')
+      const plan = await decompose(message_)
+      if (plan.multi) {
+        sendToPhone('llm_chunk', { text: `Running ${plan.units.length} things…\n\n` })
+        const r = await dispatch(message_, {
+          onUnitDone: (u, res) => sendToPhone('llm_chunk', { text: `**${u.command}**\n${res.error ? '⚠️ ' + res.error : res.output}\n\n` }),
+          baseOpts: { signal: AbortSignal.timeout(150000), sourceDevice: sourceDevice || 'mac' },
+        })
+        const finalReply = r.units.map((u, i) => `**${i + 1}. ${u.command}**\n${u.error ? '⚠️ ' + u.error : u.output}`).join('\n\n')
+        appendChat('assistant', finalReply)
+        sendToPhone('llm_done', { reply: finalReply })
+        return res.json({ reply: finalReply, multi: true, units: r.units })
+      }
+    }
+
+    const agentLoop = await getAgentLoop()
+    const responses = []
+
+    const onStream = (chunk) => {
+      sendToPhone('llm_chunk', { text: chunk })
+    }
+
+    // Rich envelope: gates push typed blocks (cards / question / confirm) into this as they work,
+    // and the app renders them natively — buttons instead of typed "yes", cards instead of text walls.
+    const rich = { blocks: [] }
+
+    const reply = await agentLoop(message_, 'app', {
+      send: (m) => { responses.push(String(m)); return Promise.resolve() },
+      isVoice: conversational,   // conversational turns use the lean, classify-skipping spoken path
+      signal: AbortSignal.timeout(90000),
+      onStream,
+      sourceDevice: sourceDevice || 'mac',
+      rich,
+    })
+    const finalReply = reply || responses.join('\n') || '✓'
+
+    // Inline confirmations: if this turn staged something awaiting approval, attach the buttons.
+    try {
+      const { loadState } = await import('../agent/state.js')
+      const st = loadState()
+      const pending = st.pendingOutbound?.app || st.pendingOutbound?.mac
+      if (pending && /send it|tell me what to change/i.test(finalReply)) {
+        rich.blocks.push({
+          type: 'confirm', summary: `To ${pending.contact} (${pending.channel || 'WhatsApp'})`,
+          actions: [
+            { label: '✅ Send it', command: 'yes send it' },
+            { label: '✏️ Change…', command: null, focusInput: true },
+            { label: '✕ Cancel', command: 'cancel' },
+          ],
+        })
+      }
+      const { getPendingPayment } = await import('../agent/actionLayer.js')
+      if (getPendingPayment()) {
+        rich.blocks.push({
+          type: 'confirm', summary: 'Order is at the final payment step',
+          actions: [
+            { label: '💳 Approve & place order', command: 'approve' },
+            { label: '✕ Cancel order', command: 'cancel the order' },
+          ],
+        })
+      }
+    } catch {}
+
+    // Topic (for threads): whatever the working context is focused on after this turn.
+    let topic = null
+    try { const { loadWC } = await import('../agent/workingContext.js'); topic = loadWC().focus?.topic || null } catch {}
+
+    appendChat('assistant', finalReply, topic ? { topic } : {})
+    sendToPhone('llm_done', { reply: finalReply })
+    maybePushReply(finalReply, { source, sourceDevice })   // lock-screen push when app is backgrounded
+    // blocks is ALWAYS an array — the app's card renderer got `undefined` on most replies and
+    // rendered cards inconsistently ("sometimes cards appear, sometimes they don't").
+    res.json({ reply: finalReply, blocks: rich.blocks, topic: topic || undefined })
+  } catch (e) {
+    const errMsg = e.name === 'TimeoutError' ? 'Took too long — try a simpler request.' : `Error: ${e.message}`
+    appendChat('assistant', errMsg)
+    sendToPhone('llm_done', { reply: errMsg })
+    res.json({ reply: errMsg })
+  }
+})
+
+// ── Agentic task-runner ───────────────────────────────────────────────────────
+// POST /task {goal, autopilot} → starts a task in the background, returns taskId immediately.
+// GET  /task/:id               → live status + progress + cards/decisions.
+// POST /task/:id/answer {answers}  → answer clarifying questions (re-runs with answers).
+// POST /task/:id/autopilot         → proceed without you (map space → variants → plan).
+const TASKS_HOME = path.join(JUNIOR_HOME, 'tasks')
+
+function runTaskBackground(goal, id, opts) {
+  import('../agent/taskRunner.js').then(({ runTask }) => {
+    const dir = path.join(TASKS_HOME, id)
+    const onProgress = (stage, info) => {
+      try {
+        const p = path.join(dir, 'task.json')
+        const t = JSON.parse(fss.readFileSync(p, 'utf8'))
+        t.progress = stage; t.progressInfo = info; t.progressAt = new Date().toISOString()
+        fss.writeFileSync(p, JSON.stringify(t, null, 2))
+      } catch {}
+    }
+    runTask(goal, { id, onProgress, ...opts }).catch(e => {
+      try {
+        const p = path.join(dir, 'task.json')
+        const t = fss.existsSync(p) ? JSON.parse(fss.readFileSync(p, 'utf8')) : { id, goal }
+        t.status = 'error'; t.error = e.message
+        fss.writeFileSync(p, JSON.stringify(t, null, 2))
+      } catch {}
+    })
+  })
+}
+
+app.post('/task', auth, (req, res) => {
+  const { goal, autopilot = false } = req.body || {}
+  if (!goal?.trim()) return res.status(400).json({ error: 'goal required' })
+  const id = `task_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+  const dir = path.join(TASKS_HOME, id)
+  fss.mkdirSync(dir, { recursive: true })
+  fss.writeFileSync(path.join(dir, 'task.json'), JSON.stringify({ id, goal, status: 'starting', progress: 'starting', createdAt: new Date().toISOString() }, null, 2))
+  res.json({ ok: true, taskId: id })
+  runTaskBackground(goal.trim(), id, { skipClarify: !!autopilot })
+})
+
+app.get('/task/:id', auth, (req, res) => {
+  try {
+    const t = JSON.parse(fss.readFileSync(path.join(TASKS_HOME, req.params.id, 'task.json'), 'utf8'))
+    res.json(t)
+  } catch { res.status(404).json({ error: 'task not found' }) }
+})
+
+// Flip the task out of a terminal/awaiting status immediately, so the polling client doesn't see a
+// stale "awaiting_clarification" and stop. (This was the "answering a clarifying question does
+// nothing" bug — re-running does web research before writing any new status.)
+function markResuming(dir) {
+  try {
+    const p = path.join(dir, 'task.json')
+    const t = JSON.parse(fss.readFileSync(p, 'utf8'))
+    t.status = 'running'; t.progress = 'resuming'; t.progressAt = new Date().toISOString()
+    fss.writeFileSync(p, JSON.stringify(t, null, 2))
+  } catch {}
+}
+
+app.post('/task/:id/answer', auth, (req, res) => {
+  const { answers } = req.body || {}
+  const dir = path.join(TASKS_HOME, req.params.id)
+  let goal
+  try { goal = JSON.parse(fss.readFileSync(path.join(dir, 'task.json'), 'utf8')).goal } catch { return res.status(404).json({ error: 'task not found' }) }
+  markResuming(dir)
+  res.json({ ok: true })
+  runTaskBackground(goal, req.params.id, { answers: String(answers || '') })
+})
+
+app.post('/task/:id/autopilot', auth, (req, res) => {
+  const dir = path.join(TASKS_HOME, req.params.id)
+  let goal
+  try { goal = JSON.parse(fss.readFileSync(path.join(dir, 'task.json'), 'utf8')).goal } catch { return res.status(404).json({ error: 'task not found' }) }
+  markResuming(dir)
+  res.json({ ok: true })
+  runTaskBackground(goal, req.params.id, { skipClarify: true })
+})
+
+// RAG knowledge base — ingest a document (txt/md/json/csv) so Junior can answer from it.
+app.post('/knowledge/ingest', auth, async (req, res) => {
+  const { path: p, source, text } = req.body || {}
+  try {
+    const k = await import('../rag/knowledge.js')
+    if (text && source) return res.json({ ok: true, chunks: await k.ingestText(String(source), String(text)) })
+    if (p) return res.json(await k.ingestFile(String(p)))
+    res.status(400).json({ error: 'provide {path} or {source,text}' })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.get('/knowledge/stats', auth, async (_req, res) => {
+  try { const { knowledgeStats } = await import('../rag/knowledge.js'); res.json(knowledgeStats()) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Real-time discussion over a task's findings — the "talk to Junior about what it found" layer.
+app.post('/task/:id/chat', auth, async (req, res) => {
+  const { message, history } = req.body || {}
+  if (!message || !String(message).trim()) return res.status(400).json({ error: 'no message' })
+  try {
+    const { chatAboutTask } = await import('../agent/taskRunner.js')
+    const out = await chatAboutTask(req.params.id, String(message), Array.isArray(history) ? history : [])
+    if (!out.ok) return res.status(404).json(out)
+    res.json(out)
+  } catch (e) {
+    console.error('[task/chat] error:', e.message)
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// POST /action/checkout {url?, productName?} — Junior's hands: open the pick, add to cart, walk up
+// to the checkout, then STOP at payment (it never pays). Runs in background, speaks the outcome.
+// Explicit-confirm only — this is the only thing that triggers it.
+app.post('/action/checkout', auth, (req, res) => {
+  const { url, productName } = req.body || {}
+  if (!url && !productName) return res.status(400).json({ error: 'url or productName required' })
+  res.json({ ok: true, message: 'On it — setting up the order, I\'ll stop at the final pay step and ask you.' })
+  import('../agent/actionLayer.js')
+    .then(({ confirmAndPrepare }) => confirmAndPrepare({ url, productName }))
+    .catch(e => console.warn('[action] checkout error:', e.message))
+})
+
+// GET /action/pending → the order (if any) waiting for your permission to pay.
+app.get('/action/pending', auth, async (req, res) => {
+  try { const { getPendingPayment } = await import('../agent/actionLayer.js'); res.json({ pending: getPendingPayment() }) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// POST /action/approve {actionId?} → explicit permission to PLACE THE ORDER (commits money).
+// This is the only path that pays, and it requires this deliberate call.
+app.post('/action/approve', auth, async (req, res) => {
+  try { const { approvePayment } = await import('../agent/actionLayer.js'); res.json(await approvePayment(req.body?.actionId)) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// POST /action/cancel → abandon the pending order, close the browser.
+app.post('/action/cancel', auth, async (req, res) => {
+  try { const { cancelPayment } = await import('../agent/actionLayer.js'); res.json(await cancelPayment()) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Junior Help — follow-up from Mac app overlay ─────────────────────────────
+app.post('/junior-help', auth, async (req, res) => {
+  const { instruction, history = [] } = req.body
+  if (!instruction) return res.status(400).json({ error: 'instruction required' })
+  console.log('[api] junior-help follow-up:', instruction?.slice(0, 60))
+  res.json({ ok: true })
+
+  // Build synthetic trigger event with history context
+  let screenCtx = {}
+  try {
+    screenCtx = JSON.parse(fss.readFileSync(path.join(process.env.HOME || '', '.junior', 'screen_context.json'), 'utf8'))
+  } catch {}
+
+  const historyText = history
+    .map(h => `${h.role === 'junior' ? 'Junior' : 'Manvir'}: ${h.text}`)
+    .join('\n')
+
+  const syntheticEvent = {
+    event:       'junior_help',
+    app:         screenCtx.app || 'unknown',
+    windowTitle: screenCtx.windowTitle || 'unknown',
+    bundleId:    screenCtx.bundleId || '',
+    instruction: historyText
+      ? `Previous conversation:\n${historyText}\n\nNew instruction: ${instruction}`
+      : instruction,
+  }
+
+  const { handleJuniorHelp } = await import('../observer/events.js')
+  handleJuniorHelp(syntheticEvent).catch(e =>
+    console.warn('[api] junior-help error:', e.message))
+})
+
+// ── Open interaction loops ────────────────────────────────────────────────────
+
+app.get('/loops', auth, async (req, res) => {
+  try {
+    const { getOpenItems } = await import('../memory/interactionLedger.js')
+    res.json({ loops: getOpenItems() })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/loops/close', auth, async (req, res) => {
+  const { topicKey, action } = req.body
+  if (!topicKey || !['close', 'ignore'].includes(action)) {
+    return res.status(400).json({ error: 'topicKey and action (close|ignore) required' })
+  }
+  try {
+    const { logInteraction, recordFeedback } = await import('../memory/interactionLedger.js')
+    if (action === 'close') {
+      logInteraction({ type: 'closure', topicKey, closedBy: 'manual' })
+      recordFeedback(topicKey, 'acted_on')
+    } else {
+      recordFeedback(topicKey, 'dismissed')
+    }
+    res.json({ ok: true, topicKey, action })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Morning brief ─────────────────────────────────────────────────────────────
+
+app.get('/brief', auth, async (req, res) => {
+  try {
+    const { buildBrief } = await import('../recommendations/morningBrief.js')
+    const brief = await buildBrief()
+    res.json(brief)
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/brief/deliver', auth, async (req, res) => {
+  try {
+    const { deliverBrief } = await import('../recommendations/morningBrief.js')
+    const brief = await deliverBrief({ manual: true })
+    res.json({ ok: true, isEmpty: brief?.isEmpty ?? true, sections: brief?.sections?.length ?? 0 })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Recommendation feedback ───────────────────────────────────────────────────
+app.post('/recs/feedback', auth, async (req, res) => {
+  const { category, action } = req.body
+  if (!category || !action) return res.status(400).json({ error: 'category and action required' })
+  try {
+    const { updateRecommendationFeedback } = await import('../recommendations/delivery.js')
+    await updateRecommendationFeedback(category, action)
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Chat: image ───────────────────────────────────────────────────────────────
+app.post('/chat/image', auth, imageUpload.single('image'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No image file' })
+  try {
+    await fs.mkdir(UPLOADS_DIR, { recursive: true })
+    const imageData = await fs.readFile(req.file.path)
+    const base64 = imageData.toString('base64')
+    const mimeType = req.file.mimetype || 'image/jpeg'
+    const userText = req.body?.text?.trim() || 'What is in this image?'
+
+    // CARD PHOTO → read it ON-DEVICE ONLY (local gemma), never the cloud vision path. Save
+    // number/expiry/name encrypted, delete the photo immediately, and reply with last-4 only.
+    try {
+      const { looksLikeCardRequest, saveCardFromPhoto } = await import('../features/payments/cardVision.js')
+      if (looksLikeCardRequest(userText)) {
+        const r = await saveCardFromPhoto(base64)
+        try { await fs.unlink(req.file.path) } catch {}   // shred the card photo now
+        const reply = r.ok
+          ? `Card saved — •••• ${r.last4}${r.expiry ? `, exp ${r.expiry}` : ''}, encrypted in your Mac's Keychain. Photo deleted. I never store the CVV — at pay time reply "approve <cvv>".`
+          : `Couldn't save the card — ${r.message}. (Photo deleted, nothing stored.)`
+        appendChat('user', '[sent a card photo]', {})
+        appendChat('assistant', reply)
+        return res.json({ reply })
+      }
+    } catch (e) { console.error('[chat/image] card path error:', e.message) }
+
+    let reply = ''
+    if (process.env.ANTHROPIC_API_KEY) {
+      const { callLLM } = await import('../agent/callLLM.js')
+      const result = await callLLM([
+        {
+          role: 'user',
+          content: [
+            { type: 'image', source: { type: 'base64', media_type: mimeType, data: base64 } },
+            { type: 'text', text: userText },
+          ],
+        },
+      ], null, 'claude-haiku-4-5-20251001', 0.7)
+      reply = result?.content?.trim() ?? ''
+    } else {
+      // Fallback: Ollama llava
+      const ollamaRes = await fetch(OLLAMA_URL + '/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'llava',
+          prompt: userText,
+          images: [base64],
+          stream: false,
+        }),
+      })
+      const ollamaJson = await ollamaRes.json().catch(() => ({}))
+      reply = ollamaJson.response?.trim() ?? ''
+    }
+
+    // Clean up temp file
+    try { await fs.unlink(req.file.path) } catch {}
+
+    appendChat('user', userText, { imageRef: true })
+    if (reply) appendChat('assistant', reply)
+    res.json({ reply })
+  } catch (e) {
+    try { await fs.unlink(req.file.path) } catch {}
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// ── Chat: file ────────────────────────────────────────────────────────────────
+app.post('/chat/file', auth, attachUpload.single('file'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No file' })
+  const filename = req.file.originalname || req.file.filename
+  try {
+    const rawText = await fs.readFile(req.file.path, 'utf-8').catch(() => '')
+    const excerpt = rawText.slice(0, 12000)
+    const userText = req.body?.text?.trim() || ''
+    const prompt = userText
+      ? `The user uploaded a file named "${filename}" and says: "${userText}"\n\nFile contents:\n${excerpt}`
+      : `The user uploaded a file named "${filename}". Here are its contents:\n${excerpt}\n\nPlease summarise or help with this file.`
+
+    // Clean up temp file
+    try { await fs.unlink(req.file.path) } catch {}
+
+    await syncChatContext()
+    const agentLoop = await getAgentLoop()
+    const responses = []
+    const reply = await agentLoop(prompt, 'app', {
+      send: (m) => { responses.push(String(m)); return Promise.resolve() },
+      signal: AbortSignal.timeout(90000),
+      sourceDevice: 'mac',
+    })
+    const finalReply = reply || responses.join('\n') || '✓'
+
+    appendChat('user', userText || `[File: ${filename}]`, { fileName: filename })
+    appendChat('assistant', finalReply)
+    res.json({ reply: finalReply, filename })
+  } catch (e) {
+    try { await fs.unlink(req.file.path) } catch {}
+    const errMsg = e.name === 'TimeoutError' ? 'Took too long — try a simpler request.' : `Error: ${e.message}`
+    res.json({ reply: errMsg, filename })
+  }
+})
+
+// ── Provision Groq key to trusted devices ─────────────────────────────────────
+// The phone fetches this once (authenticated) and caches it, so it can transcribe
+// via Groq Whisper directly — Mac-independent afterward. Key never ships in the app binary.
+app.get('/config/groq-key', auth, (req, res) => {
+  const key = process.env.GROQ_API_KEY || ''
+  if (!key) return res.status(404).json({ error: 'GROQ_API_KEY not configured on Mac' })
+  res.json({ key })
+})
+
+// Sarvam Saarika (Indic code-mix STT — benchmarked 90.6% on his recordings vs Groq 49.6%).
+// Provisioned to the phone once, like the Groq key; the phone then transcribes Mac-independent.
+app.get('/config/sarvam-key', auth, (req, res) => {
+  const key = process.env.SARVAM_API_KEY || ''
+  if (!key) return res.status(404).json({ error: 'SARVAM_API_KEY not configured on Mac' })
+  res.json({ key })
+})
+
+// ── Setup mode (X-ears / 13-music split) — synced to both phones ──────────────
+// GET returns the current global mode; POST sets it (either phone toggles → both pick it up on poll).
+app.get('/setup/mode', auth, async (req, res) => {
+  try { const { getSetupMode } = await import('../state/setupMode.js'); res.json(getSetupMode()) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/setup/mode', auth, async (req, res) => {
+  try {
+    const { setSetupMode } = await import('../state/setupMode.js')
+    const patch = {}
+    if (typeof req.body?.linkedMode === 'boolean') patch.linkedMode = req.body.linkedMode
+    if (req.body?.musicDevice) patch.musicDevice = String(req.body.musicDevice)
+    if (req.body?.micDevice)   patch.micDevice   = String(req.body.micDevice)
+    const next = setSetupMode(patch)
+    console.log(`[setup] mode → ${next.linkedMode ? 'LINKED' : 'isolated'} (music=${next.musicDevice}, mic=${next.micDevice})`)
+    res.json(next)
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Setup wizard: readiness, profile, password import ─────────────────────────
+// The onboarding surface — no CLI needed. junior-hud (or the phone app) renders these.
+app.get('/setup/ready', auth, async (_req, res) => {
+  try { const { readiness } = await import('../health/readiness.js'); res.json(await readiness()) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.get('/setup/profile', auth, async (_req, res) => {
+  try { const { getProfile } = await import('../profile.js'); res.json(getProfile()) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/setup/profile', auth, async (req, res) => {
+  try { const { setProfile } = await import('../profile.js'); res.json(setProfile(req.body || {})) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+// Import a Chrome/Safari passwords CSV → encrypted Keychain (the "every login instant" onboarding).
+app.post('/setup/import-passwords', auth, async (req, res) => {
+  try {
+    const csv = String(req.body?.csv || '')
+    if (!csv.trim()) return res.status(400).json({ error: 'no csv' })
+    const { importPasswordCsv } = await import('../tools/keychain.js')
+    const n = await importPasswordCsv(csv)
+    res.json({ ok: true, imported: n })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Connectors (MCP) — one-click add/remove/toggle, Cowork-style ──────────────
+app.get('/connectors', auth, async (_req, res) => {
+  try { const { listConnectors } = await import('../mcp/connectorManager.js'); res.json(await listConnectors()) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/connectors/add', auth, async (req, res) => {
+  try { const { addConnector } = await import('../mcp/connectorManager.js'); res.json(await addConnector(req.body?.id, req.body?.values || {})) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/connectors/add-custom', auth, async (req, res) => {
+  try { const { addCustomConnector } = await import('../mcp/connectorManager.js'); res.json(await addCustomConnector(req.body || {})) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/connectors/remove', auth, async (req, res) => {
+  try { const { removeConnector } = await import('../mcp/connectorManager.js'); res.json(await removeConnector(req.body?.name)) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/connectors/toggle', auth, async (req, res) => {
+  try { const { toggleConnector } = await import('../mcp/connectorManager.js'); res.json(await toggleConnector(req.body?.name, !!req.body?.enabled)) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/connectors/reconnect', auth, async (_req, res) => {
+  try { const { reconnect } = await import('../mcp/connectorManager.js'); res.json(await reconnect()) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Draft approve / discard ───────────────────────────────────────────────────
+// ── Transcribe voice to text ──────────────────────────────────────────────────
+app.post('/transcribe', auth, upload.single('audio'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No audio file' })
+  // Latency trace (see /command) — STT is a prime suspect in the voice hot-path.
+  {
+    const _t0 = Date.now()
+    const _json = res.json.bind(res)
+    res.json = (body) => {
+      try {
+        fss.appendFileSync(path.join(JUNIOR_DIR, 'latency_log.jsonl'), JSON.stringify({
+          ts: new Date().toISOString(), kind: 'transcribe', ms: Date.now() - _t0,
+          bytes: req.file?.size ?? 0, model: body?.model ?? null,
+        }) + '\n')
+      } catch {}
+      return _json(body)
+    }
+  }
+  try {
+    fss.mkdirSync(AUDIO_DIR, { recursive: true })
+    const { transcribeAudio } = await import('../tools/audio.js')
+    let text = (await transcribeAudio(req.file.path)).trim()
+    // Entity snapping — canonical artist/song spellings in the transcript itself.
+    try {
+      const { snapEntities } = await import('../features/media/musicVocab.js')
+      text = snapEntities(text)
+    } catch {}
+    // model tells the phone WHICH whisper answered: "personal" = the fine-tune trained on
+    // Manvir's voice (Mac-first rung uses it); "stock" = small.en (phone should prefer Groq).
+    const personal = fss.existsSync(path.join(JUNIOR_DIR, 'models', 'junior-whisper-ct2'))
+    res.json({ text, model: personal ? 'personal' : 'stock' })
+  } catch (e) {
+    // Clean up temp file on error
+    try { fss.unlinkSync(req.file.path) } catch {}
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// ── Voice conversation — SSE streaming ─────────────────────────────────────────
+// JuniorPhone POSTs audio → Mac transcribes → streams reply sentences as SSE events.
+// Events: {type:'transcript',text} | {type:'sentence',text} | {type:'done',reply} | {type:'error',message}
+// Phone speaks each sentence as it arrives via AVSpeechSynthesizer — first word at ~1.5s.
+app.post('/voice', auth, upload.single('audio'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No audio file' })
+  const t0      = Date.now()
+  const inPath  = req.file.path
+  const wavPath = inPath + '.wav'
+
+  // Set SSE headers before any async work so the phone enters streaming mode immediately.
+  res.setHeader('Content-Type', 'text/event-stream')
+  res.setHeader('Cache-Control', 'no-cache')
+  res.setHeader('X-Accel-Buffering', 'no')  // disable nginx/cloudflare buffering
+  res.flushHeaders()
+
+  const sse = (obj) => { try { res.write(`data: ${JSON.stringify(obj)}\n\n`) } catch {} }
+
+  try {
+    fss.mkdirSync(AUDIO_DIR, { recursive: true })
+
+    const { execSync } = await import('child_process')
+    execSync(`ffmpeg -y -i "${inPath}" -ar 16000 -ac 1 "${wavPath}"`, {
+      timeout: 15000, stdio: 'pipe',
+    })
+    try { fss.unlinkSync(inPath) } catch {}
+    const t1 = Date.now()
+    console.log(`[voice] upload+ffmpeg: ${t1 - t0}ms`)
+
+    const { transcribeAudio } = await import('../tools/audio.js')
+    const transcript = (await transcribeAudio(wavPath)).trim()
+    const t2 = Date.now()
+    console.log(`[voice] transcribe: ${t2 - t1}ms | "${transcript.slice(0, 70)}"`)
+
+    if (!transcript || transcript.startsWith('ERROR:')) {
+      sse({ type: 'done', reply: '', transcript: '' })
+      res.end()
+      return
+    }
+
+    // Wake gate: /voice is always-voice, so drop ambient captures. captureMode/source come from
+    // the multipart body; default 'auto' rejects only broadcast-like noise (non-breaking for PTT).
+    const { gateVoiceInput, modeFromSource } = await import('../voice/wakeGate.js')
+    const { isConversationOpen } = await import('../voice/conversationWindow.js')
+    const vgate = gateVoiceInput(transcript, {
+      mode: req.body?.captureMode || modeFromSource(req.body?.source),
+      conversationOpen: isConversationOpen(),
+    })
+    if (!vgate.accept) {
+      console.log(`[voice] ignored (${vgate.reason}): "${transcript.slice(0, 60)}"`)
+      // Ambient memory (opt-in): the X's raw-audio path hears the room — keep rejected
+      // non-command speech as searchable recall when the switch is on.
+      try {
+        const { appendAmbient } = await import('../observer/ambientMemory.js')
+        appendAmbient({ device: req.body?.source || 'voice', text: transcript })
+      } catch {}
+      sse({ type: 'done', reply: '', transcript: '', ignored: true, reason: vgate.reason })
+      res.end()
+      return
+    }
+    let gatedTranscript = vgate.transcript
+    // Entity snapping — canonical artist/song spellings before routing (see /command).
+    try {
+      const { snapEntities } = await import('../features/media/musicVocab.js')
+      gatedTranscript = snapEntities(gatedTranscript)
+    } catch {}
+
+    // Send transcript immediately so the phone can display "You said: ..." before reply starts.
+    sse({ type: 'transcript', text: gatedTranscript })
+    appendChat('user', `[voice] ${gatedTranscript}`)
+
+    // Hands-free task engine: if this is a real "go research/plan/buy/decide" task (or the spoken
+    // answer to one already in flight), hand it to the task runner — it works in the background and
+    // SPEAKS the verdict via deliver(). We just reply with a short ack here so the call returns fast.
+    try {
+      const { handleVoiceUtterance } = await import('../agent/voiceTaskRouter.js')
+      const routed = await handleVoiceUtterance(gatedTranscript)
+      if (routed.handled) {
+        sse({ type: 'sentence', text: routed.reply })
+        appendChat('assistant', routed.reply)
+        sse({ type: 'done', reply: routed.reply })
+        res.end()
+        return
+      }
+    } catch (e) { console.warn('[voice] task router error:', e.message) }
+
+    // Sentence-boundary streaming: emit each sentence as it completes.
+    // Flush on [.!?] followed by whitespace (more text coming); flush remainder at stream end.
+    let sentBuf = ''
+    const flushSentences = () => {
+      const re = /(.+?[.!?])\s+/g
+      let m, lastIdx = 0
+      while ((m = re.exec(sentBuf)) !== null) {
+        const s = m[1].trim()
+        if (s) sse({ type: 'sentence', text: s })
+        lastIdx = m.index + m[0].length
+      }
+      sentBuf = sentBuf.slice(lastIdx)
+    }
+    const onStream = (token) => {
+      sentBuf += token
+      if (/[.!?]\s/.test(sentBuf)) flushSentences()
+    }
+
+    const agentLoop = await getAgentLoop()
+    const responses  = []
+    const sourceDevice = req.body?.sourceDevice || 'iphone_x'
+    console.log(`[voice] sourceDevice: ${sourceDevice}`)
+    const reply = await agentLoop(gatedTranscript, 'app', {
+      send:         (m) => { responses.push(String(m)); return Promise.resolve() },
+      signal:       AbortSignal.timeout(60000),
+      isVoice:      true,
+      sourceDevice,
+      onStream,
+    })
+
+    // Flush any partial sentence left in the buffer (e.g. no trailing punctuation).
+    const tail = sentBuf.trim()
+    if (tail) sse({ type: 'sentence', text: tail })
+
+    const finalReply = reply || responses.join('\n') || '✓'
+    const t3 = Date.now()
+    console.log(`[voice] agentLoop: ${t3 - t2}ms | total: ${t3 - t0}ms`)
+    appendChat('assistant', finalReply)
+    sse({ type: 'done', reply: finalReply })
+    res.end()
+  } catch (e) {
+    try { fss.unlinkSync(inPath)  } catch {}
+    try { fss.unlinkSync(wavPath) } catch {}
+    console.error('[voice] error:', e.message)
+    sse({ type: 'error', message: e.message })
+    res.end()
+  }
+})
+
+// LLM refinement — rewrites body based on instruction and saves back
+app.post('/drafts/:id/refine', auth, async (req, res) => {
+  const { prompt } = req.body
+  if (!prompt) return res.status(400).json({ error: 'prompt required' })
+  const tracker = JSON.parse(await fs.readFile(JOB_TRACKER_PATH, 'utf-8').catch(() => '[]'))
+  const entry = tracker.find(e => e.id === req.params.id)
+  if (!entry) return res.status(404).json({ error: 'Not found' })
+
+  try {
+    const config = JSON.parse(await fs.readFile(JOB_CONFIG_PATH, 'utf-8').catch(() => '{}'))
+    const applicant = config.applicant || {}
+    const name     = applicant.name     || 'Manvir Singh'
+    const phone    = applicant.phone    && !/555|fake|placeholder/i.test(applicant.phone) ? applicant.phone : null
+    const github   = applicant.github   ? (applicant.github.startsWith('http') ? applicant.github : 'https://' + applicant.github) : null
+    const linkedin = applicant.linkedin ? (applicant.linkedin.startsWith('http') ? applicant.linkedin : 'https://' + applicant.linkedin) : null
+    const linkLine = [github && `GitHub: ${github}`, linkedin && `LinkedIn: ${linkedin}`].filter(Boolean).join('  |  ')
+    const signatureBlock = [name, phone, linkLine].filter(Boolean).join('\n')
+
+    // Strip the existing sign-off from the body so LLM only sees/edits the prose
+    const bodyWithoutSignoff = (entry.body || '')
+      .replace(/\n*Best,[\s\S]*$/, '')
+      .replace(/\n*Regards,[\s\S]*$/, '')
+      .trim()
+
+    const { callLLM } = await import('../agent/callLLM.js')
+    const result = await callLLM([
+      {
+        role: 'system',
+        content: `You rewrite cold outreach emails based on user instructions.
+- Output the FULL revised email body including greeting and sign-off
+- Use ONLY facts present in the current email — never invent phone numbers or personal details
+- The sign-off must end exactly with:\nBest,\n${signatureBlock}`,
+      },
+      {
+        role: 'user',
+        content: `Current email:
+${entry.body || bodyWithoutSignoff}
+
+Instruction: ${prompt}
+
+Rewrite it. Keep the sign-off exactly as: Best,\n${signatureBlock}`,
+      },
+    ], null, process.env.ANTHROPIC_API_KEY ? 'claude-haiku-4-5-20251001' : MODELS.GEMMA, 0.7)
+
+    const revised = result?.content?.trim() ?? ''
+    if (revised.length > 30) {
+      const { stripFluff } = await import('../jobDiscovery.js')
+      if (process.env.ANTHROPIC_API_KEY) {
+        // Claude writes the full email — use as-is, just strip remaining fluff
+        entry.body = stripFluff(revised)
+      } else {
+        // Local model — extract paragraphs and rebuild with real sign-off
+        const cleanParagraphs = stripFluff(revised
+          .replace(/^Hi\s+[^\n]+\n*/i, '')
+          .replace(/\n*(Best|Regards|Sincerely|Cheers),[\s\S]*$/i, '')
+          .trim())
+        entry.body = `Hi ${entry.company} team,\n\n${cleanParagraphs}\n\nBest,\n${signatureBlock}`
+      }
+      await fs.writeFile(JOB_TRACKER_PATH, JSON.stringify(tracker, null, 2))
+      return res.json({ ok: true, body: entry.body })
+    }
+    res.status(500).json({ error: 'LLM returned empty response' })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// Update draft body/subject
+app.patch('/drafts/:id', auth, async (req, res) => {
+  const tracker = JSON.parse(await fs.readFile(JOB_TRACKER_PATH, 'utf-8').catch(() => '[]'))
+  const entry = tracker.find(e => e.id === req.params.id)
+  if (!entry) return res.status(404).json({ error: 'Not found' })
+  if (req.body.body    !== undefined) entry.body    = req.body.body
+  if (req.body.subject !== undefined) entry.subject = req.body.subject
+  await fs.writeFile(JOB_TRACKER_PATH, JSON.stringify(tracker, null, 2))
+  res.json({ ok: true, entry })
+})
+
+// Per-draft custom attachments
+app.post('/drafts/:id/attachments', auth, attachUpload.single('file'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No file' })
+  const tracker = JSON.parse(await fs.readFile(JOB_TRACKER_PATH, 'utf-8').catch(() => '[]'))
+  const entry = tracker.find(e => e.id === req.params.id)
+  if (!entry) { await fs.unlink(req.file.path).catch(() => {}); return res.status(404).json({ error: 'Draft not found' }) }
+  // Store in per-draft dir
+  const draftDir = path.join(ATTACHMENTS_DIR, 'drafts', req.params.id)
+  await fs.mkdir(draftDir, { recursive: true })
+  const origName = req.file.originalname || req.file.filename
+  const dest = path.join(draftDir, origName)
+  await fs.rename(req.file.path, dest)
+  const stat = await fs.stat(dest)
+  if (!entry.customAttachments) entry.customAttachments = []
+  if (!entry.customAttachments.find(a => a.name === origName)) {
+    entry.customAttachments.push({ name: origName, path: dest, size: stat.size })
+  }
+  await fs.writeFile(JOB_TRACKER_PATH, JSON.stringify(tracker, null, 2))
+  res.json({ name: origName, size: stat.size, addedAt: stat.birthtime.toISOString() })
+})
+
+app.delete('/drafts/:id/attachments/:name', auth, async (req, res) => {
+  const tracker = JSON.parse(await fs.readFile(JOB_TRACKER_PATH, 'utf-8').catch(() => '[]'))
+  const entry = tracker.find(e => e.id === req.params.id)
+  if (!entry) return res.status(404).json({ error: 'Draft not found' })
+  const name = path.basename(req.params.name)
+  const filePath = path.join(ATTACHMENTS_DIR, 'drafts', req.params.id, name)
+  await fs.unlink(filePath).catch(() => {})
+  entry.customAttachments = (entry.customAttachments || []).filter(a => a.name !== name)
+  await fs.writeFile(JOB_TRACKER_PATH, JSON.stringify(tracker, null, 2))
+  res.json({ ok: true })
+})
+
+// Global attachment file management
+app.get('/jobs/attachments', auth, async (req, res) => {
+  await fs.mkdir(ATTACHMENTS_DIR, { recursive: true })
+  const files = await fs.readdir(ATTACHMENTS_DIR).catch(() => [])
+  const infos = await Promise.all(files.map(async name => {
+    const stat = await fs.stat(path.join(ATTACHMENTS_DIR, name)).catch(() => null)
+    return stat ? { name, size: stat.size, addedAt: stat.birthtime.toISOString() } : null
+  }))
+  res.json(infos.filter(Boolean))
+})
+
+app.post('/jobs/attachments', auth, attachUpload.single('file'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No file' })
+  await fs.mkdir(ATTACHMENTS_DIR, { recursive: true })
+  const origName = req.file.originalname || req.file.filename
+  const dest = path.join(ATTACHMENTS_DIR, origName)
+  await fs.rename(req.file.path, dest)
+  const stat = await fs.stat(dest)
+  res.json({ name: origName, size: stat.size, addedAt: stat.birthtime.toISOString() })
+})
+
+app.delete('/jobs/attachments/:name', auth, async (req, res) => {
+  const target = path.join(ATTACHMENTS_DIR, path.basename(req.params.name))
+  await fs.unlink(target).catch(() => {})
+  res.json({ ok: true })
+})
+
+app.post('/approve/:id', auth, async (req, res) => {
+  const tracker = JSON.parse(await fs.readFile(JOB_TRACKER_PATH, 'utf-8').catch(() => '[]'))
+  const entry = tracker.find(e => e.id === req.params.id)
+  if (!entry) return res.status(404).json({ error: 'Entry not found' })
+  entry.status = 'approved'
+  entry.approvedAt = new Date().toISOString()
+  // Merge global attachments + per-draft custom attachments
+  const globalFiles = await fs.readdir(ATTACHMENTS_DIR).catch(() => [])
+  const globalPaths = globalFiles
+    .filter(f => !f.startsWith('.'))  // skip hidden/system files
+    .map(f => path.join(ATTACHMENTS_DIR, f))
+  const customPaths = (entry.customAttachments || []).map(a => a.path).filter(Boolean)
+  entry.attachmentPaths = [...new Set([...globalPaths, ...customPaths])]
+  await fs.writeFile(JOB_TRACKER_PATH, JSON.stringify(tracker, null, 2))
+  // Actually send the email if to address is known
+  if (entry.to && entry.body) {
+    try {
+      const { sendEmail } = await import('../tools/email.js')
+      await sendEmail({
+        to: entry.to,
+        subject: entry.subject || `Application — ${entry.role} at ${entry.company}`,
+        body: entry.body,
+        attachmentPaths: entry.attachmentPaths,
+      })
+      entry.status = 'sent'
+      entry.sentAt = new Date().toISOString()
+      await fs.writeFile(JOB_TRACKER_PATH, JSON.stringify(tracker, null, 2))
+    } catch (e) {
+      console.warn('[approve] email send failed:', e.message)
+    }
+  }
+  res.json({ status: entry.status, entry })
+})
+
+app.post('/discard/:id', auth, async (req, res) => {
+  const tracker = JSON.parse(await fs.readFile(JOB_TRACKER_PATH, 'utf-8').catch(() => '[]'))
+  const entry = tracker.find(e => e.id === req.params.id)
+  if (!entry) return res.status(404).json({ error: 'Entry not found' })
+  entry.status = 'discarded'
+  await fs.writeFile(JOB_TRACKER_PATH, JSON.stringify(tracker, null, 2))
+  res.json({ status: 'discarded' })
+})
+
+app.post('/tracker/:id/status', auth, async (req, res) => {
+  const { status } = req.body
+  const trackerPath = FILES.OUTREACH_TRACKER
+  const tracker = JSON.parse(await fs.readFile(trackerPath, 'utf-8').catch(() => '[]'))
+  const entry = tracker.find(e => e.id === req.params.id)
+  if (!entry) return res.status(404).json({ error: 'Not found' })
+  entry.status = status
+  if (status === 'sent') entry.sentAt = new Date().toISOString()
+  await fs.writeFile(trackerPath, JSON.stringify(tracker, null, 2))
+  res.json({ ok: true })
+})
+
+// ── SSE client registry (for device-aware TTS routing) ───────────────────────
+const sseClients = new Set()
+
+export function isPhoneConnected() { return sseClients.size > 0 }
+
+// Push a Junior REPLY to the phone's lock screen when the app ISN'T foreground.
+// Manvir's rule: foreground (SSE connected) → app shows it, no push; background/closed
+// (no SSE) → push so nothing is missed. Only for phone/voice-sourced commands — a
+// command typed on the Mac shouldn't buzz the phone.
+async function maybePushReply(reply, { source, sourceDevice } = {}) {
+  try {
+    const txt = String(reply || '').trim()
+    if (txt.length < 2) return
+    if (sseClients.size > 0) return                    // app foreground → already shown in-app
+    const fromPhone = /^iphone/i.test(String(sourceDevice || '')) || source === 'voice' || source === 'phone'
+    if (!fromPhone) return                             // Mac-typed command → don't push to phone
+    const { sendApnsPush, isApnsConfigured } = await import('../tools/apnsPush.js')
+    if (isApnsConfigured()) await sendApnsPush({ title: 'Junior', body: txt.slice(0, 240), data: { kind: 'reply' } })
+  } catch {}
+}
+
+export function sendToPhone(event, payload) {
+  if (sseClients.size === 0) return false
+  const line = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`
+  for (const res of sseClients) { try { res.write(line) } catch {} }
+  return true
+}
+
+// Broadcast a plain data: JSON line to all SSE clients (Mac app + iPhone)
+export function broadcastSSE(payload) {
+  if (sseClients.size === 0) return
+  const line = `data: ${JSON.stringify(payload)}\n\n`
+  for (const res of sseClients) { try { res.write(line) } catch {} }
+}
+
+// ── SSE stream — real-time state push ────────────────────────────────────────
+app.get('/stream', auth, async (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream')
+  res.setHeader('Cache-Control', 'no-cache')
+  res.setHeader('Connection', 'keep-alive')
+  res.setHeader('X-Accel-Buffering', 'no')
+  res.flushHeaders()
+  sseClients.add(res)
+
+  // Forward proactive messages (with buttons) to this SSE client
+  const { chatBus } = await import('../dashboard/chatStore.js')
+  const onChatMsg = (entry) => {
+    try { res.write(`event: message\ndata: ${JSON.stringify({ type: 'message', message: entry })}\n\n`) } catch {}
+  }
+  chatBus.on('message', onChatMsg)
+
+  const read = () => Promise.all([
+    fs.readFile(FILES.CURRENT_STATE,    'utf-8').then(JSON.parse).catch(() => ({})),
+    fs.readFile(FILES.CURRENT_ACTIVITY, 'utf-8').then(JSON.parse).catch(() => ({})),
+    fs.readFile(FILES.HEALTH_SUMMARY,   'utf-8').then(JSON.parse).catch(() => ({})),
+    fs.readFile(FILES.SCREEN_CONTEXT,   'utf-8').then(JSON.parse).catch(() => ({})),
+    fs.readFile(FILES.FEED_READ,        'utf-8').then(raw => {
+      // Count unread by loading mobile_chat.jsonl inline
+      return fs.readFile(FILES.MOBILE_CHAT, 'utf-8').catch(() => '').then(chat => {
+        const readIds = new Set(JSON.parse(raw))
+        return chat.trim().split('\n').filter(Boolean)
+          .map(l => { try { return JSON.parse(l) } catch { return null } })
+          .filter(m => m?.role === 'proactive' && !readIds.has(`p_${m.ts}`)).length
+      })
+    }).catch(() => 0),
+  ]).then(([state, activity, health, screen, unreadFeed]) => {
+    // Build live context chips
+    const chips = []
+    if (screen?.app && screen.app !== 'Junior') chips.push({ id: 'screen', label: 'SCREEN', value: screen.app, state: 'live' })
+    const liveHealth = activity?.context?.health
+    if (liveHealth?.writtenAt) {
+      const ageH = (Date.now() - new Date(liveHealth.writtenAt).getTime()) / 3600000
+      chips.push({ id: 'health', label: 'HEALTH', value: ageH > 24 ? `${Math.round(ageH/24)}d ago` : 'synced', state: ageH > 24 ? 'stale' : 'live' })
+    }
+    if (state.system?.batteryLevel != null) chips.push({ id: 'system', label: 'SYSTEM', value: `${Math.round(state.system.batteryLevel * 100)}%`, state: 'live' })
+    return { ...state, activity, healthSummary: health, screen, unreadFeed, context: chips }
+  })
+
+  let lastSig = ''
+  const push = async () => {
+    try {
+      const data = await read()
+      const sig = [
+        data.music?.title,
+        data.music?.playing,
+        data.activity?.now?.what,
+        data.activity?.now?.appName,
+        data.activity?.now?.sessionMinutes,
+        data.activity?.updatedAt,
+        data.weather?.temp_C,
+        data.system?.batteryLevel,
+        data.system?.charging,
+        data.screen?.app,
+        data.screen?.windowTitle,
+        data.activity?.today?.deepWorkMinutes,
+        data.unreadFeed,
+      ].join('|')
+      if (sig !== lastSig) {
+        lastSig = sig
+        res.write(`data: ${JSON.stringify(data)}\n\n`)
+      }
+    } catch {}
+  }
+
+  await push()
+  const timer    = setInterval(push, 2000)
+  // Heartbeat every 25s so client detects dead connection after sleep
+  const heartbeat = setInterval(() => { try { res.write(': ping\n\n') } catch {} }, 25000)
+
+  // Ask iOS app for fresh sensor data on connect and every 5 minutes
+  const requestSensor = () => {
+    try { res.write(`event: request_sensor_data\ndata: {}\n\n`) } catch {}
+  }
+  requestSensor()
+  const sensorPoll = setInterval(requestSensor, 5 * 60 * 1000)
+
+  req.on('close', () => {
+    clearInterval(timer)
+    clearInterval(heartbeat)
+    clearInterval(sensorPoll)
+    chatBus.off('message', onChatMsg)
+    sseClients.delete(res)
+  })
+})
+
+// ── Proactive feed ────────────────────────────────────────────────────────────
+app.get('/feed', auth, async (req, res) => {
+  try {
+    const chatFile      = FILES.MOBILE_CHAT
+    const readFile      = FILES.FEED_READ
+    const dismissedFile = FILES.FEED_DISMISSED
+    const [raw, readRaw, dismissedRaw] = await Promise.all([
+      fs.readFile(chatFile, 'utf-8').catch(() => ''),
+      fs.readFile(readFile, 'utf-8').catch(() => '[]'),
+      fs.readFile(dismissedFile, 'utf-8').catch(() => '[]'),
+    ])
+    const readIds      = new Set(JSON.parse(readRaw))
+    const dismissedIds = new Set(JSON.parse(dismissedRaw))
+    const items = raw.trim().split('\n').filter(Boolean)
+      .map(l => { try { return JSON.parse(l) } catch { return null } })
+      .filter(m => m?.role === 'proactive')
+      .map(m => {
+        const content  = m.content || ''
+        const lower    = content.toLowerCase()
+        const cat      = (m.category || m.topic || '').toLowerCase()
+        const domain   = /email|mail|inbox|reply|draft/.test(lower) || cat === 'email'      ? 'EMAIL'
+          : /health|heart|hrv|sleep|step|calori|workout|bpm/.test(lower) || cat === 'health' ? 'HEALTH'
+          : /meeting|standup|schedule|calendar|event/.test(lower) || cat === 'calendar'      ? 'CALENDAR'
+          : /music|song|track|playlist|artist/.test(lower) || cat === 'music'                ? 'MUSIC'
+          : /focus|deep work|distract|productiv/.test(lower) || cat === 'focus'              ? 'FOCUS'
+          : 'GENERAL'
+        const icon = { EMAIL: 'envelope', HEALTH: 'heart', CALENDAR: 'calendar', MUSIC: 'music.note', FOCUS: 'brain.head.profile', GENERAL: 'bolt' }[domain]
+        const parts = content.split(/(?<=[.!?])\s+/)
+        const title = (parts[0] || content.slice(0, 100)).replace(/[.!?]+$/, '')
+        const body  = parts.slice(1).join(' ').trim()
+        const id    = `p_${m.ts}`
+        return { id, domain, icon, title, body, ts: m.ts, unread: !readIds.has(id), dismissed: dismissedIds.has(id) }
+      })
+      .filter(m => !m.dismissed)
+      .reverse()
+    res.json({ items })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/feed/dismiss', auth, async (req, res) => {
+  try {
+    const { ids } = req.body
+    if (!Array.isArray(ids)) return res.status(400).json({ error: 'ids array required' })
+    const dismissedFile = FILES.FEED_DISMISSED
+    const existing = new Set(JSON.parse(await fs.readFile(dismissedFile, 'utf-8').catch(() => '[]')))
+    ids.forEach(id => existing.add(id))
+    await fs.writeFile(dismissedFile, JSON.stringify([...existing]))
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/feed/read', auth, async (req, res) => {
+  try {
+    const { ids } = req.body
+    if (!Array.isArray(ids)) return res.status(400).json({ error: 'ids array required' })
+    const readFile = FILES.FEED_READ
+    const existing = new Set(JSON.parse(await fs.readFile(readFile, 'utf-8').catch(() => '[]')))
+    ids.forEach(id => existing.add(id))
+    await fs.writeFile(readFile, JSON.stringify([...existing]))
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Chat history ──────────────────────────────────────────────────────────────
+app.get('/chat', auth, async (req, res) => {
+  try {
+    const chatFile = FILES.MOBILE_CHAT
+    const raw = await fs.readFile(chatFile, 'utf-8').catch(() => '')
+    const messages = raw.trim().split('\n').filter(Boolean)
+      .map(l => { try { return JSON.parse(l) } catch { return null } })
+      .filter(Boolean)
+      .slice(-60)
+    res.json({ messages })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// Clear the DISPLAYED chat + the model's rolling context together. The Controls-panel "Clear
+// Chat" button used to send the English phrase "clear chat history", which only wiped
+// state.conversation — the chat tab (mobile_chat.jsonl) kept everything, so the button looked dead.
+app.delete('/chat', auth, async (req, res) => {
+  try {
+    await fs.writeFile(FILES.MOBILE_CHAT, '')
+    try {
+      const { loadState, saveState } = await import('../agent/state.js')
+      const st = loadState()
+      st.conversation = []
+      saveState(st)
+    } catch {}
+    res.json({ ok: true })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// ── Permissions & Preferences ─────────────────────────────────────────────────
+
+const DEFAULT_SCREEN = { mode: 'all', blocked: [], deepReadAll: true }
+const DEFAULT_PREFS  = {
+  proactive: { morningBriefing: true, preMeeting: true, healthNudge: true, musicContext: false, cooldownMinutes: 30 },
+  email:     { tone: 'casual', draftMode: 'confirm' },
+  music:     { appleMusic: true, spotify: true, youtubeMusic: true, logThresholdSeconds: 60 },
+  context:   { includeHealth: true, includeScreen: true, includeMusic: true, includeSystem: true },
+}
+
+app.get('/permissions', auth, async (req, res) => {
+  const [screen, prefs, modeRaw] = await Promise.all([
+    fs.readFile(FILES.READING_PERMS, 'utf-8').then(JSON.parse).catch(() => DEFAULT_SCREEN),
+    fs.readFile(FILES.PREFS,         'utf-8').then(JSON.parse).catch(() => DEFAULT_PREFS),
+    fs.readFile(FILES.MODE,                'utf-8').then(JSON.parse).catch(() => ({ mode: 'active' })),
+  ])
+  // deep-merge prefs with defaults so new keys always present
+  const merged = {
+    proactive: { ...DEFAULT_PREFS.proactive, ...(prefs.proactive ?? {}) },
+    email:     { ...DEFAULT_PREFS.email,     ...(prefs.email     ?? {}) },
+    music:     { ...DEFAULT_PREFS.music,     ...(prefs.music     ?? {}) },
+    context:   { ...DEFAULT_PREFS.context,   ...(prefs.context   ?? {}) },
+  }
+  res.json({ screen: { ...DEFAULT_SCREEN, ...screen }, preferences: merged, mode: modeRaw.mode ?? 'active' })
+})
+
+app.post('/permissions', auth, async (req, res) => {
+  try {
+    const { screen, preferences, mode } = req.body
+    const writes = []
+    if (screen) {
+      writes.push(fs.writeFile(
+        FILES.READING_PERMS,
+        JSON.stringify({ ...DEFAULT_SCREEN, ...screen, updatedAt: new Date().toISOString() }, null, 2)
+      ))
+    }
+    if (preferences) {
+      const existing = await fs.readFile(FILES.PREFS, 'utf-8').then(JSON.parse).catch(() => DEFAULT_PREFS)
+      const merged = {
+        proactive: { ...DEFAULT_PREFS.proactive, ...(existing.proactive ?? {}), ...(preferences.proactive ?? {}) },
+        email:     { ...DEFAULT_PREFS.email,     ...(existing.email     ?? {}), ...(preferences.email     ?? {}) },
+        music:     { ...DEFAULT_PREFS.music,     ...(existing.music     ?? {}), ...(preferences.music     ?? {}) },
+        context:   { ...DEFAULT_PREFS.context,   ...(existing.context   ?? {}), ...(preferences.context   ?? {}) },
+      }
+      writes.push(fs.writeFile(FILES.PREFS, JSON.stringify({ ...merged, updatedAt: new Date().toISOString() }, null, 2)))
+    }
+    if (mode) {
+      const VALID_MODES = ['active', 'passive', 'private', 'silent']
+      const safeMode = VALID_MODES.includes(mode) ? mode : 'active'
+      writes.push(fs.writeFile(
+        FILES.MODE,
+        JSON.stringify({ mode: safeMode, since: new Date().toISOString(), reason: 'app-controls' }, null, 2)
+      ))
+    }
+    await Promise.all(writes)
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Notification queue ────────────────────────────────────────────────────────
+
+const NOTIFY_FILE = FILES.NOTIFICATION_QUEUE
+
+app.get('/notifications', auth, async (req, res) => {
+  const since = req.query.since ? parseInt(req.query.since) : 0
+  const raw = await fs.readFile(NOTIFY_FILE, 'utf-8').catch(() => '[]')
+  let all; try { all = JSON.parse(raw) } catch { all = [] }
+  const pending = all.filter(n => !n.delivered && new Date(n.ts).getTime() > since)
+  res.json({ notifications: pending })
+})
+
+app.post('/notifications/delivered', auth, async (req, res) => {
+  const { ids } = req.body
+  const raw = await fs.readFile(NOTIFY_FILE, 'utf-8').catch(() => '[]')
+  let all; try { all = JSON.parse(raw) } catch { all = [] }
+  ids.forEach(id => { const n = all.find(n => n.id === id); if (n) n.delivered = true })
+  await fs.writeFile(NOTIFY_FILE, JSON.stringify(all.slice(-200), null, 2))
+  res.json({ ok: true })
+})
+
+// ── Device command queue ──────────────────────────────────────────────────────
+// Phone polls GET /device/commands?deviceId=phone — returns undelivered commands
+// and atomically marks them delivered so the same command isn't returned twice.
+
+const DEVICE_CMDS_FILE = FILES.DEVICE_COMMANDS
+
+// Devices self-report presence → Junior delivers to where Manvir actually IS (not guessed from an
+// SSE connection the keep-alive holds open). Daemon (jailbroken X) posts lock + frontmost app;
+// phones post on foreground/interaction. Body: { deviceId, locked, foregroundApp, lastInteractionMs }
+app.post('/device/presence', auth, async (req, res) => {
+  try {
+    const b = req.body || {}
+    const { reportPresence } = await import('../observer/devicePresence.js')
+    reportPresence(b.deviceId || b.sourceDevice, { locked: b.locked, foregroundApp: b.foregroundApp, lastInteractionMs: b.lastInteractionMs })
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Peer-link status telemetry — each phone reports whether its DIRECT links (LAN/MC/relay) actually
+// connected, so we can see from the Mac why peer music falls back. Logged + persisted per device.
+app.post('/device/peerstatus', auth, async (req, res) => {
+  try {
+    const s = req.body || {}
+    console.log(`[peerstatus] ${s.deviceId}(${s.role}) LAN:${s.local?.connected}["${s.local?.status}"] MC:${s.peer?.connected}["${s.peer?.status}"] relay:${s.relay?.connected}`)
+    const file = path.join(JUNIOR_HOME, 'peer_status.json')
+    let all = {}; try { all = JSON.parse(await fs.readFile(file, 'utf-8')) } catch {}
+    all[s.deviceId] = { ...s, receivedAt: new Date().toISOString() }
+    await fs.writeFile(file, JSON.stringify(all, null, 2))
+  } catch (e) { console.error('[peerstatus] error:', e.message) }
+  res.json({ ok: true })
+})
+
+app.get('/device/commands', auth, async (req, res) => {
+  const { deviceId } = req.query
+  if (!deviceId) return res.status(400).json({ error: 'deviceId required' })
+  const raw = await fs.readFile(DEVICE_CMDS_FILE, 'utf-8').catch(() => '[]')
+  let all; try { all = JSON.parse(raw) } catch { all = [] }
+  const pending = all.filter(c => c.deviceId === deviceId && !c.delivered)
+  pending.forEach(c => { const entry = all.find(e => e.id === c.id); if (entry) entry.delivered = true })
+  await fs.writeFile(DEVICE_CMDS_FILE, JSON.stringify(all.slice(-500), null, 2))
+  res.json({ commands: pending })
+})
+
+app.post('/device/commands/ack', auth, async (req, res) => {
+  const { deviceId, commandId, result } = req.body
+  console.log(`[device/ack] ${deviceId} / ${commandId}: ${result}`)
+  res.json({ ok: true })
+
+  // Phone couldn't find the requested song — notify user via Telegram
+  if (typeof result === 'string' && result.startsWith('not_found:')) {
+    const songName = result.slice('not_found:'.length)
+    const { sendTelegramMessage } = await import('../telegram.js')
+    sendTelegramMessage(`🎵 Can't play "${songName}" — it's not in your library. Playing your favorites instead.`).catch(() => {})
+  }
+})
+
+// ── Phone music reporting ─────────────────────────────────────────────────────
+
+// POST /music/played — phone reports a finished/skipped/partial track play.
+// Feeds the SAME song_registry.json as the Mac nowplaying watcher via logPlayEvent.
+app.post('/music/played', auth, async (req, res) => {
+  try {
+    const { title, artist, duration, listenedMs, startElapsed, deviceId,
+            mood, lane, query, timeOfDay, dayType, position } = req.body || {}
+    if (!title || !artist) return res.status(400).json({ error: 'title and artist required' })
+    const { logPlayEvent } = await import('../observer/events.js')
+    const track = {
+      title,
+      artist,
+      duration:     Number(duration)     || 0,
+      listenedMs:   Number(listenedMs)   || 0,
+      startElapsed: Number(startElapsed) || 0,
+      source:       'apple_music',
+      // rich per-command context (so Junior reasons over WHY/when, not just what)
+      context: { mood: mood ?? null, lane: lane ?? null, query: query ?? null,
+                 timeOfDay: timeOfDay ?? null, dayType: dayType ?? null,
+                 position: position ?? null, deviceId: deviceId ?? null },
+    }
+    logPlayEvent(track)
+    const listenedSeconds = Math.round(track.listenedMs / 1000)
+    const completionPct   = track.duration > 0 ? Math.round((listenedSeconds / track.duration) * 100) : 0
+    const action = completionPct >= 80 ? 'completed' : listenedSeconds >= 30 ? 'partial' : 'skipped'
+    console.log(`[music/played] ${deviceId ?? 'phone'}: "${title}" — ${action} (${listenedSeconds}s / ${Math.round(track.duration)}s, ${completionPct}%)`)
+    res.json({ ok: true, action })
+  } catch (err) {
+    console.error('[music/played] error:', err.message)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// POST /music/played/batch — phone flushes offline-buffered playback events.
+// Dedupes on event.id so a re-flush of the same outbox never double-counts plays.
+// Returns ackedIds = every id received (ingested OR already known); phone removes those from outbox.
+app.post('/music/played/batch', auth, async (req, res) => {
+  try {
+    const events = req.body?.events
+    if (!Array.isArray(events) || events.length === 0)
+      return res.status(400).json({ error: 'events array required' })
+
+    const { logPlayEvent } = await import('../observer/events.js')
+    const { hasIngested, markIngested } = await import('../observer/playbackDedup.js')
+
+    let ingested = 0, skipped = 0
+    const ackedIds = []
+
+    for (const ev of events) {
+      if (!ev.id || !ev.title || !ev.artist) continue
+      ackedIds.push(ev.id)   // always ack — even if skipped, phone must clear it
+      if (hasIngested(ev.id)) { skipped++; continue }
+      logPlayEvent({
+        title:        ev.title,
+        artist:       ev.artist,
+        duration:     Number(ev.duration)     || 0,
+        listenedMs:   Number(ev.listenedMs)   || 0,
+        startElapsed: Number(ev.startElapsed) || 0,
+        source:       'apple_music',
+        context: { mood: ev.mood ?? null, lane: ev.lane ?? null, query: ev.query ?? null,
+                   timeOfDay: ev.timeOfDay ?? null, dayType: ev.dayType ?? null,
+                   position: ev.position ?? null, deviceId: ev.deviceId ?? null },
+      })
+      markIngested(ev.id)
+      ingested++
+    }
+
+    console.log(`[music/batch] ingested=${ingested} skipped=${skipped} total=${events.length}`)
+    res.json({ ok: true, ingested, skipped, ackedIds })
+  } catch (err) {
+    console.error('[music/batch] error:', err.message)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// POST /music/nowplaying — phone reports current track + playing state.
+// Writes via updateMusic (same function nowplayingWatcher uses) so Junior's
+// live state reflects both Mac and phone playback, tagged by deviceId.
+app.post('/music/nowplaying', auth, async (req, res) => {
+  try {
+    const { title, artist, playing, deviceId, since, timestamp } = req.body || {}
+    const { updateMusic } = await import('../state/currentState.js')
+    updateMusic({
+      title:     title  || null,
+      artist:    artist || null,
+      playing:   !!playing,
+      source:    `apple_music:${deviceId ?? 'phone'}`,
+      updatedAt: timestamp || new Date().toISOString(),
+    })
+    console.log(`[music/nowplaying] ${deviceId ?? 'phone'}: ${playing ? '▶' : '⏸'} ${title ? `"${title}" — ${artist}` : '(nothing)'}`)
+    res.json({ ok: true })
+  } catch (err) {
+    console.error('[music/nowplaying] error:', err.message)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// GET /music/profile — serve current music profile to phone (rebuild if >1h stale)
+app.get('/music/profile', auth, async (req, res) => {
+  try {
+    const { buildMusicProfile } = await import('../music/profileBuilder.js')
+    let profile = null
+    // Rebuild if stale (>1h) or missing
+    try {
+      const existing = JSON.parse(fss.readFileSync(FILES.MUSIC_PROFILE, 'utf8'))
+      const ageMs = Date.now() - new Date(existing.generatedAt).getTime()
+      if (ageMs < 60 * 60 * 1000) profile = existing
+    } catch {}
+    if (!profile) profile = buildMusicProfile()
+    if (!profile) return res.status(404).json({ error: 'not enough data' })
+    res.json(profile)
+  } catch (err) {
+    console.error('[music/profile] error:', err.message)
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── Activity Timeline ─────────────────────────────────────────────────────────
+
+const SYSTEM_APPS = new Set(['loginwindow', 'finder', 'dock', 'notificationcenter', 'controlcenter',
+  'systempreferences', 'systemsettings', 'spotlight', 'screensaver', 'macs fan control',
+  'stats', 'istatmenus', 'bartender', 'alfred', 'raycast', 'launchpad'])
+
+function classifyApp(app, bundleId = '') {
+  const b = bundleId.toLowerCase()
+  const a = (app ?? '').toLowerCase()
+  if (SYSTEM_APPS.has(a) || b.includes('loginwindow') || b.includes('finder') || b.includes('notificationcenter')) return 'system'
+  if (b.includes('vscode') || b.includes('xcode') || a === 'code' || a === 'xcode' || b.includes('intellij') || b.includes('android')) return 'coding'
+  if (b.includes('terminal') || b.includes('iterm') || a === 'terminal' || a === 'iterm2') return 'terminal'
+  if (b.includes('chrome') || b.includes('safari') || b.includes('firefox') || b.includes('arc')) return 'browsing'
+  if (b.includes('telegram') || b.includes('whatsapp') || b.includes('messages') || b.includes('slack') || b.includes('discord')) return 'messaging'
+  if (b.includes('mail') || b.includes('outlook') || b.includes('spark') || a === 'mail') return 'email'
+  if (b.includes('spotify') || b.includes('music') || a === 'music' || a === 'spotify') return 'music'
+  if (b.includes('zoom') || b.includes('facetime') || b.includes('meet') || b.includes('teams')) return 'meeting'
+  if (b.includes('figma') || b.includes('sketch') || b.includes('canva')) return 'design'
+  if (b.includes('notion') || b.includes('obsidian') || b.includes('notes') || b.includes('word') || b.includes('pages')) return 'writing'
+  if (b.includes('junior') || a === 'junior') return 'junior'
+  return 'other'
+}
+
+app.get('/timeline', auth, async (req, res) => {
+  try {
+    const todayStart = new Date(); todayStart.setHours(0,0,0,0)
+    const cutoff = todayStart.getTime()
+
+    // Read focus events
+    const focusRaw = await fs.readFile(FILES.FOCUS_EVENTS, 'utf-8').catch(() => '')
+    const focusEvents = focusRaw.trim().split('\n').filter(Boolean)
+      .map(l => { try { return JSON.parse(l) } catch { return null } })
+      .filter(e => e && new Date(e.ts).getTime() >= cutoff && e.event === 'focus_change')
+      .sort((a, b) => new Date(a.ts) - new Date(b.ts))
+
+    // Build sessions: group consecutive same-app events, gap > 5min = new session
+    const sessions = []
+    let cur = null
+    for (let i = 0; i < focusEvents.length; i++) {
+      const e  = focusEvents[i]
+      const ts = new Date(e.ts).getTime()
+      const nextTs = focusEvents[i+1] ? new Date(focusEvents[i+1].ts).getTime() : Date.now()
+      if (!cur || cur.app !== e.app || (ts - cur.lastTs) > 5 * 60000) {
+        if (cur) { cur.endTs = new Date(cur.lastTs + Math.min(nextTs - cur.lastTs, 5*60000)).toISOString() }
+        cur = { app: e.app, bundleId: e.bundleId ?? '', startTs: e.ts, lastTs: ts, category: classifyApp(e.app, e.bundleId) }
+        sessions.push(cur)
+      } else {
+        cur.lastTs = ts
+      }
+    }
+    if (cur) cur.endTs = new Date(Math.min(cur.lastTs + 60000, Date.now())).toISOString()
+
+    // Collapse adjacent same-app sessions separated by <2min
+    const merged = []
+    for (const s of sessions) {
+      const prev = merged[merged.length - 1]
+      if (prev && prev.app === s.app && (new Date(s.startTs) - new Date(prev.endTs)) < 2*60000) {
+        prev.endTs = s.endTs
+        prev.lastTs = s.lastTs
+      } else {
+        merged.push({ ...s })
+      }
+    }
+
+    // Add duration
+    const result = merged
+      .map(s => ({
+        app: s.app,
+        bundleId: s.bundleId,
+        category: s.category,
+        startTs: s.startTs,
+        endTs: s.endTs,
+        durationSeconds: Math.round((new Date(s.endTs) - new Date(s.startTs)) / 1000),
+      }))
+      .filter(s => s.durationSeconds >= 30 && s.category !== 'system')
+
+    // Music overlay from nowplaying
+    const npRaw = await fs.readFile(FILES.NOWPLAYING_EVENTS, 'utf-8').catch(() => '')
+    const music = npRaw.trim().split('\n').filter(Boolean)
+      .map(l => { try { return JSON.parse(l) } catch { return null } })
+      .filter(e => e && new Date(e.ts).getTime() >= cutoff && e.isPlaying && e.title)
+      .slice(-50)
+      .map(e => ({ title: e.title, artist: e.artist, ts: e.ts, source: e.source ?? 'apple_music' }))
+
+    // Category totals for today
+    const totals = {}
+    for (const s of result) {
+      totals[s.category] = (totals[s.category] ?? 0) + s.durationSeconds
+    }
+
+    res.json({ sessions: result, music: music.slice(-20), totals })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Memory browser ────────────────────────────────────────────────────────────
+
+app.get('/memory-browser', auth, async (req, res) => {
+  try {
+    const files = await fs.readdir(MEMORY_DIR).catch(() => [])
+    const memories = {}
+    for (const f of files.filter(f => f.endsWith('.json'))) {
+      const key = f.replace('.json', '')
+      try {
+        memories[key] = JSON.parse(await fs.readFile(path.join(MEMORY_DIR, f), 'utf-8'))
+      } catch {}
+    }
+    // Synthesized READ-ONLY view of what Junior has LEARNED by observing (behavioral model +
+    // habit trends). This data was always being computed but lived outside the facts dir, so the
+    // Memory tab never showed it — which read as "Junior isn't learning". Not editable via PUT
+    // (not a facts file), and that's correct: it's derived, re-learned every few hours.
+    try {
+      const bm = JSON.parse(await fs.readFile(path.join(JUNIOR_DIR, 'memory', 'behavioral_model.json'), 'utf-8'))
+      const learned = {}
+      if (bm.currentPhase)             learned.current_phase = { value: bm.currentPhase, source: 'observed' }
+      if (bm.sleep?.typicalWakeTime)   learned.typical_wake_time  = { value: bm.sleep.typicalWakeTime, source: 'observed' }
+      if (bm.sleep?.typicalSleepTime)  learned.typical_sleep_time = { value: bm.sleep.typicalSleepTime, source: 'observed' }
+      if (bm.work?.typicalStartTime)   learned.work_pattern = {
+        value: `starts ~${bm.work.typicalStartTime}, ends ~${bm.work.typicalEndTime || '?'}, avg session ${bm.work.avgSessionLengthMinutes || '?'} min`,
+        peak_focus_hours: (bm.work.peakFocusHours || []).map(h => `${h}:00`).join(', '),
+        productive_apps: (bm.work.productiveApps || []).join(', '),
+        source: 'observed',
+      }
+      if (bm.health?.avgRestingHR)     learned.health_baseline = {
+        value: `resting HR ${bm.health.avgRestingHR} bpm, HRV ${bm.health.avgHRV} ms, ~${bm.health.avgDailySteps} steps/day`,
+        most_common_workout: bm.health.mostCommonWorkout || '',
+        source: 'observed',
+      }
+      if (bm.music?.topArtists?.length) learned.music_taste = {
+        value: bm.music.topArtists.slice(0, 5).join(', '),
+        by_time_of_day: `morning ${bm.music.morningGenre || '?'} · afternoon ${bm.music.afternoonGenre || '?'} · evening ${bm.music.eveningGenre || '?'}`,
+        source: 'observed',
+      }
+      if (bm.lastUpdated) learned.last_learned = { value: bm.lastUpdated.slice(0, 16).replace('T', ' '), source: 'learning pass (every 4h)' }
+      if (Object.keys(learned).length) memories.learned_behaviour = learned
+    } catch {}
+    try {
+      const ht = JSON.parse(await fs.readFile(path.join(JUNIOR_DIR, 'habit_trends.json'), 'utf-8'))
+      const trends = {}
+      for (const [name, m] of Object.entries(ht.metrics || {})) {
+        if (m?.avg7 == null) continue
+        const dir = m.trend > 5 ? '↑ rising' : m.trend < -5 ? '↓ falling' : '→ steady'
+        trends[name] = { value: `${dir} — 7-day avg ${m.avg7} vs 30-day ${m.avg30} (${m.trend > 0 ? '+' : ''}${m.trend}%)`, source: `observed over ${ht.daysAnalyzed} days` }
+      }
+      for (const r of (Array.isArray(ht.recommendations) ? ht.recommendations : []).slice(0, 3)) {
+        const txt = typeof r === 'string' ? r : (r?.action || r?.text || r?.recommendation || JSON.stringify(r))
+        trends[`tip_${Object.keys(trends).length}`] = { value: txt, source: `habit analysis${r?.area ? ` · ${r.area}` : ''}` }
+      }
+      if (Object.keys(trends).length) memories.habit_trends = trends
+    } catch {}
+    // Music profile — the full listening model (1200+ real play events) lived only in
+    // ~/.junior/music_profile.json where the Memory tab couldn't see it. Read-only, derived.
+    try {
+      const prof = JSON.parse(await fs.readFile(path.join(JUNIOR_DIR, 'music_profile.json'), 'utf-8'))
+      const music = {}
+      const top = Object.entries(prof.artistAffinity || {})
+        .filter(([, v]) => v.plays >= 3)
+        // plays-weighted, skip-discounted — raw score ranks a 5-play always-completed
+        // artist above a 58-play favourite, which reads wrong as "favourites"
+        .sort((a, b) => (b[1].plays * (1 - (b[1].skipRate || 0))) - (a[1].plays * (1 - (a[1].skipRate || 0))))
+        .slice(0, 8)
+      if (top.length) music.favourite_artists = {
+        value: top.map(([a, v]) => `${a} (${v.plays} plays${v.skipRate > 0.4 ? ', skips a lot' : ''})`).join(' · '),
+        source: 'observed listening',
+      }
+      const topSongs = (prof.topSongs || []).slice(0, 8)
+      if (topSongs.length) music.most_played_songs = {
+        value: topSongs.map(s => `${s.title} — ${s.artist} (${s.plays}×)`).join(' · '),
+        source: 'observed listening',
+      }
+      const sig = prof.moodSignals || {}
+      const domMood = obj => Object.entries(obj || {}).filter(([k]) => k !== '_untagged')
+        .sort((a, b) => b[1] - a[1])[0]?.[0]
+      const byTime = ['morning', 'afternoon', 'evening', 'night']
+        .map(t => sig[t] ? `${t}: ${domMood(sig[t]) || '?'}` : null).filter(Boolean).join(' · ')
+      if (byTime) music.mood_by_time_of_day = { value: byTime, source: 'observed listening' }
+      if (prof.avgSongsPerDay) music.listening_volume = {
+        value: `~${prof.avgSongsPerDay} songs/day, peak hour ${prof.peakListeningHour}:00`,
+        source: 'observed listening',
+      }
+      const skipped = (prof.recentSkips || []).slice(0, 6).map(k => k.split('::')[0]).join(' · ')
+      if (skipped) music.recently_skipped = { value: skipped, source: 'last 7 days' }
+      if (prof.dataQuality) music.data_basis = {
+        value: `${prof.dataQuality.totalEvents} plays across ${prof.dataQuality.artistsCovered} artists (${prof.dataQuality.dateRange})`,
+        source: 'music_profile.json',
+      }
+      if (Object.keys(music).length) memories.music_profile = music
+    } catch {}
+    // Lifestyle — the day ledger: what he did today (+ trends once enough days accumulate).
+    try {
+      const { readDayLedger, todayIST, ledgerTrends, buildDayLedger } = await import('../observer/dayLedger.js')
+      const today = readDayLedger(todayIST()) || buildDayLedger()
+      const y = new Date(Date.now() - 86400000).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+      const yest = readDayLedger(y)
+      const life = {}
+      if (today?.summaryText) life.today = { value: today.summaryText, source: 'day ledger (live)' }
+      if (yest?.summaryText) life.yesterday = { value: yest.summaryText, source: 'day ledger' }
+      const t = ledgerTrends()
+      if (t.comparable) {
+        const { renderTrendStory } = await import('../observer/dayLedger.js')
+        const story = renderTrendStory(t)
+        if (story) life.week_vs_last_week = { value: story, source: `day ledgers (${t.daysTracked} days)` }
+      } else if (t.daysTracked) {
+        life.trends = { value: `collecting — ${t.daysTracked} day(s) of ledgers so far, need ~10 for week-vs-week`, source: 'day ledger' }
+      }
+      if (Object.keys(life).length) memories.lifestyle = life
+    } catch {}
+    // Watching — shows/videos from the watch watcher (Netflix/YouTube/Prime sessions on the Mac).
+    try {
+      const lines = (await fs.readFile(path.join(JUNIOR_DIR, 'watch_history.jsonl'), 'utf-8'))
+        .trim().split('\n').map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+      if (lines.length) {
+        const watch = {}
+        const byTitle = {}
+        let totalMin = 0
+        for (const w of lines) {
+          totalMin += w.minutes || 0
+          if (w.title) {
+            const t = byTitle[w.title] ||= { minutes: 0, platform: w.platform, last: '' }
+            t.minutes += w.minutes || 0
+            if ((w.endedAt || '') > t.last) t.last = w.endedAt || ''
+          }
+        }
+        const topWatched = Object.entries(byTitle).sort((a, b) => b[1].minutes - a[1].minutes).slice(0, 8)
+        if (topWatched.length) watch.recently_watched = {
+          value: topWatched.map(([t, v]) => `${t} (${v.platform}, ${Math.round(v.minutes)} min)`).join(' · '),
+          source: 'observed on Mac',
+        }
+        watch.watch_time = {
+          value: `${Math.round(totalMin / 60)}h tracked across ${lines.length} sessions`,
+          source: 'watch_history.jsonl',
+        }
+        memories.watching = watch
+      }
+    } catch {}
+    res.json(memories)
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Controls — the master switchboard (same registry the chat gate flips) ──────
+// GET → registry + current values (the app renders these as toggles);
+// POST {key, value} → flip a switch. Chat commands and app buttons stay in sync
+// because both go through src/config/controls.js.
+app.get('/controls', auth, async (req, res) => {
+  try {
+    const { REGISTRY, getControl, excludedChats, newsExcludeWords } = await import('../config/controls.js')
+    res.json({
+      controls: REGISTRY.map(r => ({ key: r.key, desc: r.desc, value: getControl(r.key) })),
+      excludedChats: excludedChats(),
+      newsExcludeWords: newsExcludeWords(),
+    })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/controls', auth, async (req, res) => {
+  try {
+    const { key, value } = req.body || {}
+    const { REGISTRY, setControl, getControl } = await import('../config/controls.js')
+    if (!REGISTRY.find(r => r.key === key)) return res.status(400).json({ error: 'unknown control' })
+    setControl(key, !!value)
+    res.json({ key, value: getControl(key) })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.put('/memory-browser/:key', auth, async (req, res) => {
+  try {
+    const key = req.params.key.replace(/[^a-z0-9_-]/gi, '')
+    if (!key) return res.status(400).json({ error: 'Invalid key' })
+    const fpath = path.join(MEMORY_DIR, `${key}.json`)
+    // Only allow overwriting existing files
+    const files = await fs.readdir(MEMORY_DIR).catch(() => [])
+    if (!files.includes(`${key}.json`)) return res.status(403).json({ error: 'Cannot create new memory files via API' })
+    await fs.writeFile(fpath, JSON.stringify(req.body, null, 2))
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.delete('/memory-browser/:key/:field', auth, async (req, res) => {
+  try {
+    const key   = req.params.key.replace(/[^a-z0-9_-]/gi, '')
+    const field = req.params.field
+    const fpath = path.join(MEMORY_DIR, `${key}.json`)
+    const data  = JSON.parse(await fs.readFile(fpath, 'utf-8'))
+    delete data[field]
+    await fs.writeFile(fpath, JSON.stringify(data, null, 2))
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.put('/memory-browser/:key/:field', auth, async (req, res) => {
+  const { key, field } = req.params
+  const { value, subField } = req.body
+  const filePath = path.join(MEMORY_DIR, `${key}.json`)
+  try {
+    const data = JSON.parse(await fs.readFile(filePath, 'utf-8').catch(() => '{}'))
+    const existing = data[field]
+    if (subField) {
+      if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+        data[field] = { ...existing, [subField]: value, last_updated: new Date().toISOString().slice(0,19).replace('T',' ') }
+      }
+    } else {
+      // Always replace the field directly with whatever the user typed
+      data[field] = value
+    }
+    await fs.writeFile(filePath, JSON.stringify(data, null, 2))
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Profile (synthesised view of how Junior sees the user) ────────────────────
+
+app.get('/profile', auth, async (req, res) => {
+  try {
+    const readJson = async (filePath) => {
+      try { return JSON.parse(await fs.readFile(filePath, 'utf-8')) } catch { return {} }
+    }
+    const [personal, people, preferences, behaviour, schedule, goals, behavModel, healthSummary] = await Promise.all([
+      readJson(path.join(MEMORY_DIR, 'personal.json')),
+      readJson(path.join(MEMORY_DIR, 'people.json')),
+      readJson(path.join(MEMORY_DIR, 'preferences.json')),
+      readJson(path.join(MEMORY_DIR, 'behaviour.json')),
+      readJson(path.join(MEMORY_DIR, 'schedule.json')),
+      readJson(path.join(MEMORY_DIR, 'goals.json')),
+      readJson(FILES.BEHAVIORAL_MODEL),
+      readJson(FILES.HEALTH_SUMMARY),
+    ])
+
+    const extract = (obj, key) => {
+      const v = obj[key]
+      if (!v) return null
+      if (typeof v === 'string') return v
+      if (typeof v === 'object') {
+        const skip = new Set(['last_updated','source','confidence','updatedAt','ttl_days','expires_at'])
+        const vals = Object.entries(v).filter(([k]) => !skip.has(k)).map(([, val]) => val)
+        return vals.length === 1 ? String(vals[0]) : (v.value ?? v.city ?? v.field_of_study ?? String(vals[0]) ?? null)
+      }
+      return null
+    }
+
+    // Identity
+    const identity = {
+      location:    extract(personal, 'location') || null,
+      education:   extract(personal, 'education') || null,
+      employer:    extract(personal, 'employer') || null,
+    }
+
+    // Work patterns from behavioral model
+    const w = behavModel?.work || {}
+    const work = {
+      peakHours:       w.peakFocusHours?.length ? w.peakFocusHours : null,
+      windowStart:     w.typicalStartTime || null,
+      windowEnd:       w.typicalEndTime || null,
+      avgSessionMins:  w.avgSessionLengthMinutes || null,
+      productiveApps:  w.productiveApps || [],
+      distractionNote: w.distractionPattern || null,
+      dataQuality:     behavModel?.dataQuality || null,
+    }
+
+    // Sleep
+    const s = behavModel?.sleep || {}
+    const slp = schedule?.sleep || {}
+    const sleep = {
+      note:      slp.note || null,
+      sleepTime: s.typicalSleepTime || slp.typical_sleep_time || null,
+      wakeTime:  s.typicalWakeTime || null,
+      avgHours:  s.avgDurationMinutes ? Math.round(s.avgDurationMinutes / 6) / 10 : null,
+    }
+
+    // Taste
+    const m = behavModel?.music || {}
+    const taste = {
+      food:       preferences.food?.value || null,
+      sport:      preferences.hobbies?.sports || null,
+      movies:     preferences.movie?.value || null,
+      musicGenre: preferences.music?.genre || null,
+      topArtists: m.topArtists?.slice(0, 5) || [],
+      moodByTime: {
+        morning:   m.morningGenre || null,
+        afternoon: m.afternoonGenre || null,
+        evening:   m.eveningGenre || null,
+        night:     m.nightGenre || null,
+      },
+      avgSongsPerDay: m.avgSongsPerDay || null,
+    }
+
+    // Health baseline — prefer behavioral_model, fall back to health_summary.json
+    const h  = behavModel?.health || {}
+    const hs = healthSummary || {}
+    const health = {
+      avgRestingHR:    h.avgRestingHR       || hs.allTimeAvgRestingHR || null,
+      avgHRV:          h.avgHRV             || hs.allTimeAvgHRV       || null,
+      avgSteps:        h.avgDailySteps      || hs.allTimeAvgSteps     || null,
+      mostCommonWorkout: h.mostCommonWorkout || hs.mostCommonWorkout   || null,
+      daysTracked:     h.totalDaysTracked   || hs.totalDays           || null,
+    }
+
+    // Goals
+    const goalsList = []
+    if (goals.career?.target_salary) goalsList.push({ label: 'Target salary', value: goals.career.target_salary })
+
+    // Skip meta keys when exposing raw fields
+    const SKIP_PERSON_KEYS = new Set(['source','confidence','first_seen','last_seen','last_updated',
+      'last_tone','platform','chat_sources','display_name','name','recent_topics',
+      'relationship_strength','tags','phone','reminders','pinned','notes_pad'])
+
+    // People — sorted by recency, with full raw field data
+    const peopleList = Object.entries(people)
+      .filter(([k]) => !k.startsWith('_'))
+      .map(([key, p]) => {
+        // Build raw fields: everything that isn't system metadata
+        const rawFields = {}
+        for (const [k, v] of Object.entries(p)) {
+          if (!SKIP_PERSON_KEYS.has(k)) rawFields[k] = v
+        }
+        return {
+          key,
+          name:               p.name || p.display_name || (key.charAt(0).toUpperCase() + key.slice(1).replace(/_/g, ' ')),
+          relation:           p.relation || (p.works_at ? `Works at ${p.works_at}` : null),
+          communicationStyle: p.communication_style || null,
+          howAddressed:       p.how_addressed || null,
+          note:               p.note || p.description || null,
+          context:            p.context || null,
+          commonTopics:       p.common_topics || [],
+          lastSeen:           p.last_seen || p.last_updated || null,
+          lastTone:           p.last_tone || null,
+          platform:           p.platform || p.chat_sources?.[0] || null,
+          lastTopic:          (p.recent_topics || []).filter(Boolean).slice(-1)[0]?.slice(0, 200) || null,
+          relationshipStrength: p.relationship_strength || null,
+          tags:               Array.isArray(p.tags) ? p.tags : (p.tags ? [p.tags] : []),
+          phone:              p.phone || null,
+          reminders:          Array.isArray(p.reminders) ? p.reminders : [],
+          pinned:             p.pinned === true,
+          notesPad:           Array.isArray(p.notes_pad) ? p.notes_pad : [],
+          rawFields,
+        }
+      })
+      // Pinned people first, then by recency
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+        return (b.lastSeen || '') > (a.lastSeen || '') ? 1 : -1
+      })
+
+    res.json({ identity, work, sleep, taste, health, goals: goalsList, people: peopleList })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Field path → {file, key, sub} for direct writes
+const PROFILE_FIELD_MAP = {
+  'identity.location':   { file: 'personal',     key: 'location',   sub: 'city' },
+  'identity.education':  { file: 'personal',     key: 'education',  sub: 'field_of_study' },
+  'identity.employer':   { file: 'personal',     key: 'employer',   sub: 'value' },
+  'sleep.note':          { file: 'schedule',     key: 'sleep',      sub: 'note' },
+  'sleep.sleepTime':     { file: 'schedule',     key: 'sleep',      sub: 'typical_sleep_time' },
+  'taste.food':          { file: 'preferences',  key: 'food',       sub: 'value' },
+  'taste.movies':        { file: 'preferences',  key: 'movie',      sub: 'value' },
+  'taste.musicGenre':    { file: 'preferences',  key: 'music',      sub: 'genre' },
+  'goals.targetSalary':  { file: 'goals',        key: 'career',     sub: 'target_salary' },
+}
+
+// ── Direct profile field edit (write straight to JSON, no LLM) ────────────────
+
+app.put('/profile/field', auth, async (req, res) => {
+  try {
+    const { path: fieldPath, value, personKey, personField } = req.body
+    if (!value && value !== '') return res.status(400).json({ error: 'value required' })
+
+    // People editing: section=people, key=personKey, field=personField
+    if (personKey && personField) {
+      const fpath = path.join(MEMORY_DIR, 'people.json')
+      const data = JSON.parse(await fs.readFile(fpath, 'utf-8').catch(() => '{}'))
+      if (!data[personKey]) return res.status(404).json({ error: 'Person not found' })
+      // tags field: store as array, accept comma-separated string or array
+      let coercedValue = value
+      if (personField === 'tags') {
+        coercedValue = typeof value === 'string'
+          ? value.split(',').map(t => t.trim()).filter(Boolean)
+          : (Array.isArray(value) ? value : [])
+      }
+      data[personKey] = { ...data[personKey], [personField]: coercedValue, last_updated: new Date().toISOString().slice(0,10) }
+      await fs.writeFile(fpath, JSON.stringify(data, null, 2))
+      return res.json({ ok: true })
+    }
+
+    const mapping = PROFILE_FIELD_MAP[fieldPath]
+    if (!mapping) return res.status(400).json({ error: `Unknown field path: ${fieldPath}` })
+    const fpath = path.join(MEMORY_DIR, `${mapping.file}.json`)
+    const data = JSON.parse(await fs.readFile(fpath, 'utf-8').catch(() => '{}'))
+    const existing = data[mapping.key] ?? {}
+    data[mapping.key] = typeof existing === 'object' && !Array.isArray(existing)
+      ? { ...existing, [mapping.sub]: value, last_updated: new Date().toISOString().slice(0,10) }
+      : value
+    await fs.writeFile(fpath, JSON.stringify(data, null, 2))
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Delete a profile field ─────────────────────────────────────────────────────
+
+app.delete('/profile/field', auth, async (req, res) => {
+  try {
+    const { path: fieldPath, personKey, personField } = req.body
+    if (personKey && personField) {
+      const fpath = path.join(MEMORY_DIR, 'people.json')
+      const data = JSON.parse(await fs.readFile(fpath, 'utf-8').catch(() => '{}'))
+      if (data[personKey]) {
+        delete data[personKey][personField]
+        await fs.writeFile(fpath, JSON.stringify(data, null, 2))
+      }
+      return res.json({ ok: true })
+    }
+    const mapping = PROFILE_FIELD_MAP[fieldPath]
+    if (!mapping) return res.status(400).json({ error: `Unknown field path: ${fieldPath}` })
+    const fpath = path.join(MEMORY_DIR, `${mapping.file}.json`)
+    const data = JSON.parse(await fs.readFile(fpath, 'utf-8').catch(() => '{}'))
+    const existing = data[mapping.key]
+    if (typeof existing === 'object' && existing?.[mapping.sub] !== undefined) {
+      delete data[mapping.key][mapping.sub]
+    } else {
+      delete data[mapping.key]
+    }
+    await fs.writeFile(fpath, JSON.stringify(data, null, 2))
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Person: delete entire entry ───────────────────────────────────────────────
+
+app.delete('/profile/person/:key', auth, async (req, res) => {
+  try {
+    const key   = req.params.key.replace(/[^a-z0-9_-]/gi, '')
+    const fpath = path.join(MEMORY_DIR, 'people.json')
+    const data  = JSON.parse(await fs.readFile(fpath, 'utf-8').catch(() => '{}'))
+    delete data[key]
+    await fs.writeFile(fpath, JSON.stringify(data, null, 2))
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Person: LLM-extract fields from natural language ──────────────────────────
+
+app.post('/profile/person/:key/llm', auth, async (req, res) => {
+  try {
+    const key  = req.params.key.replace(/[^a-z0-9_-]/gi, '')
+    const { text } = req.body
+    if (!text?.trim()) return res.status(400).json({ error: 'text required' })
+
+    const { callLLM } = await import('../agent/callLLM.js')
+    const fpath = path.join(MEMORY_DIR, 'people.json')
+    const data  = JSON.parse(await fs.readFile(fpath, 'utf-8').catch(() => '{}'))
+    const current = data[key] ?? {}
+
+    // Strip system keys before sending to LLM
+    const systemKeys = new Set(['source','confidence','first_seen','last_seen','last_updated','last_tone','platform','chat_sources','recent_topics','name','display_name'])
+    const visibleCurrent = Object.fromEntries(Object.entries(current).filter(([k]) => !systemKeys.has(k)))
+
+    const prompt = `Extract structured facts about a person from the user's description. Return ONLY valid JSON — no explanation, no markdown.
+
+Current known data:
+${JSON.stringify(visibleCurrent, null, 2)}
+
+User says: "${text.trim()}"
+
+Rules:
+- Use snake_case keys (e.g. works_at, lives_in, relation, context, note, communication_style, how_addressed, common_topics, phone, education, upcoming_plans, nickname, personality, last_interaction)
+- relationship_strength: one of "close_friend", "acquaintance", "family", "colleague" — infer from what the user says
+- tags: array of short labels like ["college", "work", "family", "gym"] — infer from context
+- phone: phone number string if mentioned
+- reminders: array of strings like ["Follow up about job offer", "Check if trip is booked"] — only if user explicitly asks to be reminded
+- common_topics and tags must be arrays of strings
+- Merge with existing data — only include fields that were mentioned or clarified
+- If the user corrects an existing field, update it
+- Return ONLY the fields to add/update as a flat JSON object`
+
+    const resp = await callLLM([{ role: 'user', content: prompt }], null, MODELS.GEMMA, 0.2)
+    const raw = (resp.content || '').replace(/```json|```/g, '').trim()
+    const start = raw.indexOf('{'), end = raw.lastIndexOf('}')
+    if (start === -1 || end === -1) return res.status(422).json({ error: 'LLM returned no JSON' })
+    const extracted = JSON.parse(raw.slice(start, end + 1))
+
+    data[key] = { ...current, ...extracted, last_updated: new Date().toISOString().slice(0, 10) }
+    await fs.writeFile(fpath, JSON.stringify(data, null, 2))
+    res.json({ ok: true, fields: extracted })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Person reminders ──────────────────────────────────────────────────────────
+
+app.post('/profile/person/:key/reminder', auth, async (req, res) => {
+  try {
+    const key  = req.params.key.replace(/[^a-z0-9_-]/gi, '')
+    const { text } = req.body
+    if (!text?.trim()) return res.status(400).json({ error: 'text required' })
+    const fpath = path.join(MEMORY_DIR, 'people.json')
+    const data  = JSON.parse(await fs.readFile(fpath, 'utf-8').catch(() => '{}'))
+    if (!data[key]) return res.status(404).json({ error: 'Person not found' })
+    if (!Array.isArray(data[key].reminders)) data[key].reminders = []
+    data[key].reminders.push(text.trim())
+    await fs.writeFile(fpath, JSON.stringify(data, null, 2))
+    res.json({ ok: true, reminders: data[key].reminders })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.delete('/profile/person/:key/reminder/:idx', auth, async (req, res) => {
+  try {
+    const key = req.params.key.replace(/[^a-z0-9_-]/gi, '')
+    const idx = parseInt(req.params.idx, 10)
+    const fpath = path.join(MEMORY_DIR, 'people.json')
+    const data  = JSON.parse(await fs.readFile(fpath, 'utf-8').catch(() => '{}'))
+    if (!data[key]?.reminders?.[idx] === undefined) return res.status(404).json({ error: 'Not found' })
+    data[key].reminders.splice(idx, 1)
+    await fs.writeFile(fpath, JSON.stringify(data, null, 2))
+    res.json({ ok: true, reminders: data[key].reminders })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Person: create manually ───────────────────────────────────────────────────
+
+app.post('/profile/person', auth, async (req, res) => {
+  try {
+    const { name, relation, phone } = req.body
+    if (!name?.trim()) return res.status(400).json({ error: 'name required' })
+    const key = name.trim().toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').slice(0, 20)
+    const fpath = path.join(MEMORY_DIR, 'people.json')
+    const data  = JSON.parse(await fs.readFile(fpath, 'utf-8').catch(() => '{}'))
+    if (data[key]) return res.status(409).json({ error: `Key "${key}" already exists` })
+    data[key] = {
+      name: name.trim(),
+      source: 'manual',
+      first_seen: new Date().toISOString(),
+      last_updated: new Date().toISOString().slice(0, 10),
+      ...(relation ? { relation } : {}),
+      ...(phone    ? { phone }    : {}),
+    }
+    await fs.writeFile(fpath, JSON.stringify(data, null, 2))
+    res.json({ ok: true, key })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Person: merge two entries ─────────────────────────────────────────────────
+
+app.post('/profile/person/:key/merge/:otherKey', auth, async (req, res) => {
+  try {
+    const key      = req.params.key.replace(/[^a-z0-9_-]/gi, '')
+    const otherKey = req.params.otherKey.replace(/[^a-z0-9_-]/gi, '')
+    const fpath = path.join(MEMORY_DIR, 'people.json')
+    const data  = JSON.parse(await fs.readFile(fpath, 'utf-8').catch(() => '{}'))
+    if (!data[key] || !data[otherKey]) return res.status(404).json({ error: 'One or both persons not found' })
+    const primary   = data[key]
+    const secondary = data[otherKey]
+    // Merge: primary wins for scalar fields; arrays are concatenated and deduped
+    const merged = { ...secondary, ...primary }
+    for (const arrKey of ['recent_topics','tags','reminders','notes_pad','common_topics','chat_sources']) {
+      const a = Array.isArray(primary[arrKey])   ? primary[arrKey]   : []
+      const b = Array.isArray(secondary[arrKey]) ? secondary[arrKey] : []
+      const combined = [...a, ...b.filter(v => !a.includes(v))]
+      if (combined.length) merged[arrKey] = combined
+    }
+    merged.last_updated = new Date().toISOString().slice(0, 10)
+    data[key] = merged
+    delete data[otherKey]
+    await fs.writeFile(fpath, JSON.stringify(data, null, 2))
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Person: notes pad ─────────────────────────────────────────────────────────
+
+app.post('/profile/person/:key/note', auth, async (req, res) => {
+  try {
+    const key = req.params.key.replace(/[^a-z0-9_-]/gi, '')
+    const { text } = req.body
+    if (!text?.trim()) return res.status(400).json({ error: 'text required' })
+    const fpath = path.join(MEMORY_DIR, 'people.json')
+    const data  = JSON.parse(await fs.readFile(fpath, 'utf-8').catch(() => '{}'))
+    if (!data[key]) return res.status(404).json({ error: 'Person not found' })
+    if (!Array.isArray(data[key].notes_pad)) data[key].notes_pad = []
+    data[key].notes_pad.unshift({ text: text.trim(), date: new Date().toISOString().slice(0, 10) })
+    await fs.writeFile(fpath, JSON.stringify(data, null, 2))
+    res.json({ ok: true, notesPad: data[key].notes_pad })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.delete('/profile/person/:key/note/:idx', auth, async (req, res) => {
+  try {
+    const key = req.params.key.replace(/[^a-z0-9_-]/gi, '')
+    const idx = parseInt(req.params.idx, 10)
+    const fpath = path.join(MEMORY_DIR, 'people.json')
+    const data  = JSON.parse(await fs.readFile(fpath, 'utf-8').catch(() => '{}'))
+    if (!data[key]?.notes_pad) return res.status(404).json({ error: 'Not found' })
+    data[key].notes_pad.splice(idx, 1)
+    await fs.writeFile(fpath, JSON.stringify(data, null, 2))
+    res.json({ ok: true, notesPad: data[key].notes_pad })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Stats ─────────────────────────────────────────────────────────────────────
+
+app.get('/stats', auth, async (req, res) => {
+  try {
+    const todayStart = new Date(); todayStart.setHours(0,0,0,0)
+    const weekStart  = new Date(Date.now() - 7 * 86400000)
+    const cutoffToday = todayStart.getTime()
+    const cutoffWeek  = weekStart.getTime()
+
+    // Focus events for app usage today
+    const focusRaw = await fs.readFile(FILES.FOCUS_EVENTS, 'utf-8').catch(() => '')
+    const focusToday = focusRaw.trim().split('\n').filter(Boolean)
+      .map(l => { try { return JSON.parse(l) } catch { return null } })
+      .filter(e => e && new Date(e.ts).getTime() >= cutoffToday && e.event === 'focus_change')
+
+    // App usage minutes today
+    const appDuration = {}
+    for (let i = 0; i < focusToday.length; i++) {
+      const e = focusToday[i]
+      const next = focusToday[i+1]
+      const dur = next ? Math.min((new Date(next.ts) - new Date(e.ts)) / 60000, 5) : 1
+      appDuration[e.app] = (appDuration[e.app] ?? 0) + dur
+    }
+    const topApps = Object.entries(appDuration)
+      .filter(([app]) => !SYSTEM_APPS.has(app.toLowerCase()))
+      .sort((a,b) => b[1]-a[1]).slice(0,8).map(([app, mins]) => ({ app, mins: Math.round(mins) }))
+
+    // Category breakdown today
+    const catDuration = {}
+    for (const [app, mins] of Object.entries(appDuration)) {
+      const cat = classifyApp(app, focusToday.find(e => e.app === app)?.bundleId ?? '')
+      catDuration[cat] = (catDuration[cat] ?? 0) + mins
+    }
+
+    // Music: top artists today from nowplaying
+    const npRaw = await fs.readFile(FILES.NOWPLAYING_EVENTS, 'utf-8').catch(() => '')
+    const npToday = npRaw.trim().split('\n').filter(Boolean)
+      .map(l => { try { return JSON.parse(l) } catch { return null } })
+      .filter(e => e && new Date(e.ts).getTime() >= cutoffToday && e.title)
+    const artistCount = {}
+    for (const e of npToday) {
+      if (e.artist) artistCount[e.artist] = (artistCount[e.artist] ?? 0) + 1
+    }
+    const topArtists = Object.entries(artistCount).sort((a,b) => b[1]-a[1]).slice(0,5).map(([artist, plays]) => ({ artist, plays }))
+
+    // Activity summary
+    const activity = await fs.readFile(FILES.CURRENT_ACTIVITY, 'utf-8').then(JSON.parse).catch(() => ({}))
+    const health   = await fs.readFile(FILES.HEALTH_SUMMARY,   'utf-8').then(JSON.parse).catch(() => ({}))
+
+    res.json({
+      today: {
+        deepWorkMinutes: activity.today?.deepWorkMinutes ?? 0,
+        productivityScore: activity.today?.productivityScore ?? null,
+        topApps,
+        categories: catDuration,
+        trackCount: new Set(npToday.filter(e => e.isPlaying).map(e => `${e.title}__${e.artist}`)).size,
+        topArtists,
+      },
+      health: {
+        heartRate:      health.heartRate ?? null,
+        hrv:            health.hrv ?? null,
+        steps:          health.steps ?? null,
+        activeCalories: health.activeCalories ?? null,
+        writtenAt:      health.writtenAt ?? null,
+      }
+    })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── iPhone native app sensor push ────────────────────────────────────────────
+// POST /iphone/sensor — receives health + location + battery from native iOS app
+// Replaces the old Shortcuts+iCloud path. Writes to current_activity.json and
+// health_snapshot.json so icloudWatcher / stateSynthesizer pick it up immediately.
+
+app.post('/iphone/sensor', auth, async (req, res) => {
+  try {
+    const { health, location, battery, sampledAt } = req.body || {}
+    const deviceId   = req.body.device_id || req.body.device || req.body.sourceDevice || req.body.deviceId || 'iphone_unknown'
+    const deviceRole = req.body.role || 'unknown'
+    const heartbeat  = !!req.body.heartbeat
+    const now = new Date().toISOString()
+
+    // Read once, write once — avoid race condition on context.health vs context.iphone
+    let activity
+    try { activity = JSON.parse(await fs.readFile(FILES.CURRENT_ACTIVITY, 'utf-8')) } catch { activity = {} }
+    activity.context = activity.context ?? {}
+
+    if (health) {
+      // Per-field merge: only overwrite a field when the incoming value is non-null.
+      // Payload with only steps (Watch off) must not clobber stored HR/HRV from when Watch was worn.
+      // _fieldAt[field] = timestamp when that field last arrived non-null.
+      const HEALTH_FIELDS = ['heartRate', 'restingHR', 'hrv', 'steps', 'activeCalories', 'bloodOxygen']
+      const existing = activity.context.health ?? {}
+      const fieldAt  = { ...(existing._fieldAt ?? {}) }
+      const sampleTs = sampledAt ?? now
+      const snap     = { ...existing, writtenAt: sampleTs }
+
+      for (const field of HEALTH_FIELDS) {
+        const incoming = health[field]
+        if (incoming != null) {
+          snap[field] = incoming
+          // Prefer the real HealthKit endDate sent by iOS (field_at) over the push timestamp
+          fieldAt[field] = health[`${field}_at`] ?? sampleTs
+        }
+        // null/absent → keep existing[field] and existing fieldAt[field] unchanged
+      }
+      // Sleep data (non-quantity type — store as nested object)
+      if (health.sleep && typeof health.sleep === 'object') {
+        snap.sleep = health.sleep
+        fieldAt.sleep = health.sleep?.endTime ?? sampleTs
+      }
+      snap._fieldAt = fieldAt
+
+      activity.context.health = snap
+      // ATOMIC write (temp + rename): sensor posts arrive rapidly and concurrent fs.writeFile calls
+      // were interleaving → a shorter write left stale trailing bytes → corrupt JSON → the reasoner
+      // silently read {} and lost all health awareness. Rename is atomic, so a reader never sees a
+      // half-written or mixed file, and the last writer wins cleanly.
+      {
+        const dst = path.join(JUNIOR_HOME, 'health_snapshot.json')
+        const tmp = `${dst}.${process.pid}.tmp`
+        await fs.writeFile(tmp, JSON.stringify(snap, null, 2))
+        await fs.rename(tmp, dst)
+      }
+
+      // Unify: call updateHealth so current_state.json reflects live sensor data.
+      // Previously only the dead icloudWatcher path called this.
+      try {
+        const { updateHealth } = await import('../state/currentState.js')
+        updateHealth(snap)
+      } catch {}
+
+      // Aggregate into the DAILY history (health_history.json) that the Mac app + habit system read.
+      // Previously only the dead icloudWatcher wrote this, so the app showed "no health data" even
+      // while live pushes arrived. Upsert today's entry: latest HR/HRV/restingHR, max steps, sleep.
+      try {
+        const HH_FILE = path.join(JUNIOR_HOME, 'health_history.json')
+        let hist = {}
+        try { hist = JSON.parse(await fs.readFile(HH_FILE, 'utf-8')) } catch {}
+        const day = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+        const d = hist[day] ?? {}
+        if (snap.heartRate != null)     d.avgHR = snap.heartRate
+        if (snap.restingHR != null)     d.restingHR = snap.restingHR
+        if (snap.hrv != null)           d.hrv = snap.hrv
+        if (snap.steps != null)         d.steps = Math.max(d.steps ?? 0, snap.steps)   // steps accumulate over the day
+        if (snap.activeCalories != null) d.activeCalories = Math.max(d.activeCalories ?? 0, snap.activeCalories)
+        if (snap.bloodOxygen != null)   d.bloodOxygen = snap.bloodOxygen
+        if (snap.sleep && typeof snap.sleep === 'object') {
+          if (snap.sleep.asleepMinutes != null) d.sleepMinutes = snap.sleep.asleepMinutes
+          if (snap.sleep.startTime) d.sleepStart = snap.sleep.startTime
+          if (snap.sleep.endTime)   d.sleepEnd = snap.sleep.endTime
+        }
+        d.updatedAt = new Date().toISOString()
+        hist[day] = d
+        await fs.writeFile(HH_FILE, JSON.stringify(hist, null, 2))
+      } catch {}
+    }
+
+    // Device-keyed storage — supports multiple phones posting simultaneously.
+    // Backward-compat: activity.context.iphone stays as alias for iphone_x / first portable.
+    if (location || battery || heartbeat) {
+      const sampleTs = sampledAt ?? now
+      activity.context.devices = activity.context.devices ?? {}
+      const existing = activity.context.devices[deviceId] ?? {}
+      activity.context.devices[deviceId] = {
+        role: deviceRole,
+        location: location
+          ? { lat: location.lat, lon: location.lon, area: location.area ?? null,
+              district: location.district ?? null, available: true }
+          : (existing.location ?? null),
+        battery: battery
+          ? { level: battery.level, charging: battery.charging ?? false, lowPower: battery.lowPower ?? false }
+          : (existing.battery ?? null),
+        lastSeen: sampleTs,
+        lastHeartbeat: heartbeat ? sampleTs : (existing.lastHeartbeat ?? null),
+        online: true,
+      }
+
+      // Mark any device whose last heartbeat (or lastSeen) is >1800s old as offline
+      const nowMs = Date.now()
+      for (const [id, dev] of Object.entries(activity.context.devices)) {
+        if (id === deviceId) continue
+        const ref = dev.lastHeartbeat ?? dev.lastSeen
+        if (ref && (nowMs - new Date(ref).getTime()) > 1800000) {
+          activity.context.devices[id] = { ...dev, online: false }
+        }
+      }
+
+      // Keep legacy alias so existing readers (stateSynthesizer, systemPrompt) don't break
+      activity.context.iphone = activity.context.devices['iphone_x']
+        ?? Object.values(activity.context.devices).find(d => d.role === 'portable')
+        ?? null
+    }
+
+    activity.updatedAt = now
+    await fs.writeFile(FILES.CURRENT_ACTIVITY, JSON.stringify(activity, null, 2))
+
+    // Keep device registry in sync — stamps reachable=true and lastSeen each check-in.
+    upsertDevice(deviceId, { reachable: true, lastSeen: now })
+
+    // Propagate freshest device location → world_state.json top-level location block
+    if (location) {
+      try {
+        const { syncLocationFromDevices } = await import('../state/currentState.js')
+        syncLocationFromDevices()
+      } catch (e) { console.warn('[api] syncLocationFromDevices failed:', e.message) }
+    }
+
+    // Handle messages from X device (WhatsApp + iMessage via daemon)
+    const messages = req.body.messages
+    if (messages) {
+      const waMessages = (messages.whatsapp && messages.whatsapp.length > 0)
+        ? messages.whatsapp : null
+      const smsMessages = (messages.imessage && messages.imessage.length > 0)
+        ? messages.imessage : null
+
+      if (waMessages) {
+        console.log(`[api] X WhatsApp: ${waMessages.length} new messages`)
+        const waLines = waMessages.map(m => JSON.stringify({
+          source: 'whatsapp_x', ...m, receivedAt: now
+        })).join('\n')
+        fss.appendFileSync(path.join(JUNIOR_HOME, 'x_messages.jsonl'), waLines + '\n')
+      }
+
+      if (smsMessages) {
+        console.log(`[api] X iMessage: ${smsMessages.length} new messages`)
+        const smsLines = smsMessages.map(m => JSON.stringify({
+          source: 'imessage_x', ...m, receivedAt: now
+        })).join('\n')
+        fss.appendFileSync(path.join(JUNIOR_HOME, 'x_messages.jsonl'), smsLines + '\n')
+      }
+
+      if (waMessages || smsMessages) {
+        import('../messaging/index.js').then(({ runRealtimeReader }) => {
+          runRealtimeReader().catch(e => console.warn('[messageReader]', e.message))
+        })
+      }
+    }
+
+    // Append raw event for debugging / future ML
+    const entry = { type: 'sensor', health: health ?? null, location: location ?? null,
+      battery: battery ?? null, sampledAt: sampledAt ?? now, ts: now }
+    await fs.appendFile(path.join(JUNIOR_HOME, 'mobile_events.jsonl'), JSON.stringify(entry) + '\n')
+
+    console.log(`[api] POST /iphone/sensor [${deviceId}] — HR:${health?.heartRate ?? '?'} steps:${health?.steps ?? '?'} loc:${location?.area ?? '?'}${heartbeat ? ' heartbeat' : ''}`)
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── APNs token registration ───────────────────────────────────────────────────
+// POST /iphone/apns-token — iPhone app sends its push token on launch
+// Server stores it; proactiveEngine reads it to send push notifications.
+
+const APNS_TOKEN_FILE = path.join(JUNIOR_HOME, 'apns_token.json')
+
+app.post('/iphone/apns-token', auth, async (req, res) => {
+  const { token, env, deviceId } = req.body || {}
+  if (!token) return res.status(400).json({ error: 'token required' })
+  // Keep a list of ALL devices' tokens (multi-phone), de-duped by token. Top-level token/env stays
+  // pointed at the most recent registration for backward-compatible readers.
+  let data = {}
+  try { data = JSON.parse(await fs.readFile(APNS_TOKEN_FILE, 'utf-8')) } catch {}
+  const tokens = Array.isArray(data.tokens)
+    ? data.tokens
+    : (data.token ? [{ token: data.token, env: data.env, deviceId: data.deviceId, updatedAt: data.updatedAt }] : [])
+  const now = new Date().toISOString()
+  const existing = tokens.find(t => t.token === token)
+  if (existing) { existing.env = env ?? existing.env ?? 'production'; existing.deviceId = deviceId ?? existing.deviceId; existing.updatedAt = now }
+  else tokens.push({ token, env: env ?? 'production', deviceId: deviceId ?? null, updatedAt: now })
+  await fs.writeFile(APNS_TOKEN_FILE, JSON.stringify({ token, env: env ?? 'production', deviceId: deviceId ?? null, updatedAt: now, tokens }, null, 2))
+  console.log(`[api] APNs token registered (${env ?? 'production'}${deviceId ? ', ' + deviceId : ''}) — ${tokens.length} device(s) total`)
+  res.json({ ok: true, devices: tokens.length })
+})
+
+// GET /iphone/apns-token — internal use by proactiveEngine
+app.get('/iphone/apns-token', auth, async (req, res) => {
+  try { res.json(JSON.parse(await fs.readFile(APNS_TOKEN_FILE, 'utf-8'))) }
+  catch { res.status(404).json({ error: 'no token' }) }
+})
+
+// ── Health ────────────────────────────────────────────────────────────────────
+// Vocabulary for the phone's speech recognizers — Siri-style personalisation: Siri understands
+// "Punjab To Sohna by Dulla" because iOS injects the user's music library + contacts into its
+// recognizer. This gives Junior the same: his real artists, song titles and people, served to the
+// phone which feeds them into BOTH engines (Whisper prompt + SFSpeech contextualStrings).
+app.get('/voice/vocab', auth, async (req, res) => {
+  try {
+    const artists = [], songs = [], people = []
+    const addArtist = (a) => {
+      // Split collab credits ("Karan Aujla & Ikky") — recognizers want individual names.
+      for (const part of String(a).split(/\s*[&,]\s*|\s+(?:feat|ft)\.?\s+/i)) {
+        const name = part.trim()
+        if (name && name.length > 1 && !artists.includes(name)) artists.push(name)
+      }
+    }
+    const addSong = (t) => {
+      const title = String(t).replace(/\s*\(.*?\)\s*/g, ' ').replace(/\s+/g, ' ').trim()
+      if (title && title.length > 2 && !/^E\d+\b/i.test(title) && !songs.includes(title)) songs.push(title)
+    }
+    try {
+      const prof = JSON.parse(await fs.readFile(path.join(JUNIOR_DIR, 'music_profile.json'), 'utf-8'))
+      for (const a of Object.keys(prof.artistAffinity || {})) addArtist(a)
+      for (const s of prof.topSongs || []) { if (s?.title) addSong(s.title); if (s?.artist) addArtist(s.artist) }
+    } catch {}
+    try {
+      const reg = JSON.parse(await fs.readFile(path.join(JUNIOR_DIR, 'song_registry.json'), 'utf-8'))
+      const byPlays = (Array.isArray(reg) ? reg : [])
+        .filter(s => s?.song)
+        .sort((a, b) => (b.preference?.totalPlays || 0) - (a.preference?.totalPlays || 0))
+      for (const s of byPlays) {
+        addSong(s.song)
+        if (s.artist) addArtist(s.artist)
+        if (songs.length >= 150) break
+      }
+    } catch {}
+    try {
+      const ppl = JSON.parse(await fs.readFile(path.join(MEMORY_DIR, 'people.json'), 'utf-8'))
+      for (const p of Object.values(ppl)) {
+        const n = p?.name || p?.how_addressed
+        if (n && !people.includes(n)) people.push(n)
+      }
+    } catch {}
+    res.json({ artists: artists.slice(0, 120), songs: songs.slice(0, 150), people: people.slice(0, 40) })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Voice training data collection ───────────────────────────────────────────
+// The path to "train Junior on MY voice/accent/vocab": fine-tuning Whisper needs paired
+// (audio, correct text) samples. Two feeders:
+//   • scripted — the phone's Voice Training screen: he reads prompts we generate from HIS real
+//     vocab; the prompt text IS the ground truth (highest-quality data).
+//   • live — every normal voice command's clip + transcript, uploaded fire-and-forget.
+// Same corpus retrains the JuniorWake model (the "Junior" prompts) later.
+const SAMPLES_DIR = path.join(JUNIOR_DIR, 'voice_training')
+
+app.post('/voice/sample', auth, upload.single('audio'), async (req, res) => {
+  try { const { getControl } = await import('../config/controls.js'); if (!getControl('voice.sampleUpload')) return res.json({ ok: false, reason: 'disabled' }) } catch {}
+  try {
+    if (!req.file) return res.status(400).json({ error: 'no audio' })
+    await fs.mkdir(SAMPLES_DIR, { recursive: true })
+    const ts  = Date.now()
+    const wav = path.join(SAMPLES_DIR, `${ts}.wav`)
+    await fs.rename(req.file.path, wav)
+    const entry = {
+      ts,
+      file: `${ts}.wav`,
+      kind: String(req.body.kind || 'live'),            // scripted | live
+      prompt: String(req.body.prompt || ''),            // scripted ground-truth text (romanized)
+      gurmukhi: String(req.body.gurmukhi || ''),        // native-script twin (Punjabi pair set)
+      transcript: String(req.body.transcript || ''),    // what STT produced (live samples)
+      source: String(req.body.source || ''),            // mac | groq | onDevice
+      device: String(req.body.device || ''),
+    }
+    await fs.appendFile(path.join(SAMPLES_DIR, 'samples.jsonl'), JSON.stringify(entry) + '\n')
+    const count = (await fs.readFile(path.join(SAMPLES_DIR, 'samples.jsonl'), 'utf-8')).trim().split('\n').length
+    res.json({ ok: true, count })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Punjabi PAIR set (his idea, and the right one): proper Gurmukhi lines he reads natively +
+// exact romanization as the training label. Both scripts stored per clip — perfect ground
+// truth, no ad-hoc romanization guesses, no auto-label garbage. Romanization follows how HE
+// actually types (kal, mainu, vaje, laga de, kinni...).
+const PUNJABI_PAIRS = [
+  // ── music (his artists) ──
+  { g: 'ਜੂਨੀਅਰ, ਅਰਜਨ ਢਿੱਲੋਂ ਦਾ ਨਵਾਂ ਗਾਣਾ ਲਗਾ ਦੇ', r: 'Junior, Arjan Dhillon da navan gaana laga de' },
+  { g: 'ਸਿੱਧੂ ਮੂਸੇ ਵਾਲੇ ਦੇ ਪੁਰਾਣੇ ਗਾਣੇ ਚਲਾ', r: 'Sidhu Moose Wale de purane gaane chala' },
+  { g: 'ਜੂਨੀਅਰ, ਕਰਨ ਔਜਲੇ ਦਾ ਬੁਆਏਫ੍ਰੈਂਡ ਲਗਾ', r: 'Junior, Karan Aujle da Boyfriend laga' },
+  { g: 'ਅਮਰਿੰਦਰ ਗਿੱਲ ਦੇ ਰੋਮਾਂਟਿਕ ਗਾਣੇ ਲਗਾ ਦੇ', r: 'Amrinder Gill de romantic gaane laga de' },
+  { g: 'ਦੁੱਲਾ ਦਾ ਪੰਜਾਬ ਤੋਂ ਸੋਹਣਾ ਚਲਾ ਦੇ', r: 'Dulla da Punjab Toh Sohna chala de' },
+  { g: 'ਇਹ ਗਾਣਾ ਬੰਦ ਕਰ, ਅਗਲਾ ਲਗਾ', r: 'eh gaana band kar, agla laga' },
+  { g: 'ਪਿਛਲਾ ਗਾਣਾ ਦੁਬਾਰਾ ਲਗਾ ਦੇ ਯਾਰ', r: 'pichla gaana dubara laga de yaar' },
+  { g: 'ਆਵਾਜ਼ ਥੋੜ੍ਹੀ ਵਧਾ ਦੇ ਜੂਨੀਅਰ', r: 'awaaz thodi vadha de Junior' },
+  { g: 'ਆਵਾਜ਼ ਘਟਾ ਦੇ, ਬਹੁਤ ਉੱਚੀ ਆ', r: 'awaaz ghata de, bahut uchi aa' },
+  { g: 'ਕੋਈ ਵਧੀਆ ਜਿਹਾ ਗਾਣਾ ਲਗਾ ਅੱਜ ਦੇ ਮੂਡ ਦਾ', r: 'koi vadiya jeha gaana laga ajj de mood da' },
+  { g: 'ਦਿਲਜੀਤ ਦਾ ਕੋਈ ਪੁਰਾਣਾ ਗਾਣਾ ਸੁਣਾ', r: 'Diljit da koi purana gaana suna' },
+  { g: 'ਗਾਣਾ ਰੋਕ ਦੇ, ਫੋਨ ਆ ਰਿਹਾ', r: 'gaana rok de, phone aa reha' },
+  // ── reminders & time ──
+  { g: 'ਕੱਲ੍ਹ ਸਵੇਰੇ ਸੱਤ ਵਜੇ ਮੈਨੂੰ ਜਗਾ ਦੇਈਂ', r: 'kal savere satt vaje mainu jaga deen' },
+  { g: 'ਸਾਢੇ ਨੌਂ ਵਜੇ ਕਲਾਸ ਹੈ, ਯਾਦ ਕਰਵਾ ਦੇਈਂ', r: 'saade nau vaje class hai, yaad karva deen' },
+  { g: 'ਪੰਜ ਵਜੇ ਮੰਮੀ ਨੂੰ ਫੋਨ ਕਰਨਾ, ਭੁੱਲ ਨਾ ਜਾਵਾਂ', r: 'panj vaje mammi nu phone karna, bhull na javan' },
+  { g: 'ਦਸ ਮਿੰਟ ਦਾ ਟਾਈਮਰ ਲਗਾ ਦੇ', r: 'das mint da timer laga de' },
+  { g: 'ਪੌਣੇ ਚਾਰ ਵਜੇ ਮੀਟਿੰਗ ਹੈ ਮੇਰੀ', r: 'paune chaar vaje meeting hai meri' },
+  { g: 'ਸਵਾ ਛੇ ਵਜੇ ਜਿਮ ਜਾਣਾ ਯਾਦ ਕਰਵਾਈਂ', r: 'sava chhe vaje gym jaana yaad karvayin' },
+  { g: 'ਕਿੰਨੇ ਵੱਜੇ ਨੇ ਹੁਣ', r: 'kinne vajje ne hun' },
+  { g: 'ਅੱਜ ਕਿਹੜਾ ਦਿਨ ਹੈ', r: 'ajj kehda din hai' },
+  { g: 'ਐਤਵਾਰ ਨੂੰ ਪਿੰਡ ਜਾਣਾ, ਸ਼ਨੀਵਾਰ ਯਾਦ ਕਰਵਾ ਦੇਈਂ', r: 'aitvaar nu pind jaana, shanivaar yaad karva deen' },
+  // ── weather / battery / system ──
+  { g: 'ਅੱਜ ਮੌਸਮ ਕਿਹੋ ਜਿਹਾ ਰਹੇਗਾ', r: 'ajj mausam keho jeha rahega' },
+  { g: 'ਕੱਲ੍ਹ ਮੀਂਹ ਪਵੇਗਾ ਕਿ ਨਹੀਂ', r: 'kal meenh pavega ki nahin' },
+  { g: 'ਬੈਟਰੀ ਕਿੰਨੀ ਬਚੀ ਹੈ ਫੋਨ ਦੀ', r: 'battery kinni bachi hai phone di' },
+  { g: 'ਲੈਪਟਾਪ ਦੀ ਬੈਟਰੀ ਵੀ ਦੱਸ ਦੇ', r: 'laptop di battery vi dass de' },
+  { g: 'ਬ੍ਰਾਈਟਨੈੱਸ ਘਟਾ ਦੇ ਥੋੜ੍ਹੀ, ਅੱਖਾਂ ਦੁਖਦੀਆਂ', r: 'brightness ghata de thodi, akhaan dukhdiyan' },
+  { g: 'ਵਾਈਫਾਈ ਬੰਦ ਕਰ ਦੇ ਜੂਨੀਅਰ', r: 'wifi band kar de Junior' },
+  { g: 'ਡੂ ਨਾਟ ਡਿਸਟਰਬ ਲਗਾ ਦੇ ਰਾਤ ਨੌਂ ਵਜੇ ਤੱਕ', r: 'do not disturb laga de raat nau vaje tak' },
+  // ── messages & people ──
+  { g: 'ਹਰਮੰਦਰ ਭਾਜੀ ਨੂੰ ਮੈਸੇਜ ਕਰ ਕਿ ਮੈਂ ਲੇਟ ਆਵਾਂਗਾ', r: 'Harmander bhaji nu message kar ki main late aavanga' },
+  { g: 'ਮਨਜੋਤ ਨੂੰ ਪੁੱਛ ਕੱਲ੍ਹ ਫ੍ਰੀ ਹੈ ਕਿ ਨਹੀਂ', r: 'Manjot nu puchh kal free hai ki nahin' },
+  { g: 'ਕਰਮ ਨੂੰ ਵਟਸਐਪ ਕਰ ਦੇ ਕਿ ਕੰਮ ਹੋ ਗਿਆ', r: 'Karam nu WhatsApp kar de ki kamm ho gaya' },
+  { g: 'ਮੰਮੀ ਦਾ ਕੋਈ ਮੈਸੇਜ ਆਇਆ ਅੱਜ', r: 'mammi da koi message aaya ajj' },
+  { g: 'ਮੇਰੀ ਲੋਕੇਸ਼ਨ ਭੇਜ ਦੇ ਕਰਮ ਨੂੰ', r: 'meri location bhej de Karam nu' },
+  // ── health / day / questions ──
+  { g: 'ਅੱਜ ਮੈਂ ਕਿੰਨੇ ਕਦਮ ਤੁਰਿਆ', r: 'ajj main kinne kadam turya' },
+  { g: 'ਰਾਤ ਨੀਂਦ ਕਿਹੋ ਜਿਹੀ ਆਈ ਮੇਰੀ', r: 'raat neend keho jehi aayi meri' },
+  { g: 'ਮੇਰਾ ਹਾਰਟ ਰੇਟ ਕੀ ਚੱਲ ਰਿਹਾ ਹੁਣ', r: 'mera heart rate ki chall reha hun' },
+  { g: 'ਅੱਜ ਦਾ ਦਿਨ ਕਿਵੇਂ ਰਿਹਾ ਮੇਰਾ, ਦੱਸ ਜ਼ਰਾ', r: 'ajj da din kiven reha mera, dass zara' },
+  { g: 'ਇਸ ਹਫ਼ਤੇ ਮੈਂ ਕਿੰਨਾ ਕੰਮ ਕੀਤਾ', r: 'es hafte main kinna kamm keeta' },
+  { g: 'ਮੇਰਾ ਅਗਲਾ ਇਵੈਂਟ ਕਿਹੜਾ ਹੈ', r: 'mera agla event kehda hai' },
+  { g: 'ਅੱਜ ਦੀਆਂ ਖ਼ਬਰਾਂ ਦੱਸ, ਟੈੱਕ ਵਾਲੀਆਂ ਖ਼ਾਸ ਕਰਕੇ', r: 'ajj diyan khabran dass, tech waliyan khaas karke' },
+  // ── tasks / research / shopping ──
+  { g: 'ਬੰਗਲੌਰ ਵਿੱਚ ਏਆਈ ਇੰਜੀਨੀਅਰ ਦੀਆਂ ਨੌਕਰੀਆਂ ਲੱਭ', r: 'Bangalore vich AI engineer diyan naukriyan labh' },
+  { g: 'ਐਮਾਜ਼ੌਨ ਤੋਂ ਇੱਕ ਚਾਰਜਰ ਆਰਡਰ ਕਰਨਾ ਮੈਂ', r: 'Amazon ton ikk charger order karna main' },
+  { g: 'ਇਸ ਕੰਪਨੀ ਬਾਰੇ ਰਿਸਰਚ ਕਰਕੇ ਦੱਸ ਮੈਨੂੰ', r: 'es company bare research karke dass mainu' },
+  { g: 'ਕੋਈ ਵਧੀਆ ਵੈੱਜ ਰੈਸਟੋਰੈਂਟ ਲੱਭ ਨੇੜੇ ਜਿਹੇ', r: 'koi vadiya veg restaurant labh nede jehe' },
+  { g: 'ਬਿਟਕੌਇਨ ਦਾ ਰੇਟ ਕੀ ਚੱਲ ਰਿਹਾ ਅੱਜਕੱਲ੍ਹ', r: 'bitcoin da rate ki chall reha ajjkal' },
+  { g: 'ਡਾਲਰ ਦਾ ਰੇਟ ਦੱਸ ਰੁਪਏ ਵਿੱਚ', r: 'dollar da rate dass rupaye vich' },
+  // ── natural conversation ──
+  { g: 'ਯਾਰ ਅੱਜ ਥੱਕ ਗਿਆ ਮੈਂ ਬਹੁਤ', r: 'yaar ajj thakk gaya main bahut' },
+  { g: 'ਚੱਲ ਕੋਈ ਗੱਲ ਨਹੀਂ, ਕੱਲ੍ਹ ਦੇਖਾਂਗੇ', r: 'chal koi gall nahin, kal dekhange' },
+  { g: 'ਤੂੰ ਦੱਸ ਜੂਨੀਅਰ, ਕੀ ਕਰੀਏ ਹੁਣ', r: 'tu dass Junior, ki kariye hun' },
+  { g: 'ਇਹ ਕੰਮ ਨਹੀਂ ਹੋਇਆ ਹਾਲੇ, ਦੁਬਾਰਾ ਕਰ', r: 'eh kamm nahin hoya hale, dubara kar' },
+  { g: 'ਬਹੁਤ ਵਧੀਆ, ਇਹੀ ਚਾਹੀਦਾ ਸੀ ਮੈਨੂੰ', r: 'bahut vadiya, ehi chahida si mainu' },
+  { g: 'ਨਹੀਂ ਯਾਰ, ਇਹ ਗਲਤ ਹੈ, ਠੀਕ ਕਰ ਇਹਨੂੰ', r: 'nahin yaar, eh galat hai, theek kar ehnu' },
+  { g: 'ਮੇਰਾ ਨਾਮ ਕੀ ਹੈ ਦੱਸ ਜ਼ਰਾ', r: 'mera naam ki hai dass zara' },
+  { g: 'ਮੈਂ ਕੌਣ ਹਾਂ ਤੇ ਕਿੱਥੇ ਰਹਿੰਦਾ ਹਾਂ', r: 'main kaun haan te kithe rehnda haan' },
+  { g: 'ਚੰਗਾ ਫਿਰ, ਗੁੱਡ ਨਾਈਟ ਜੂਨੀਅਰ', r: 'changa fir, good night Junior' },
+]
+
+// Prompts for the scripted recording session, generated from HIS real music + command domains.
+// Deterministic order so a session can be resumed by index.
+app.get('/voice/training-prompts', auth, async (req, res) => {
+  try {
+    // set=punjabi → the Gurmukhi/romanized PAIR session (he reads the Gurmukhi; the romanized
+    // twin is the training label; both are stored). Lines live in an EDITABLE file — Manvir
+    // reviews/deletes/adds his own real Punjabi there; the built-in list only seeds it once.
+    if (req.query.set === 'punjabi') {
+      const pairsFile = path.join(SAMPLES_DIR, 'punjabi_pairs.json')
+      let pairs = PUNJABI_PAIRS
+      try {
+        pairs = JSON.parse(await fs.readFile(pairsFile, 'utf-8'))
+      } catch {
+        try {
+          await fs.mkdir(SAMPLES_DIR, { recursive: true })
+          await fs.writeFile(pairsFile, JSON.stringify(PUNJABI_PAIRS, null, 2))
+        } catch {}
+      }
+      return res.json({ pairs: pairs.filter(p => p?.g && p?.r) })
+    }
+    const prompts = []
+    // 1. Wake word — these clips also retrain JuniorWake on his real voice.
+    prompts.push(...Array(6).fill('Junior'))
+    prompts.push('Junior?', 'Junior!', 'Hey Junior', 'Ok Junior',
+      'Junior, agla gaana', 'Junior, gaana band karo', 'Junior, kal nau baje yaad dilana')
+    // 2. His actual music — "play X by Y" in the phrasings he really uses. Music names are the
+    //    highest-value tokens: this is exactly what stock Whisper keeps mangling.
+    try {
+      const { loadMusicVocab } = await import('../features/media/musicVocab.js')
+      const { artists, songs } = loadMusicVocab()
+      const phrasings = [
+        (s, a) => `play ${s} by ${a}`,
+        (s, a) => `Junior, ${s} chalao`,
+        (s, a) => `${s} laga de bhai`,
+        (s, a) => `Junior, play ${s} by ${a}`,
+        (s, a) => `${s} da gaana laga de Junior`,
+        (s, a) => `le ${s} laga ${a} da`,
+      ]
+      const topSongs = songs.slice(0, 60)
+      topSongs.forEach((s, i) => {
+        const a = artists[i % Math.max(1, Math.min(artists.length, 30))] || ''
+        prompts.push(phrasings[i % phrasings.length](s, a))
+      })
+      for (const a of artists.slice(0, 20)) prompts.push(`Junior, ${a} de gaane lagao`)
+    } catch {}
+    // 3. Command domains — English, Hinglish, Punjabi (the real daily mix). Times/numbers are
+    //    deliberately heavy: reminders live and die on them.
+    prompts.push(
+      'Junior, kal nau baje meri class hai, yaad dilana',
+      'remind me to call Karam at 6 pm',
+      'battery kinni hai',
+      'kal ka mausam kaisa rahega',
+      'Junior, volume thoda badha do',
+      'agla gaana chala de yaar',
+      'pichla gaana laga',
+      'gaana band karo Junior',
+      'what is my heart rate today',
+      'Junior, mainu Amazon te charger order karna hai',
+      'aaj shaam nu mainu yaad karvai ki maa nu call karna',
+      'Junior, ik reminder set kar do panj vaje da',
+      'send a message to Harmander bhaji',
+      'Junior, screen di brightness ghata de',
+      'kinne baje ne Junior',
+      'mera agla event kihda hai',
+      'Junior, wifi band kar de',
+      'is week da focus time kinna si',
+      'Junior, ajj da din kiwe raha',
+      'thoda romantic gaane lagao Junior',
+      'saade panj vaje da alarm laga de',
+      'pauney chaar vaje meeting hai, yaad karva dena',
+      'dus minute baad mainu paani peen di yaad karva',
+      'Junior, das vaje sona hai ajj',
+      'sava chhe vaje gym jaana hai',
+      'remind me tomorrow at half past seven in the morning',
+      'set a timer for twenty five minutes',
+      'Junior, agle Monday nu interview hai, do din pehla yaad karvai',
+      'kinni battery bachi hai phone di',
+      'Junior, mera sleep score ki si last night',
+      'aaj kinne kadam turya main',
+      'Junior, Chandigarh da mausam dass',
+      'Nawanshahr vich meeh pavega kal',
+      'Junior, ik email draft kar HR nu internship bare',
+      'WhatsApp te Manjot nu message kar ki main late aavanga',
+      'Junior, YouTube te lo-fi study music laga',
+      'Spotify te podcast chala koi vadiya',
+      'Apple Music te new Punjabi releases dikha',
+      'Junior, shuffle kar de saare gaane',
+      'volume adha kar de',
+      'mute kar de Junior',
+      'Junior, ajj da schedule ki hai mera',
+      'is hafte kihre din free haan main',
+      'Junior, meri location share kar Karam naal',
+      'ghar kinni door hai hun',
+      'Junior, screenshot le ke bhej mainu',
+      'laptop di battery vi dass dena',
+      'Junior, focus mode on kar do ghante layi',
+      'do not disturb laga de raat nau vaje tak',
+      'Junior, kal subah uthde saar mainu brief dena',
+      'news dass ajj di, tech wali khaas karke',
+      'Junior, bitcoin da price ki chal reha',
+      'dollar da rate dass rupaye vich',
+      'Junior, ik job search kar Bangalore vich AI engineer di',
+      'mainu fresher jobs labh de remote wale',
+      'Junior, is company bare research kar ke dass',
+      'restaurant labh vadiya jeha veg wala nede',
+    )
+    // 4. Freestyle — his own Punjabi, natural and unscripted (longer clips, real prosody).
+    //    Labeled at training time by large-v3, then reviewed — see whisper_finetune/README.
+    prompts.push(
+      'FREESTYLE: apne ajj de din bare 20-30 second Punjabi vich bolo — jo vi man aave',
+      'FREESTYLE: Junior nu Punjabi vich koi vi 3-4 commands deo, apne style vich',
+      'FREESTYLE: apne favourite gaane te artist bare Punjabi vich doss, 20 second',
+      'FREESTYLE: jo cheez Junior toh chahide aa, oh Punjabi vich samjhao 20-30 second',
+      'FREESTYLE: apni family ya dost bare kuch vi bolo Punjabi vich, 20 second',
+    )
+    res.json({ prompts })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.get('/health', (req, res) => res.json({ status: 'ok', ts: new Date().toISOString() }))
+
+const PORT = process.env.JUNIOR_PORT || 4521
+app.listen(PORT, () => {
+  console.log(`[api] Junior API running on port ${PORT}`)
+  ensureRegistryExists()
+  startRelayHeartbeat()
+  drainRelayQueue()
+
+  // Connect to configured MCP servers (~/.junior/mcp_servers.json), then warm the tool-selection
+  // embeddings so the first agentic query is fast.
+  import('../mcp/mcpClient.js').then(async ({ initMcp, getMcpToolDefs }) => {
+    await initMcp().catch(e => console.error('[mcp] init error:', e.message))
+    try {
+      const { warmToolEmbeddings } = await import('../agent/toolSelector.js')
+      const { tools } = await import('../tools/index.js')
+      const n = await warmToolEmbeddings([...tools, ...getMcpToolDefs()])
+      console.log(`[toolSelector] warmed ${n} tool embeddings`)
+    } catch (e) { console.error('[toolSelector] warm error:', e.message) }
+  })
+
+  // Build music profile on startup (async, non-blocking)
+  setTimeout(async () => {
+    try {
+      const { buildMusicProfile } = await import('../music/profileBuilder.js')
+      buildMusicProfile()
+    } catch (e) { console.warn('[api] music profile build error:', e.message) }
+  }, 5000)
+
+  // Pre-warm the gemma-4 brain (the model that handles almost every turn). With keep_alive 10m it
+  // unloads after idle, so the first request of a fresh session cold-loads it (~5s) — exactly the
+  // latency the user feels. A startup ping loads it immediately; the periodic keep-warm below
+  // re-pings before the 10m window lapses so an active user never hits a cold load.
+  const GEMMA = MODELS.GEMMA
+  const pingGemma = async (tag) => {
+    try {
+      // LOAD-ONLY ping (empty messages): refreshes keep_alive without generating — a real "hi"
+      // generation evicted the chat prompt's KV cache every 9min, forcing a FULL ~3400-token
+      // re-prefill (~2-4s) on every turn (measured 2026-07-05). Never send tokens here.
+      await fetch(OLLAMA_URL + '/api/chat', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: GEMMA, messages: [], keep_alive: '10m' }),
+        signal: AbortSignal.timeout(30000),
+      })
+      console.log(`[brain] gemma-4 ${tag}`)
+    } catch (e) { console.warn(`[brain] gemma-4 ${tag} failed:`, e.message) }
+  }
+  setTimeout(() => pingGemma('pre-warmed — brain ready'), 6000)
+  // Keep gemma hot so there's never a cold-load on a real request (Manvir wants it ready).
+  setInterval(() => pingGemma('keep-warm'), 9 * 60 * 1000)   // re-warm just inside the 10m keep_alive
+
+  // Pre-warm Kokoro TTS so the first spoken reply doesn't pay the ~1.9s model load.
+  setTimeout(async () => {
+    try { const { warmTts } = await import('../tools/ttsServer.js'); warmTts() } catch {}
+  }, 7000)
+
+  // NOTE: no qwen pre-warm. Junior runs ONE local brain (gemma-4) for chat, voice, tools and
+  // reasoning — keeping a second 6.6GB model resident was wasted RAM. All subsystems now import
+  // MODELS.GEMMA from constants.js, so there is no second model to warm.
+})
+
+// ── Cloudflare Relay heartbeat + drain ───────────────────────────────────────
+
+const RELAY_URL    = process.env.RELAY_URL    // e.g. https://junior-relay.YOUR-SUBDOMAIN.workers.dev
+const RELAY_SECRET = process.env.RELAY_SECRET // shared secret, set in .env + wrangler secret
+
+async function relayFetch(path, method = 'GET', body = null) {
+  if (!RELAY_URL || !RELAY_SECRET) return null
+  try {
+    const res = await fetch(`${RELAY_URL}${path}`, {
+      method,
+      headers: { 'x-relay-secret': RELAY_SECRET, 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(5000),
+    })
+    return res.ok ? await res.json() : null
+  } catch { return null }
+}
+
+async function drainRelayQueue() {
+  const data = await relayFetch('/drain')
+  if (!data?.messages?.length) return
+  console.log(`[relay] draining ${data.messages.length} queued message(s)`)
+  for (const item of data.messages) {
+    try {
+      const { agentLoop } = await import('../agent/agentLoop.js')
+      const reply = await agentLoop(item.text, 'relay', { sourceDevice: 'relay', source: 'relay', ts: item.ts })
+      console.log(`[relay] processed queued: "${item.text.slice(0, 60)}"`)
+      // Push reply to phone if connected
+      if (reply && isPhoneConnected()) sendToPhone('speak', { text: reply })
+    } catch (e) {
+      console.error('[relay] drain error:', e.message)
+    }
+  }
+}
+
+function startRelayHeartbeat() {
+  if (!RELAY_URL || !RELAY_SECRET) return
+  const beat = async () => {
+    const data = await relayFetch('/heartbeat', 'POST')
+    if (data?.buffered?.length) {
+      console.log(`[relay] heartbeat: ${data.buffered.length} buffered message(s), draining`)
+      for (const item of data.buffered) {
+        try {
+          const { agentLoop } = await import('../agent/agentLoop.js')
+          const reply = await agentLoop(item.text, 'relay', { sourceDevice: 'relay', source: 'relay', ts: item.ts })
+          if (reply && isPhoneConnected()) sendToPhone('speak', { text: reply })
+        } catch (e) { console.error('[relay] buffered msg error:', e.message) }
+      }
+    }
+  }
+  beat()
+  setInterval(beat, 2 * 60 * 1000)
+  console.log('[relay] heartbeat started — pinging every 2 min')
+}
+
+export default app

@@ -1,0 +1,494 @@
+import path from 'path'
+import { join } from 'path'
+import { existsSync, writeFileSync } from 'fs'
+import { homedir } from 'os'
+import { searchEmails, fetchEmail, sendEmail, summarizeEmails, getLatestEmails } from '../features/email/emailTools.js'
+import { createReminder, listReminders, completeReminders } from '../features/reminders/reminderTools.js'
+import { readFile, writeFile, findFile, searchFiles, getFileMetadata, setVSCodeSetting } from './files.js'
+import { getCalendarEvents, createCalendarEvent, sendWhatsAppMessage, getIMessageChats, readIMessages, sendIMessage, deleteIMessageChat } from './applescript.js'
+import { getWifiNetwork, scanWifiNetworks, switchWifiNetwork, toggleWifi } from '../features/wifi/wifiTools.js'
+import { toggleBluetooth, scanBluetoothDevices, connectBluetoothDevice, disconnectBluetoothDevice } from '../features/bluetooth/btTools.js'
+import { playMusic, controlMusic, setVolume, setAudioOutput, listAudioOutputs, getCurrentTrack, setRepeatMode, setShuffleMode, loveCurrentTrack, rateCurrentTrack, likeTrack, addToPlaylist, addToQueue, sharePlaylist, playMoreLikeThis, createSmartPlaylist, playSpotify, downloadSong, suggestDownloads, searchAndPlayCatalog } from '../features/media/musicTools.js'
+import { getBatteryStatus, getClipboard, setClipboard, getDiskSpace, getSystemStats, lockScreen, takeScreenshot, getProcessInfo, getRunningApps, openApp, openURL, runShellCommand, setDarkMode, setBrightness, setDoNotDisturb, getMacActivity, getCurrentDateTime, goingOutCheck } from '../features/system/systemTools.js'
+import { addMemory, updateMemory, deleteMemory, loadContext } from '../agent/memory.js'
+import { loadState, saveState } from '../agent/state.js'
+import { mergeContextWithIdentity } from '../memory/behavioral/schema.js'
+import { controlYTMusic, getCurrentYTTrack, searchAndPlayYT, playYouTubeVideo } from '../features/media/ytTools.js'
+import { enqueueDeviceCommand } from '../features/media/deviceCommands.js'
+import { sendPush } from './apns.js'
+
+async function executeTool(toolCall, userId) {
+  const name = toolCall.function?.name || toolCall.name
+  let args = toolCall.function?.arguments || toolCall.arguments || {}
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args) } catch { args = {} }
+  }
+
+  // MCP tools (mcp__<server>__<tool>) are dynamic — route them to the connected MCP server.
+  if (typeof name === 'string' && name.startsWith('mcp__')) {
+    const { callMcpTool } = await import('../mcp/mcpClient.js')
+    return await callMcpTool(name, args)
+  }
+
+  switch (name) {
+    case 'webSearch': {
+      const { webSearch } = await import('./webSearch.js')
+      const results = await webSearch(args.query || '')
+      if (!results?.length) return `No web results for "${args.query}".`
+      return results.slice(0, 8).map((r, i) => `${i + 1}. ${r.title}\n${r.snippet}\n${r.url}`).join('\n\n')
+    }
+
+    case 'findJobs': {
+      const { searchJobsLive } = await import('../jobDiscovery.js')
+      const r = await searchJobsLive({
+        roles:     args.role ? [args.role] : null,
+        locations: args.cities?.length ? args.cities : null,
+      })
+      if (!r.jobs.length) return 'No live listings matched right now — try a broader role or different city.'
+      return r.jobs.map((j, i) => `${i + 1}. ${j.title} — ${j.company}${j.location ? ` (${j.location})` : ''}\n   ${j.url}`).join('\n')
+    }
+
+    case 'searchKnowledge': {
+      const { searchKnowledge } = await import('../rag/knowledge.js')
+      return await searchKnowledge(args.query || '')
+    }
+
+    case 'searchEmails':
+      return JSON.stringify(await searchEmails(args))
+
+    case 'fetchEmail':
+      return JSON.stringify(await fetchEmail(args))
+
+    case 'sendEmail': {
+      const { to, subject, body, threadId, inReplyTo, attachmentPaths: llmPaths = [] } = args
+
+      if (!to || !to.includes('@')) {
+        return `❌ Cannot compose email: no valid recipient address. Please specify who to send it to.`
+      }
+
+      const state = loadState()
+      const pendingPaths = state.pendingAttachments?.[userId] ?? []
+      const attachmentPaths = [...new Set([...llmPaths, ...pendingPaths].filter(p => p && existsSync(p)))]
+
+      if (state.pendingAttachments?.[userId]) delete state.pendingAttachments[userId]
+
+      if (!state.pendingEmails) state.pendingEmails = {}
+      state.pendingEmails[userId] = { to, subject, body, threadId: threadId || null, inReplyTo: inReplyTo || null, attachmentPaths }
+      saveState(state)
+
+      const replyLine = threadId ? `\n Thread: ${threadId}` : ''
+      const attachLine = attachmentPaths.length > 0
+        ? `\n Attachments: ${attachmentPaths.map(p => path.basename(p)).join(', ')}`
+        : ''
+      return `📧 Ready to send:\n To: ${to}\n Subject: ${subject}${replyLine}${attachLine}\n---\n${body}\n---\nReply 'yes' to send.`
+    }
+
+    case 'getLatestEmails':
+      return JSON.stringify(await getLatestEmails(args))
+
+    case 'summarizeEmails': {
+      const result = await summarizeEmails(args)
+      if (result.emails?.length && userId) {
+        const state = loadState()
+        if (!state.pendingEmailList) state.pendingEmailList = {}
+        state.pendingEmailList[userId] = result.emails
+        saveState(state)
+      }
+      return result.text
+    }
+
+    case 'createReminder':
+      return createReminder(args)
+
+    case 'listReminders':
+      return listReminders(args)
+
+    case 'completeReminders':
+      return completeReminders(args)
+
+    case 'readFile':
+      return await readFile(args)
+
+    case 'writeFile':
+      await writeFile(args)
+      return `File written to ${args.path}`
+
+    case 'findFile': {
+      const matches = await findFile(args)
+      if (!matches || matches.length === 0) return `No files found for "${args.description}".`
+
+      const state = loadState()
+      if (!state.pendingAttachmentList) state.pendingAttachmentList = {}
+      state.pendingAttachmentList[userId] = matches
+      saveState(state)
+
+      const list = matches.map((f, i) =>
+        `${i + 1}. *${f.name}* — ${f.modified}, ${f.size}\n   ${f.path}`
+      ).join('\n')
+      const newest = matches[0]
+      return `Found ${matches.length} file(s) for "${args.description}":\n${list}\n\nNewest: *${newest.name}* (${newest.modified}). Reply with a number to pick, or I'll use the newest automatically.`
+    }
+
+    case 'searchFiles':
+      return await searchFiles(args)
+
+    case 'getFileMetadata':
+      return await getFileMetadata(args)
+
+    case 'getCalendarEvents':
+      return await getCalendarEvents(args)
+
+    case 'createCalendarEvent':
+      return await createCalendarEvent(args)
+
+    case 'openApp':
+      return await openApp(args)
+
+    case 'openURL':
+      return await openURL(args)
+
+    case 'getBatteryStatus':
+      return await getBatteryStatus()
+
+    case 'goingOutCheck':
+      return await goingOutCheck()
+
+    case 'getWifiNetwork':
+      return await getWifiNetwork()
+
+    case 'scanWifiNetworks':
+      return await scanWifiNetworks()
+
+    case 'switchWifiNetwork':
+      return await switchWifiNetwork(args)
+
+    case 'routePlay': {
+      const { route } = await import('../features/media/musicRouter.js')
+      return await route(args)
+    }
+
+    case 'playMusic': {
+      if (args.action === 'download') return await downloadSong(args.query, '', null, null)
+      if (args.action === 'suggest_downloads') return await suggestDownloads(5)
+      const result = await playMusic(args)
+      // NOTE: previously this wrote every raw play query into behaviour.music_habits keyed by
+      // period_day — which filled memory with garbled/garbage ("music on phon", "Domantic Music
+      // Confoon", "give me the list of queue"). Real listening habits are learned by the music
+      // profile / mood-correlation system, not from raw command text, so we don't store that here.
+      return result
+    }
+
+    case 'createSmartPlaylist':
+      return await createSmartPlaylist(args)
+
+    case 'sharePlaylist':
+      return await sharePlaylist(args)
+
+    case 'controlYTMusic':
+      return await controlYTMusic(args)
+
+    case 'getCurrentYTTrack':
+      return JSON.stringify(await getCurrentYTTrack())
+
+    case 'searchAndPlayYT':
+      return await searchAndPlayYT(args)
+
+    case 'playYouTubeVideo':
+      return await playYouTubeVideo(args)
+
+    case 'enqueuePhoneCommand': {
+      const { deviceId = 'phone', action, query = '' } = args
+      const cmd = enqueueDeviceCommand(deviceId, action, query)
+      const label = query ? `${action} "${query}"` : action
+      return `📱 Queued on phone: ${label} (id: ${cmd.id})`
+    }
+
+    case 'playMoreLikeThis':
+      return await playMoreLikeThis()
+
+    case 'playSpotify':
+      return await playSpotify(args.query ?? '')
+
+    case 'addToPlaylist':
+      return await addToPlaylist(args)
+
+    case 'addToQueue':
+      return await addToQueue()
+
+    case 'searchAndPlayCatalog':
+      return await searchAndPlayCatalog(args)
+
+    case 'downloadSong':
+      return await downloadSong(args.songName, args.artistName, null, null)
+
+    case 'suggestDownloads':
+      return await suggestDownloads(args.limit || 5)
+
+    case 'getCurrentDateTime':
+      return await getCurrentDateTime()
+
+    case 'getCurrentTrack':
+      return await getCurrentTrack()
+
+    case 'setRepeatMode':
+      return await setRepeatMode(args)
+
+    case 'setShuffleMode':
+      return await setShuffleMode(args)
+
+    case 'likeTrack':
+      return await likeTrack(args)
+
+    case 'getMacActivity':
+      return getMacActivity(args)
+
+    case 'getHabitTrends': {
+      const { runHabitAnalysis, loadHabitTrends } = await import('../recommendations/habitTracker.js')
+      let trends = loadHabitTrends()
+      const age = trends?.updatedAt ? (Date.now() - new Date(trends.updatedAt).getTime()) : Infinity
+      if (age > 3 * 3600 * 1000) trends = await runHabitAnalysis()
+      if (!trends) return 'No habit data yet — need a few days of activity.'
+      const d = trends.directions
+      const m = trends.metrics
+      const recs = trends.recommendations.map(r => `• ${r.action}`).join('\n')
+      const why = trends.whyChanging.map(w => w.text).join('\n')
+      return [
+        `📊 Habit Trends (${trends.daysAnalyzed} days: ${trends.dataRange?.from} → ${trends.dataRange?.to})`,
+        ``,
+        `Focus: ${m.focus.avg7 ?? 'N/A'}min/day (7d avg) | trend: ${d.focus}${trends.vsPrev?.focus != null ? ` | ${trends.vsPrev.focus >= 0 ? '+' : ''}${trends.vsPrev.focus}min vs prev week` : ''}`,
+        `HRV: ${m.hrv.avg7 ?? 'N/A'}ms (7d) vs ${m.hrv.allTime ?? 'N/A'}ms baseline | trend: ${d.hrv}`,
+        `Steps: ${m.steps.avg7 ?? 'N/A'}/day (7d avg) | trend: ${d.steps}`,
+        `Sleep: ${m.sleep.avg7 ? Math.round(m.sleep.avg7 / 60 * 10) / 10 + 'h' : 'N/A'} avg | trend: ${d.sleep}`,
+        why ? `\nWhy changing:\n${why}` : '',
+        recs ? `\nRecommendations:\n${recs}` : '',
+        trends.llmInsight ? `\nInsight: ${trends.llmInsight}` : '',
+        trends.goalProgress?.some(g => g.gap) ? `\nGoal gap: ${trends.goalProgress.find(g => g.gap)?.gap}` : '',
+      ].filter(s => s !== '').join('\n')
+    }
+
+    case 'loveCurrentTrack':
+      return await loveCurrentTrack(args)
+
+    case 'rateCurrentTrack':
+      return await rateCurrentTrack(args)
+
+    case 'controlMusic':
+      return await controlMusic(args)
+
+    case 'setVolume':
+      return await setVolume(args)
+
+    case 'sendWhatsAppMessage': {
+      let phone = args.phone || null
+      // check memory for phone number before hitting Contacts
+      if (!phone && args.contactName) {
+        try {
+          const key = args.contactName.toLowerCase().split(' ')[0]
+          const mem = await loadContext([`people/${key}`])
+          const parsed = typeof mem === 'string' ? JSON.parse(mem) : mem
+          const entry = parsed?.[`people/${key}`] || parsed?.people?.[key] || {}
+          phone = entry.phone || entry.phone_number || entry.whatsapp || null
+          if (phone) console.log(`[tool] sendWhatsApp: found phone in memory for ${key}`)
+        } catch { /* no memory entry, continue */ }
+      }
+      return await sendWhatsAppMessage({ ...args, phone })
+    }
+
+    case 'setAudioOutput':
+      return await setAudioOutput(args)
+
+    case 'listAudioOutputs':
+      return await listAudioOutputs()
+
+    case 'getClipboard':
+      return await getClipboard()
+
+    case 'setClipboard':
+      return await setClipboard(args)
+
+    case 'getDiskSpace':
+      return await getDiskSpace()
+
+    case 'getSystemStats':
+      return await getSystemStats()
+
+    case 'checkSystemHealth': {
+      const { runSupervisor, formatReport } = await import('../health/supervisor.js')
+      const report = await runSupervisor()
+      return formatReport(report)
+    }
+
+    case 'lockScreen':
+      return await lockScreen()
+
+    case 'takeScreenshot': {
+      const filePath = await takeScreenshot(args)
+      return `Screenshot saved: ${filePath}`
+    }
+
+    case 'getProcessInfo':
+      return await getProcessInfo(args)
+
+    case 'getRunningApps':
+      return await getRunningApps()
+
+    case 'getIMessageChats':
+      return await getIMessageChats(args)
+
+    case 'readIMessages':
+      return await readIMessages(args)
+
+    case 'sendIMessage': {
+      const result = await sendIMessage(args)
+      // start iMessage session so follow-up messages go to same contact
+      if (result.startsWith('✅') && args.contact) {
+        const state = loadState()
+        if (!state.activeSessions) state.activeSessions = {}
+        state.activeSessions[userId] = { type: 'imessage', contact: args.contact }
+        saveState(state)
+      }
+      return result
+    }
+
+    case 'deleteIMessageChat':
+      return await deleteIMessageChat(args)
+
+    case 'runShellCommand':
+      return await runShellCommand(args)
+
+    case 'setDarkMode':
+      return await setDarkMode(args)
+
+    case 'setBrightness':
+      return await setBrightness(args)
+
+    case 'setDoNotDisturb':
+      return await setDoNotDisturb(args)
+
+    case 'toggleWifi':
+      return await toggleWifi(args)
+
+    case 'toggleBluetooth':
+      return await toggleBluetooth(args)
+
+    case 'scanBluetoothDevices':
+      return await scanBluetoothDevices()
+
+    case 'connectBluetoothDevice':
+      return await connectBluetoothDevice(args)
+
+    case 'disconnectBluetoothDevice':
+      return await disconnectBluetoothDevice(args)
+
+    case 'setJuniorMode': {
+      const modeFile = join(homedir(), '.junior', 'mode.json')
+      // normalize: extract string if LLM accidentally passes an object or JSON fragment
+      let modeVal = args.mode
+      if (typeof modeVal === 'object' && modeVal !== null) modeVal = modeVal.mode ?? 'active'
+      if (typeof modeVal === 'string' && modeVal.startsWith('{')) {
+        try { modeVal = JSON.parse(modeVal).mode ?? modeVal } catch { modeVal = 'active' }
+      }
+      const VALID_MODES = ['active', 'passive', 'private', 'silent']
+      if (!VALID_MODES.includes(modeVal)) modeVal = 'active'
+      writeFileSync(modeFile, JSON.stringify({ mode: modeVal, updatedAt: new Date().toISOString() }))
+      const descriptions = { active: 'full awareness — observing and thinking', passive: 'passive — observing quietly', silent: 'quiet — observing but won\'t speak unless asked', private: 'private — screen reading off' }
+      return `Mode set to ${modeVal}: ${descriptions[modeVal]}`
+    }
+
+    case 'setVSCodeSetting':
+      return await setVSCodeSetting(args)
+
+    case 'updateJobProfile': {
+      const { readFileSync, writeFileSync } = await import('fs')
+      const cfgPath = join(homedir(), '.junior', 'job_search_config.json')
+      let cfg = {}
+      try { cfg = JSON.parse(readFileSync(cfgPath, 'utf-8')) } catch {}
+      if (!cfg.applicant) cfg.applicant = {}
+      if (args.field === 'skills') {
+        cfg.applicant.skills = args.value.split(',').map(s => s.trim()).filter(Boolean)
+      } else {
+        cfg.applicant[args.field] = args.value
+      }
+      writeFileSync(cfgPath, JSON.stringify(cfg, null, 2))
+      return `✅ Job profile updated: ${args.field} = ${args.value}`
+    }
+
+    case 'addMemory':
+      return await addMemory(args.category, args.key, args.field, args.value)
+
+    case 'updateMemory':
+      return await updateMemory(args.category, args.key, args.field, args.value)
+
+    case 'deleteMemory':
+      return await deleteMemory(args.category, args.key, args.field || null)
+
+    case 'loadContext': {
+      // Hardened: a malformed identity/context file must never error the whole tool — fall
+      // back to the raw context (or a clear message) instead of throwing to the user.
+      let raw = {}
+      try {
+        raw = await loadContext(args.categories || [], args.query || '')
+      } catch (e) {
+        return `(memory unavailable: ${e.message})`
+      }
+      let safe = raw
+      try {
+        const { loadIdentity } = await import('../memory/behavioral/schema.js')
+        const identity = loadIdentity()
+        if (identity) safe = mergeContextWithIdentity(identity, raw)
+      } catch { safe = raw }
+
+      // Format as readable text so the LLM doesn't echo raw JSON
+      try {
+        const lines = []
+        for (const [cat, val] of Object.entries(safe)) {
+          if (!val || typeof val !== 'object') { lines.push(`${cat}: ${val}`); continue }
+          for (const [k, v] of Object.entries(val)) {
+            const text = typeof v === 'object' ? (v.value ?? v._identity ?? JSON.stringify(v)) : v
+            if (text && !String(text).startsWith('{')) lines.push(`${k}: ${text}`)
+          }
+        }
+        return lines.length ? lines.join('\n') : JSON.stringify(safe)
+      } catch {
+        return JSON.stringify(safe)
+      }
+    }
+
+    case 'processOutreach': {
+      const { processOutreach } = await import('../outreachEngine.js')
+      const result = await processOutreach(args.input)
+      if (result.error) return `❌ ${result.error}`
+      const lines = [
+        `📧 Outreach drafted`,
+        `Company: ${result.company}`,
+        `Role: ${result.role}`,
+        `To: ${result.to} (${result.confidence})`,
+        `Subject: ${result.subject}`,
+        result.retryTriggered ? `⚠️ Banned phrase found — retried once` : null,
+        ``,
+        `Preview:`,
+        result.bodyPreview + (result.bodyPreview.length >= 200 ? '...' : ''),
+        ``,
+        `Reply 'send outreach' to deliver, or 'show full email' to see the complete draft.`,
+      ].filter(l => l !== null)
+      return lines.join('\n')
+    }
+
+    case 'sendPushNotification': {
+      const result = await sendPush({ title: args.title, body: args.body, badge: args.badge ?? 1 })
+      return result.ok ? `Push sent to iPhone` : `Push failed: ${result.error}`
+    }
+
+    case 'recallMemory': {
+      const { parseQuery, retrieveSummaries, formatResults } = await import('../messaging/summaryRetrieval.js')
+      const parsed  = parseQuery(args.query || '')
+      const results = retrieveSummaries(parsed)
+      return formatResults(results)
+    }
+
+    default:
+      return `Unknown tool: ${name}`
+  }
+}
+
+export { executeTool }

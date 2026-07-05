@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JUNIOR — HUD</title>
+<style>
+:root{--bg:#04070d;--panel:rgba(10,20,34,.72);--line:rgba(64,220,255,.16);--cyan:#3ee6ff;--dim:#7ea8c4;--txt:#d9f2ff;--warn:#ffb454;--bad:#ff5d7a;--ok:#5dff9e}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--txt);font:14px/1.5 "SF Mono",ui-monospace,Menlo,monospace;overflow-x:hidden;min-height:100vh;
+ background-image:radial-gradient(ellipse 80% 50% at 50% -10%,rgba(62,230,255,.08),transparent),
+ repeating-linear-gradient(0deg,transparent 0 2px,rgba(255,255,255,.006) 2px 4px)}
+header{display:flex;align-items:center;gap:16px;padding:14px 22px;border-bottom:1px solid var(--line)}
+header h1{font-size:16px;letter-spacing:.35em;color:var(--cyan);font-weight:600;text-shadow:0 0 18px rgba(62,230,255,.5)}
+#clock{margin-left:auto;color:var(--dim);letter-spacing:.15em}
+.pulse{width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok);animation:pu 2s infinite}
+@keyframes pu{50%{opacity:.35}}
+main{display:grid;grid-template-columns:320px 1fr 360px;gap:14px;padding:14px 22px;align-items:start}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;backdrop-filter:blur(8px);margin-bottom:14px;position:relative;overflow:hidden}
+.panel::before{content:"";position:absolute;inset:0 0 auto 0;height:1px;background:linear-gradient(90deg,transparent,rgba(62,230,255,.55),transparent)}
+.panel h2{font-size:10px;letter-spacing:.3em;color:var(--cyan);margin-bottom:10px;text-transform:uppercase}
+.kv{display:flex;justify-content:space-between;gap:8px;padding:3px 0;border-bottom:1px dashed rgba(126,168,196,.12)}
+.kv b{color:var(--txt);font-weight:500;text-align:right;max-width:62%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kv span{color:var(--dim)}
+#chat{height:46vh;overflow-y:auto;display:flex;flex-direction:column;gap:8px}
+.msg{max-width:86%;padding:8px 12px;border-radius:9px;font-size:13px;white-space:pre-wrap;word-break:break-word}
+.msg.u{align-self:flex-end;background:rgba(62,230,255,.12);border:1px solid rgba(62,230,255,.3)}
+.msg.a{align-self:flex-start;background:rgba(20,34,52,.9);border:1px solid var(--line)}
+#say{display:flex;gap:8px;margin-top:10px}
+#say input{flex:1;background:rgba(8,16,28,.9);border:1px solid var(--line);border-radius:8px;color:var(--txt);padding:10px 12px;font:inherit;outline:none}
+#say input:focus{border-color:var(--cyan);box-shadow:0 0 12px rgba(62,230,255,.25)}
+button{background:rgba(62,230,255,.14);border:1px solid rgba(62,230,255,.45);color:var(--cyan);border-radius:8px;padding:9px 14px;font:inherit;cursor:pointer;letter-spacing:.08em}
+button:hover{background:rgba(62,230,255,.28)}
+#video{aspect-ratio:16/9;width:100%;border:1px solid var(--line);border-radius:9px;background:#000}
+.vrow{display:flex;gap:8px;align-items:center;padding:6px 4px;border-bottom:1px dashed rgba(126,168,196,.12);cursor:pointer;font-size:12.5px}
+.vrow:hover{color:var(--cyan)}
+.feeditem{padding:7px 4px;border-bottom:1px dashed rgba(126,168,196,.12);font-size:12.5px}
+.feeditem .t{color:var(--cyan)}
+#lat{height:44px;width:100%}
+.cutbar{display:flex;gap:6px;margin-top:8px}
+.cutbar input{width:70px;background:rgba(8,16,28,.9);border:1px solid var(--line);border-radius:6px;color:var(--txt);padding:6px;font:inherit}
+small{color:var(--dim)}
+@media(max-width:1100px){main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header><div class="pulse"></div><h1>J U N I O R</h1><small id="sub">HUD ONLINE</small><div id="clock"></div></header>
+<main>
+<section>
+  <div class="panel"><h2>System</h2><div id="sys"></div></div>
+  <div class="panel"><h2>Now Playing</h2><div id="music"></div></div>
+  <div class="panel"><h2>Open Loops</h2><div id="loops"></div></div>
+</section>
+<section>
+  <div class="panel"><h2>Live Conversation</h2><div id="chat"></div>
+    <div id="say"><input id="cmd" placeholder="talk to Junior… (news <topic> · video <query> shows it here)"><button onclick="send()">SEND</button></div>
+  </div>
+  <div class="panel"><h2>Viewport — videos play here, with cuts</h2>
+    <iframe id="video" src="about:blank" allow="autoplay; encrypted-media; fullscreen" frameborder="0"></iframe>
+    <div class="cutbar"><input id="cuts" placeholder="start s"><input id="cute" placeholder="end s"><button onclick="recut()">CUT</button><button onclick="document.getElementById('video').src='about:blank'">CLEAR</button></div>
+    <div id="vlist"></div>
+  </div>
+</section>
+<section>
+  <div class="panel"><h2>Activity</h2><div id="act"></div></div>
+  <div class="panel"><h2>Intel Feed</h2><div id="feed"></div></div>
+  <div class="panel"><h2>News Desk</h2><div id="news"><small>type: news &lt;topic&gt;</small></div></div>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id)
+const esc=s=>String(s??'').replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))
+setInterval(()=>{$('clock').textContent=new Date().toLocaleString('en-IN',{hour12:true})},1000)
+let curVid=null
+function playVid(id,s,e){curVid=id;$('video').src=`https://www.youtube.com/embed/${id}?autoplay=1${s?`&start=${s}`:''}${e?`&end=${e}`:''}`}
+function recut(){if(curVid)playVid(curVid,parseInt($('cuts').value)||0,parseInt($('cute').value)||undefined)}
+function kv(o){return Object.entries(o).map(([k,v])=>`<div class="kv"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')}
+function addMsg(role,text){const d=document.createElement('div');d.className='msg '+(role==='user'?'u':'a');d.textContent=text;$('chat').appendChild(d);$('chat').scrollTop=1e9}
+async function j(u){const r=await fetch(u);return r.json()}
+
+async function send(){
+  const t=$('cmd').value.trim(); if(!t)return; $('cmd').value=''
+  const vm=t.match(/^(?:video|vid|play)\s+(.+)/i), nm=t.match(/^news\s*(.*)/i)
+  if(vm){addMsg('user',t);const vs=await j('/hud/videos?q='+encodeURIComponent(vm[1]));if(vs[0])playVid(vs[0].id)
+    $('vlist').innerHTML=vs.map(v=>`<div class="vrow" onclick="playVid('${v.id}')">▶ ${esc(v.title)}</div>`).join('')
+    addMsg('a',vs.length?`Playing: ${vs[0].title}`:'No videos found');return}
+  if(nm){addMsg('user',t);addMsg('a','Pulling headlines + clips…')
+    const n=await j('/hud/news?q='+encodeURIComponent(nm[1]||'top india'))
+    $('news').innerHTML=n.headlines.map(h=>`<div class="feeditem"><span class="t">◈</span> ${esc(h.title)}<br><small>${esc(h.snippet||'').slice(0,110)}</small></div>`).join('')
+    $('vlist').innerHTML=n.videos.map(v=>`<div class="vrow" onclick="playVid('${v.id}')">▶ ${esc(v.title)}</div>`).join('')
+    if(n.videos[0])playVid(n.videos[0].id)
+    addMsg('a',`${n.headlines.length} headlines on the News Desk — first clip is playing.`);return}
+  addMsg('user',t)
+  const r=await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:t})})
+  const d=await r.json(); addMsg('a',d.reply||'(no reply)')
+}
+$('cmd').addEventListener('keydown',e=>{if(e.key==='Enter')send()})
+
+// live SSE state
+function paint(s){
+  if(s.activity?.now)$('act').innerHTML=kv({What:s.activity.now.what||'—',App:s.activity.now.appName||'—',Class:s.activity.now.classification||'—'})
+  if(s.battery||s.system)$('sys').innerHTML=kv({Battery:s.battery?Math.round((s.battery.level??0)*100)+'%'+(s.battery.charging?' ⚡':''):'—',Health:s.health?.steps?s.health.steps+' steps':'—',HR:s.health?.heartRate??'—'})
+}
+function sse(){const es=new EventSource('/api/stream');es.onmessage=e=>{try{paint(JSON.parse(e.data))}catch{}};es.onerror=()=>{es.close();setTimeout(sse,4000)}}
+sse()
+// pollers
+async function poll(){
+  try{const m=await j('/api/music');$('music').innerHTML=kv({Track:m.title||'—',Artist:m.artist||'—',State:m.playing?'▶ playing':'⏸ idle',Via:m.source||'—'})}catch{}
+  try{const f=await j('/api/feed');$('feed').innerHTML=(f.items||[]).slice(0,6).map(i=>`<div class="feeditem"><span class="t">${esc(i.icon||'•')}</span> <b>${esc(i.title)}</b><br><small>${esc(i.body||'').slice(0,100)}</small></div>`).join('')||'<small>quiet</small>'}catch{}
+  try{const l=await j('/api/loops');$('loops').innerHTML=(l.loops||[]).slice(0,5).map(x=>`<div class="feeditem">${esc(x.topicKey||x.type)}</div>`).join('')||'<small>none open</small>'}catch{}
+  try{const s=await j('/api/state');paint(s)}catch{}
+  setTimeout(poll,5000)
+}
+poll()
+</script>
+</body>
+</html>

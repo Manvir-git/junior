@@ -1,0 +1,169 @@
+/**
+ * deliver(text, opts) — single entry point for all proactive message routing.
+ *
+ * Always sends to the dashboard app (notification panel).
+ * Additionally routes to phone/TTS based on context.
+ */
+
+import fs from 'fs'
+import { homedir } from 'os'
+import { join } from 'path'
+
+const DASHBOARD_URL = process.env.DASHBOARD_URL || `http://localhost:${process.env.DASHBOARD_PORT || 3848}`
+
+// Daily wellbeing-message counter — enforces the "at most twice a day" health cap at the deliver()
+// chokepoint, so it holds across every pipeline and every process restart (file-backed, date-keyed).
+const WB_FILE = join(homedir(), '.junior', 'wellbeing_count.json')
+function wellbeingCountToday() {
+  const today = new Date().toISOString().slice(0, 10)
+  try { const j = JSON.parse(fs.readFileSync(WB_FILE, 'utf8')); return j.date === today ? (j.count || 0) : 0 } catch { return 0 }
+}
+function bumpWellbeingToday() {
+  const today = new Date().toISOString().slice(0, 10)
+  try { fs.writeFileSync(WB_FILE, JSON.stringify({ date: today, count: wellbeingCountToday() + 1 })) } catch {}
+}
+
+async function notifyApp(text, topic, title) {
+  try {
+    await fetch(`${DASHBOARD_URL}/api/notify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, topic, title }),
+      signal: AbortSignal.timeout(2000),
+    })
+  } catch {}  // dashboard may not be running — silent
+}
+
+export async function deliver(text, { topic = 'general', title = 'Junior', transactional = false } = {}) {
+  const clean = text.replace(/[*_`#~]/g, '').trim()
+  if (!clean) return 'empty'
+
+  // Test hook: in-process harnesses set JUNIOR_SILENT_DELIVER=1 so verifying pilot flows doesn't
+  // speak via TTS, push to the phone, or import the live API server. No effect in production.
+  if (process.env.JUNIOR_SILENT_DELIVER) { console.log(`[deliver:test] ${clean.slice(0, 90)}`); return 'test-silent' }
+
+  // Transactional messages are ones the user is ACTIVELY waiting on (a login/OTP ask, an order or
+  // web-task result). They must NEVER be judged by the proactive value-bar or dropped as a
+  // "duplicate" — that's exactly why the ZEE5 login ask never reached the app. Detect by topic
+  // prefix OR an explicit flag.
+  const TRANSACTIONAL = /^(network|battery|action|task|web|login|otp|credential|setup|order|reminder|email|calendar|music|media|wifi|bluetooth|system|morning|world|week trends|jobs?|news)/i
+  const isTxn = transactional || TRANSACTIONAL.test(topic)
+
+  // Single dedup chokepoint (proactive only): Junior's two proactive systems double-spoke. Drop
+  // anything semantically equal to what was said in the last hour. Transactional asks skip this —
+  // asking for the same login twice is legitimate, not a nag.
+  if (!isTxn) {
+    try {
+      const { isDuplicateDelivery, recordDelivery } = await import('../recommendations/proactiveDedup.js')
+      if (await isDuplicateDelivery(clean)) { console.log(`[deliver] suppressed duplicate: "${clean.slice(0, 50)}…"`); return 'duplicate' }
+      await recordDelivery(clean)
+    } catch {}
+  }
+
+  // UNBYPASSABLE PROACTIVE GATE. deliver() is the one chokepoint EVERY pipeline flows through
+  // (reasoner, recommendations/delivery.js, synthesizer, hooks). Enforcing the value bar HERE means no
+  // pipeline can push a valueless nag, no matter who wrote it — this is what the per-reasoner gates
+  // kept leaking around. Transactional alerts the user actually asked for (network switched, battery,
+  // order/task status, reminders, setup) bypass — only proactive/recommendation chatter is judged.
+  // world brief / week trends / jobs are DETERMINISTIC, pre-validated lanes Manvir explicitly
+  // asked for — the value bar was built to kill freeform nags, but news summaries carry no
+  // ₹/action tokens so it misread validated world news as "bare observation" and silently ate
+  // it (the "I only ever hear job news" bug — jobs' digest topic happened to start with a
+  // whitelisted word while world briefs didn't).
+  if (!isTxn) {
+    try {
+      const { passesValueBar, themeOf } = await import('../recommendations/proactiveScore.js')
+      // 1) Value bar — no bare observations / "take a break" nags, from ANY source.
+      if (!passesValueBar(clean)) { console.log(`[deliver] value-bar dropped: "${clean.slice(0, 55)}…"`); return 'low-value' }
+      // 2) Wellbeing: Manvir is DONE with HRV/recovery nagging — especially the catastrophizing kind
+      //    ("hard stop", "sabotaging", "recovery debt", "system overload", "pushing through"), even when
+      //    it's wrapped around an owed-reply offer. Those are DROPPED outright. A rare, genuinely gentle
+      //    health note (no catastrophizing) is allowed at most ONCE a day. This is enforced at the one
+      //    chokepoint so no pipeline or gemma rewording can get a nag through.
+      if (themeOf(clean) === 'wellbeing') {
+        try { const { getControl } = await import('../config/controls.js'); if (!getControl('proactive.wellbeing')) { console.log('[deliver] wellbeing OFF by control — dropped'); return 'wellbeing-off' } } catch {}
+        const CATASTROPHIZE = /\b(hard stop|sabotag|recovery debt|system overload|pushing through|burn ?out|running on|fumes|screaming|critical|dangerous|serious setback|hrv (is |this )?low|low hrv|reserves|shut ?down|crash)\b/i
+        if (CATASTROPHIZE.test(clean)) { console.log(`[deliver] wellbeing nag DROPPED (catastrophizing HRV/recovery): "${clean.slice(0, 55)}…"`); return 'wellbeing-nag' }
+        if (wellbeingCountToday() >= 1) { console.log(`[deliver] wellbeing cap — already surfaced once today, dropping`); return 'wellbeing-capped' }
+        bumpWellbeingToday()
+      }
+    } catch {}
+  }
+
+  // Record to the app chat feed → shows in the feed AND syncChatContext() injects it into the
+  // conversation as a "[Junior said proactively]" turn, so follow-ups have context. Previously only
+  // proactiveEngine wrote this; the reasoner's messages (via deliver) were invisible to feed+convo.
+  try { const { appendMessage } = await import('../dashboard/chatStore.js'); appendMessage('proactive', clean, { topic }) } catch {}
+
+  // Continuous memory: if this proactive nudge OFFERED to do something ("want me to pull that
+  // together?"), record it as an open loop so a later "yes do that" binds to a real action instead
+  // of the model fabricating a hollow "on it, in a bit". This was the core conversation bug.
+  try {
+    const { loadWC, saveWC, detectOffer, recordOffer } = await import('../agent/workingContext.js')
+    const offer = detectOffer(clean)
+    if (offer) { const wc = loadWC(); recordOffer(wc, { text: clean, action: offer.action, topic: offer.topic || topic, source: 'proactive' }); saveWC(wc) }
+  } catch {}
+
+  // Record what Junior is about to say so the wake gate can drop the phone hearing its own voice
+  // (the proactive feedback loop). Covers both the phone-TTS and Mac-TTS branches below.
+  try { const { recordSpoken } = await import('../voice/echoGuard.js'); recordSpoken(clean) } catch {}
+
+  // Junior just spoke proactively → open the follow-up window so a reply to this message isn't
+  // gated as ambient. This is what makes a proactive nudge become a real two-way conversation.
+  try { const { markJuniorSpoke } = await import('../voice/conversationWindow.js'); markJuniorSpoke({ proactive: true }) } catch {}
+
+  // Always: push to dashboard notification panel
+  await notifyApp(clean, topic, title)
+
+  // Route to the device Manvir is actually ON. Phone foreground (app open) → talk in-app; at the
+  // Mac (recent input) → speak here; away/locked → APNs push to the lock screen.
+  let phoneForeground = false, sendToPhone = null
+  try { const m = await import('../api/server.js'); phoneForeground = m.isPhoneConnected?.() || false; sendToPhone = m.sendToPhone } catch {}
+
+  let target = 'phone-push'
+  try {
+    const { activeDevice } = await import('../observer/presence.js')
+    const pref = readPref()
+    target = activeDevice({ phoneForeground, preferDevice: pref })
+  } catch {}
+
+  // Phone app OPEN → live in-app message is the notification; nothing else needed.
+  if (target === 'phone-live' && sendToPhone) { sendToPhone('speak', { text }); return 'app+phone' }
+
+  // ALWAYS push to the phone's lock screen. The old code sent EITHER a Mac speak OR a phone push
+  // by "which device is he on" — but the phone can't self-report presence (daemon undeployed), so
+  // it fell back to "Mac touched in the last 2 min → Mac", and any time Manvir was near his Mac his
+  // phone got NOTHING (the recurring "not getting notifications" bug, root-caused 2026-07-05). A
+  // missed phone notification is worse than a redundant one, so the push is now unconditional; a
+  // Mac speak is ADDED on top only when he's clearly at the Mac with voice on.
+  let pushed = false
+  try {
+    const { sendApnsPush, isApnsConfigured } = await import('../tools/apnsPush.js')
+    if (isApnsConfigured()) { const r = await sendApnsPush({ title, body: clean }); pushed = !!r.ok }
+  } catch {}
+
+  if (target === 'mac') {
+    try {
+      const { getState } = await import('../state/currentState.js')
+      if (getState().roomState?.speakViaVoice) {
+        const { speak } = await import('../tools/tts.js')
+        speak(text).catch(() => {})   // fire-and-forget, lock prevents doubles
+        return pushed ? 'app+mac+push' : 'app+mac'
+      }
+    } catch {}
+  }
+
+  if (pushed) return 'app+push'
+  // Push failed AND not speaking on Mac → if the phone is live at least, use it.
+  if (sendToPhone && phoneForeground) { sendToPhone('speak', { text }); return 'app+phone' }
+  return 'app'
+}
+
+// Which device wins when BOTH Mac and phone are active. Default 'phone'. Override in
+// ~/.junior/observer_config.json { "preferDevice": "mac" | "phone" }.
+function readPref() {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(join(homedir(), '.junior', 'observer_config.json'), 'utf8'))
+    return cfg.preferDevice === 'mac' ? 'mac' : 'phone'
+  } catch { return 'phone' }
+}

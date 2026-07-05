@@ -1,0 +1,12 @@
+name       = "junior-relay"
+main       = "relay.js"
+compatibility_date = "2024-01-01"
+
+[[kv_namespaces]]
+binding  = "RELAY"
+id       = "3556f025407d4273a9e031028d9e3932"
+
+[vars]
+# Set the actual secret via: wrangler secret put RELAY_SECRET
+# Use the same value in Junior's .env as RELAY_SECRET
+# and in the iOS app Settings screen as "Relay Secret"

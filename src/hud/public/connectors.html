@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Junior — Connectors</title>
+<style>
+:root{--bg:#060a12;--card:#0e1826;--line:rgba(120,180,220,.14);--cyan:#42e6ff;--dim:#8fb0c8;--txt:#e6f3fb;--ok:#5dff9e;--bad:#ff6b86;--warn:#ffc65c}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--txt);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+ background-image:radial-gradient(ellipse 70% 40% at 50% -5%,rgba(66,230,255,.08),transparent)}
+.wrap{max-width:720px;margin:0 auto;padding:40px 22px 80px}
+h1{font-size:26px;font-weight:650;letter-spacing:-.01em;margin-bottom:4px}
+h1 .j{color:var(--cyan)}
+.sub{color:var(--dim);margin-bottom:26px}
+.sec{font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:var(--cyan);margin:26px 4px 12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
+.conn{background:var(--card);border:1px solid var(--line);border-radius:13px;padding:16px;display:flex;flex-direction:column;gap:8px}
+.conn .top{display:flex;align-items:center;gap:11px}
+.conn .ic{font-size:24px;width:38px;height:38px;display:grid;place-items:center;background:#08111c;border-radius:10px;flex:none}
+.conn .nm{font-weight:620} .conn .ds{color:var(--dim);font-size:12.5px;flex:1;min-height:34px}
+.st{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--dim)}
+.st .d{width:8px;height:8px;border-radius:50%}
+.st .d.on{background:var(--ok);box-shadow:0 0 7px var(--ok)} .st .d.off{background:#4a5b6b}
+.act{display:flex;gap:8px;margin-top:4px}
+button{border:none;border-radius:9px;padding:8px 14px;font:inherit;font-size:13px;font-weight:560;cursor:pointer}
+.add{background:var(--cyan);color:#04121a;flex:1} .add:hover{filter:brightness(1.08)}
+.rm{background:transparent;border:1px solid rgba(255,107,134,.4);color:var(--bad)} .rm:hover{background:rgba(255,107,134,.1)}
+.tg{background:transparent;border:1px solid var(--line);color:var(--txt)}
+.needs{display:flex;flex-direction:column;gap:6px;margin-top:6px}
+.needs input{background:#08111c;border:1px solid var(--line);border-radius:8px;color:var(--txt);padding:8px 10px;font:13px inherit;outline:none}
+.needs input:focus{border-color:var(--cyan)}
+.needs .hint{font-size:11px;color:var(--dim);margin:-2px 0 2px}
+.tools{font-size:11px;color:var(--ok)}
+.toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:var(--card);border:1px solid var(--cyan);color:var(--txt);padding:11px 18px;border-radius:10px;opacity:0;transition:.3s;pointer-events:none}
+.toast.show{opacity:1}
+.empty{color:var(--dim);font-size:13px;padding:8px 4px}
+a{color:var(--cyan)}
+.busy{opacity:.5;pointer-events:none}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1><span class="j">Junior</span> Connectors</h1>
+  <p class="sub">Plug Junior into your tools. One click to add, one to remove — takes effect instantly, no restart.</p>
+
+  <div class="sec">Installed</div>
+  <div class="grid" id="installed"></div>
+
+  <div class="sec">Add a connector</div>
+  <div class="grid" id="available"></div>
+
+  <div class="sec">Add any other connector</div>
+  <div class="conn" style="max-width:100%">
+    <div class="ds">Any MCP server works — paste its command. Nothing is limited to the list above.</div>
+    <div class="needs">
+      <div class="hint">Name (e.g. notion)</div><input id="cx-name" placeholder="notion">
+      <div class="hint">Command (e.g. npx, node, uvx)</div><input id="cx-cmd" placeholder="npx">
+      <div class="hint">Arguments (space-separated)</div><input id="cx-args" placeholder="-y @notionhq/notion-mcp-server">
+      <div class="hint">Env / tokens (KEY=value, one per line — optional)</div><input id="cx-env" placeholder="NOTION_TOKEN=secret_…">
+    </div>
+    <div class="act"><button class="add" onclick="addCustom()">Connect</button></div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+const $=id=>document.getElementById(id)
+const esc=s=>String(s??'').replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))
+function toast(t){const e=$('toast');e.textContent=t;e.classList.add('show');setTimeout(()=>e.classList.remove('show'),2800)}
+async function api(u,o){const r=await fetch('/api/'+u,o);return r.json()}
+
+async function load(){
+  const d=await api('connectors')
+  // installed
+  $('installed').innerHTML = d.installed.length ? d.installed.map(c=>{
+    const down = c.enabled && !c.connected               // enabled but not connected = needs attention
+    const status = !c.enabled ? 'disabled' : (c.connected ? 'connected' : 'down — needs reconnect')
+    return `<div class="conn"${down?' style="border-color:rgba(255,107,134,.4)"':''}>
+      <div class="top"><div class="ic">${c.icon}</div><div><div class="nm">${esc(c.name)}</div>
+        <div class="st"><span class="d ${c.connected&&c.enabled?'on':'off'}"${down?' style="background:var(--bad);box-shadow:0 0 7px var(--bad)"':''}></span>${status}</div></div></div>
+      <div class="ds">${esc(c.desc)}</div>
+      ${c.tools?`<div class="tools">${c.tools} tool${c.tools>1?'s':''} available</div>`:''}
+      ${down?'<div class="fix" style="color:var(--warn);font-size:12px">If it needs a sign-in (Google/Slack), open it once to authorize; otherwise Reconnect.</div>':''}
+      <div class="act">
+        ${down?`<button class="add" onclick="reconnect()">Reconnect</button>`:''}
+        <button class="tg" onclick="toggle('${esc(c.name)}',${!c.enabled})">${c.enabled?'Disable':'Enable'}</button>
+        <button class="rm" onclick="remove('${esc(c.name)}')">Remove</button>
+      </div>
+    </div>`}).join('') : '<div class="empty">No connectors yet — add one below.</div>'
+  // available
+  $('available').innerHTML = d.available.map(c=>`
+    <div class="conn" id="cat-${c.id}">
+      <div class="top"><div class="ic">${c.icon}</div><div class="nm">${esc(c.name)}</div></div>
+      <div class="ds">${esc(c.desc)}</div>
+      <div class="needs" id="needs-${c.id}">${(c.needs||[]).map(n=>`
+        <div class="hint">${esc(n.label)}${n.hint?` — ${esc(n.hint)}`:''}</div>
+        <input data-k="${esc(n.key)}" placeholder="${esc(n.label)}" ${n.default?`value="${esc(n.default)}"`:''}>
+      `).join('')}</div>
+      <div class="act"><button class="add" onclick="add('${c.id}')">${(c.needs||[]).length?'Connect':'Add'}</button></div>
+    </div>`).join('')
+}
+async function add(id){
+  const card=$('cat-'+id); card.classList.add('busy')
+  const values={}; $('needs-'+id).querySelectorAll('input').forEach(i=>values[i.dataset.k]=i.value)
+  const r=await api('connectors/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,values})})
+  card.classList.remove('busy')
+  if(r.ok){toast(`${r.connector} connected — ${r.tools} tools live ✓`);load()}else{toast('Failed: '+(r.error||'?'))}
+}
+async function remove(name){
+  const r=await api('connectors/remove',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name})})
+  if(r.ok){toast(`Removed ${name}`);load()}else{toast('Failed: '+(r.error||'?'))}
+}
+async function toggle(name,enabled){
+  const r=await api('connectors/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,enabled})})
+  if(r.ok){toast(`${name} ${enabled?'enabled':'disabled'}`);load()}else{toast('Failed: '+(r.error||'?'))}
+}
+async function reconnect(){
+  toast('Reconnecting…')
+  await api('connectors/reconnect',{method:'POST'})
+  toast('Reconnected'); load()
+}
+async function addCustom(){
+  const name=$('cx-name').value.trim(),command=$('cx-cmd').value.trim(),args=$('cx-args').value.trim(),env=$('cx-env').value.trim()
+  if(!name||!command){toast('Name and command are required');return}
+  toast('Connecting…')
+  const r=await api('connectors/add-custom',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,command,args,env})})
+  if(r.ok){toast(`${r.connector} connected — ${r.tools} tools ✓`);['cx-name','cx-cmd','cx-args','cx-env'].forEach(i=>$(i).value='');load()}
+  else{toast('Failed: '+(r.error||'?'))}
+}
+load()
+// auto-refresh every 15s so a dropped connector turns red on its own (connector health loop)
+setInterval(load, 15000)
+</script>
+</body>
+</html>

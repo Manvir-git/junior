@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Junior — Personal AI Assistant</title>
+<meta name="description" content="Junior is a private, on-device AI assistant for iOS and macOS. Voice-first, multilingual (English · Hindi · Punjabi), and local by design.">
+<style>
+  :root { --bg:#0b0b13; --bg2:#12101f; --fg:#f2f0fa; --fg2:#b9b4cc; --fg3:#7d7794; --acc:#7a53db; --acc2:#a58bf0; }
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:linear-gradient(165deg,var(--bg) 30%,var(--bg2)); color:var(--fg);
+         font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;
+         min-height:100vh; display:flex; flex-direction:column; }
+  main { flex:1; max-width:880px; margin:0 auto; padding:9rem 2rem 4rem; }
+  .orb { width:72px; height:72px; border-radius:50%;
+         background:radial-gradient(circle at 32% 26%, #b79bff 0%, #7a53db 42%, #2c1f57 100%);
+         box-shadow:0 0 60px rgba(122,83,219,.45); margin-bottom:2.2rem; }
+  h1 { font-size:clamp(2.4rem,6vw,3.8rem); letter-spacing:-.02em; line-height:1.12; font-weight:700; }
+  h1 span { color:var(--acc2); }
+  .tag { margin-top:1.4rem; font-size:1.18rem; color:var(--fg2); max-width:36rem; }
+  .points { margin-top:3.6rem; display:grid; gap:1.1rem; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); }
+  .pt { background:rgba(255,255,255,.045); border:1px solid rgba(255,255,255,.08);
+        border-radius:14px; padding:1.15rem 1.3rem; }
+  .pt b { display:block; margin-bottom:.3rem; font-size:.98rem; }
+  .pt p { font-size:.9rem; color:var(--fg3); }
+  .status { margin-top:3.4rem; display:inline-block; font-size:.85rem; color:var(--acc2);
+            border:1px solid rgba(165,139,240,.35); border-radius:999px; padding:.4rem 1rem; }
+  footer { text-align:center; padding:2rem; color:var(--fg3); font-size:.85rem; }
+  a { color:var(--acc2); text-decoration:none; }
+</style>
+</head>
+<body>
+<main>
+  <div class="orb"></div>
+  <h1>Junior<br><span>a personal AI assistant that actually knows you.</span></h1>
+  <p class="tag">Voice-first assistant for iPhone and Mac. Junior handles your music, reminders,
+  research, messages and daily briefings — in English, Hindi and Punjabi, with on-device wake-word
+  detection and a local-first brain. Private by architecture, not by promise.</p>
+
+  <div class="points">
+    <div class="pt"><b>Voice, done properly</b><p>Custom wake word, code-switched speech recognition tuned for Indian languages, and instant barge-in.</p></div>
+    <div class="pt"><b>Local-first</b><p>The reasoning model, memory and personal data live on your own hardware — not in someone else's cloud.</p></div>
+    <div class="pt"><b>Learns you</b><p>Routines, music taste, people and habits — Junior builds a living model of your day and gets sharper with use.</p></div>
+    <div class="pt"><b>Everywhere you are</b><p>iPhone, Mac, watch sensors and home devices, stitched into one continuous assistant.</p></div>
+  </div>
+
+  <div class="status">In private development · iOS &amp; macOS</div>
+</main>
+<footer>© 2026 Junior Design · Punjab, India · <a href="mailto:manvir@juniordesign.uk">manvir@juniordesign.uk</a></footer>
+</body>
+</html>
