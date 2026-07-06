@@ -445,6 +445,7 @@ export function updateWorkingMemory(summaries) {
       action:     s.actionDescription,
       urgency:    s.urgency,
       detectedAt: s.savedAt,
+      messageAt:  s.endedAt,     // when the MESSAGE happened — freshness gates use this, not savedAt
       source:     'message_reader',
     })
   }
@@ -473,10 +474,14 @@ export function updateWorkingMemory(summaries) {
 // ── Check urgent messages ─────────────────────────────────────────────────────
 
 export function checkUrgentMessages(summaries, state) {
+  // Same freshness rule as getUnansweredActions: an urgent ping is only urgent if the MESSAGE is
+  // recent — a reconnect/rewind reprocessing week-old conversations must not fire "urgent" alerts.
+  const cutoff = Date.now() - 48 * 3600e3
   const urgent = summaries.filter(s =>
     s.actionNeeded &&
     (s.urgency === 'high' || s.urgency === 'medium') &&
-    !s.chatName?.includes('@g.us')
+    !s.chatName?.includes('@g.us') &&
+    new Date(s.endedAt || 0).getTime() >= cutoff
   )
   const notified = Array.isArray(state.notifiedItems) ? state.notifiedItems : []
   return urgent.filter(s => {
@@ -717,7 +722,16 @@ export async function getRecentSummaries(limit = 10) {
 export async function getUnansweredActions() {
   try {
     const working = JSON.parse(fs.readFileSync(MEMORY_FILES.WORKING, 'utf8'))
-    return (working.pendingFollowUps || []).filter(f => f.source === 'message_reader')
+    // FRESHNESS GATE: only messages from the last 48h may drive a proactive "should I draft a
+    // reply?". After a WhatsApp reconnect or a cursor rewind, OLD conversations get (re)processed
+    // and landed here looking new — Junior twice offered to draft replies to days-old messages.
+    // A follow-up's window is measured from when the MESSAGE happened, not when we processed it.
+    const cutoff = Date.now() - 48 * 3600e3
+    return (working.pendingFollowUps || []).filter(f => {
+      if (f.source !== 'message_reader') return false
+      const when = new Date(f.messageAt || f.endedAt || f.detectedAt || 0).getTime()
+      return when >= cutoff
+    })
   } catch {
     return []
   }

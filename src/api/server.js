@@ -225,9 +225,15 @@ let lastBrainUse = 0
 
 function appendChat(role, content, meta = {}) {
   lastBrainUse = Date.now()
+  const entry = { role, content, ts: new Date().toISOString(), ...meta }
   try {
-    fss.appendFileSync(CHAT_FILE, JSON.stringify({ role, content, ts: new Date().toISOString(), ...meta }) + '\n')
+    fss.appendFileSync(CHAT_FILE, JSON.stringify(entry) + '\n')
   } catch {}
+  // REAL-TIME chat sync: push every appended message down the live SSE socket, so the phone's chat
+  // tab updates the moment anything lands (a voice-command reply, a proactive line, a reply
+  // triggered from the other phone) — no refresh, no polling. SSE is a held-open TCP stream:
+  // the server pushes, the client renders. sendToPhone no-ops when no client is connected.
+  try { sendToPhone('chat', entry) } catch {}
   // When Junior speaks, open a short follow-up window so the user's next reply isn't gated as
   // "ambient" — this is what lets a back-and-forth conversation actually work.
   if (role === 'assistant' && content?.trim()) {

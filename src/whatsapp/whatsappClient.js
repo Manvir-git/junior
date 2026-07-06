@@ -89,13 +89,31 @@ client.on('message_ack', _stamp)
 client.on('change_state', _stamp)
 
 let _reviving = false
+let _reviveFails = 0
 async function reviveClient(reason) {
   if (_reviving || _destroying) return
   _reviving = true
   console.warn(`[whatsapp] watchdog: ${reason} — reinitializing client`)
   try { await client.destroy() } catch {}
   await new Promise(r => setTimeout(r, 3000))
-  try { await client.initialize() } catch (e) { console.error('[whatsapp] revive failed:', e.message) }
+  try {
+    await client.initialize()
+    _reviveFails = 0
+  } catch (e) {
+    console.error('[whatsapp] revive failed:', e.message)
+    _reviveFails++
+    // DETERMINISTIC SELF-FIX for the revive deadlock: "browser is already running" means destroy()
+    // failed to kill our own Chromium, and no amount of in-process retrying can ever succeed — the
+    // watchdog looped this exact failure for TWO DAYS (Jul 4–6) while Junior told the user a QR
+    // rescan was needed (it wasn't; the session was valid). A process exit is the one reliable
+    // cleanup: pm2 restarts us fresh, the orphan dies with the process group, LocalAuth re-links
+    // with no QR. Exit after 3 consecutive failures or on the known-fatal message.
+    if (_reviveFails >= 3 || /browser is already running/i.test(e.message)) {
+      console.error(`[whatsapp] revive is deadlocked (${_reviveFails} fails) — exiting for a clean pm2 restart (no QR needed, session persists)`)
+      try { const { execSync } = await import('child_process'); execSync('rm -f .wwebjs_auth/session/Singleton* 2>/dev/null') } catch {}
+      process.exit(1)
+    }
+  }
   _lastEventAt = Date.now()
   _reviving = false
 }
