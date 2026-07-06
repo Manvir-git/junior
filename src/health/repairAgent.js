@@ -168,7 +168,7 @@ function verifyOrRevert(backupHash) {
   } catch (e) { return { ok: true, changed: [] } }   // verification itself failing must not revert good work
 }
 
-function escalateToClaude(issue, context, force = false) {
+async function escalateToClaude(issue, context, force = false) {
   if (!existsSync(CLAUDE_BIN)) {
     log({ layer: 2, issue, result: 'claude_unavailable' })
     return { ok: false, reason: 'claude binary not found' }
@@ -259,7 +259,7 @@ export async function runRepair(staleReport, notify = null, { force = false } = 
       `PM2 processes:`,
       safePmList(),
     ].join('\n')
-    const claude = escalateToClaude(`${s.name} pipeline is stale and auto-restart did not help`, context, force)
+    const claude = await escalateToClaude(`${s.name} pipeline is stale and auto-restart did not help`, context, force)
     if (claude.budgetSkipped) skipped.push({ file: s.file, reason: claude.reason })
     else escalated.push({ file: s.file, claude: claude.ok ? 'proposal_saved' : claude.reason })
   }
@@ -304,7 +304,7 @@ export async function runSystemRepair(notify = null) {
 
   // Still broken → ONE Claude escalation with the full system report as context.
   const issue = `System supervisor reports ${after.summary.fails} unresolved issue(s) after auto-remediation`
-  const claude = escalateToClaude(issue, formatReport(after) + '\n\nUnresolved:\n' + reportForLLM(after))
+  const claude = await escalateToClaude(issue, formatReport(after) + '\n\nUnresolved:\n' + reportForLLM(after))
 
   if (notify) {
     const parts = []
