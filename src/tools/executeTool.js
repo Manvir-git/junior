@@ -17,6 +17,11 @@ import { controlYTMusic, getCurrentYTTrack, searchAndPlayYT, playYouTubeVideo } 
 import { enqueueDeviceCommand } from '../features/media/deviceCommands.js'
 import { sendPush } from './apns.js'
 
+// CONTRACT BOUNDARY (observe mode): every call passes validateCall (missing/undeclared/mistyped
+// inputs logged, trivial small-model slips coerced — "5" → 5) and every result validateResult.
+// Violations land in ~/.junior/contract_violations.jsonl, so implicit-contract bugs (the webSearch
+// shape class) surface AT the boundary instead of three layers up. Never blocks a call: the
+// contract layer failing falls straight through to raw dispatch.
 async function executeTool(toolCall, userId) {
   const name = toolCall.function?.name || toolCall.name
   let args = toolCall.function?.arguments || toolCall.arguments || {}
@@ -30,6 +35,22 @@ async function executeTool(toolCall, userId) {
     return await callMcpTool(name, args)
   }
 
+  try {
+    const { validateCall } = await import('./contracts.js')
+    args = validateCall(name, args).args
+  } catch (e) { console.warn('[contract] validateCall failed (ignored):', e.message) }
+
+  const result = await dispatchTool(name, args, userId)
+
+  try {
+    const { validateResult } = await import('./contracts.js')
+    validateResult(name, result)
+  } catch (e) { console.warn('[contract] validateResult failed (ignored):', e.message) }
+
+  return result
+}
+
+async function dispatchTool(name, args, userId) {
   switch (name) {
     case 'webSearch': {
       const { webSearch } = await import('./webSearch.js')
