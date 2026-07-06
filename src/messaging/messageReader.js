@@ -529,12 +529,28 @@ export async function runMessageReader() {
     urgent = checkUrgentMessages(allSummaries, state)
   } catch (e) {
     console.error('[messageReader] pipeline error:', e.message)
-  } finally {
+    // DO NOT advance the cursor past messages that never got processed — the old finally-block
+    // advanced unconditionally, so every run during a broken spell (e.g. the source-name mismatch)
+    // consumed its lines silently and they were skipped FOREVER (summaries stale 195h while the
+    // cursor sat at EOF). Retry next cycle instead. Poison-pill escape: after 3 consecutive
+    // failures on the same spot, advance past it so one bad line can't wedge the pipeline.
+    const fails = (state.consecutiveFails || 0) + 1
+    saveState({
+      ...state,
+      consecutiveFails: fails,
+      lastProcessedLine: fails >= 3 ? state.lastProcessedLine + newLineCount : state.lastProcessedLine,
+      lastRunAt: new Date().toISOString(),
+    })
+    if (fails >= 3) console.error(`[messageReader] 3 consecutive failures — skipping ${newLineCount} lines (poison-pill escape)`)
+    return { processed: 0, urgent: [] }
+  }
+  {
     const newNotifiedKeys = urgent.map(s => `${s.contact}__${s.topic}__${s.startedAt}`)
     saveState({
       lastProcessedLine: state.lastProcessedLine + newLineCount,
       lastRunAt:         new Date().toISOString(),
       notifiedItems:     [...(state.notifiedItems || []), ...newNotifiedKeys],
+      consecutiveFails:  0,
     })
   }
 
