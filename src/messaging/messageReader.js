@@ -673,12 +673,27 @@ export async function runRealtimeReader() {
     urgent = checkUrgentMessages(allSummaries, state)
   } catch (e) {
     console.error('[realtimeReader] pipeline error:', e.message)
-  } finally {
+    // Same cursor-safety as runMessageReader: this hot path fires on every inbound message,
+    // so an unconditional advance here consumes lines during a broken spell and skips them
+    // FOREVER (the cursor parks at EOF and summaries go stale even after restarts). Hold the
+    // cursor and retry next cycle. Poison-pill escape after 3 consecutive fails on the same spot.
+    const fails = (state.consecutiveFails || 0) + 1
+    saveState({
+      ...state,
+      consecutiveFails: fails,
+      lastProcessedLine: fails >= 3 ? state.lastProcessedLine + newLineCount : state.lastProcessedLine,
+      lastRunAt: new Date().toISOString(),
+    })
+    if (fails >= 3) console.error(`[realtimeReader] 3 consecutive failures — skipping ${newLineCount} lines (poison-pill escape)`)
+    return { processed: 0, urgent: [] }
+  }
+  {
     const newNotifiedKeys = urgent.map(s => `${s.contact}__${s.topic}__${s.startedAt}`)
     saveState({
       lastProcessedLine: state.lastProcessedLine + newLineCount,
       lastRunAt:         new Date().toISOString(),
       notifiedItems:     [...(state.notifiedItems || []), ...newNotifiedKeys],
+      consecutiveFails:  0,
     })
   }
 
