@@ -325,6 +325,39 @@ async function summariseHistory(messages) {
   return res.content || ''
 }
 
+// Pure-arithmetic detector + evaluator. CONSERVATIVE by design: it answers only when the message
+// is unambiguously a calculation ("what is 25 times 8", "12% of 4500", "144 / 12") and returns
+// null for everything else — a false null costs one LLM round; a false answer would be a wrong
+// reply, so the residue must validate to strictly numbers + operators before anything evaluates.
+function solveArithmetic(message) {
+  if (!message || message.length > 80) return null
+  let s = message.toLowerCase().trim()
+    .replace(/^(hey junior|junior)[,\s]+/i, '')
+    .replace(/^(what is|what'?s|whats|calculate|compute|how much is|solve)\b/i, '')
+    .replace(/[?=]+\s*$/, '')
+    .trim()
+  // "12% of 4500" → (12/100)*(4500)
+  s = s.replace(/(\d+(?:\.\d+)?)\s*(?:%|percent)\s+of\s+(\d+(?:\.\d+)?)/g, '(($1/100)*($2))')
+  // word operators → symbols (word boundaries so "minutes" ≠ "minus")
+  s = s.replace(/\bmultiplied by\b|\btimes\b/g, '*')
+       .replace(/\bdivided by\b|\bover\b/g, '/')
+       .replace(/\bplus\b/g, '+')
+       .replace(/\bminus\b/g, '-')
+       .replace(/,(?=\d{3}\b)/g, '')          // 1,000 → 1000
+       .replace(/\bx\b/g, '*')
+  // Must be ONLY numbers/operators now, with ≥2 numbers and ≥1 operator — else not pure math.
+  if (!/^[\d+\-*/(). ]+$/.test(s)) return null
+  if ((s.match(/\d+(?:\.\d+)?/g) || []).length < 2) return null
+  if (!/[+\-*/]/.test(s)) return null
+  if (/[+\-*/]{3,}/.test(s)) return null       // garbage like "5 +++ 3"
+  try {
+    const val = Function(`"use strict"; return (${s})`)()
+    if (typeof val !== 'number' || !isFinite(val)) return null
+    const rounded = Math.round(val * 1e6) / 1e6
+    return String(rounded)
+  } catch { return null }
+}
+
 async function checkPrivacyIntent(message, currentApp) {
   // Narrow pattern — only fires on actual privacy-command syntax, not common words like "stop", "read", "see"
   const PRIVACY_QUICK = /\b(private mode|go private|don'?t (read|look|watch|see)|stop (reading|watching|looking)|mat dekh|what (are you|r u) (reading|watching|looking)|hide (from|my)|ignore my (chats?|messages?|whatsapp|telegram))\b/i
@@ -1130,8 +1163,18 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
     saveState(state)
   }
 
-  // intercept: user acting on pending file list
-  const pendingFileList = state.pendingAttachmentList?.[userId] ?? null
+  // intercept: user acting on pending file list.
+  // TTL 10 min: this is a REPLY to a list Junior just showed — a list from an old session must not
+  // eat unrelated messages ("what is 1,000 minus 250" → "Resume (1).pdf added" because the stale
+  // list matched the "1"; state-decay class, caught live 2026-07-06).
+  let pendingFileList = state.pendingAttachmentList?.[userId] ?? null
+  const pendingListAge = Date.now() - (state.pendingAttachmentListAt?.[userId] || 0)
+  if (pendingFileList && pendingListAge > 10 * 60e3) {
+    delete state.pendingAttachmentList[userId]
+    saveState(state)
+    pendingFileList = null
+    console.log('[files] pending file list expired (age > 10min) — cleared')
+  }
   if (pendingFileList && pendingFileList.length > 0) {
     let targetIdx = -1
     if (bareNumber) {
@@ -1143,7 +1186,10 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
     } else if (/\b(third|3rd)\b/.test(msgNorm)) {
       targetIdx = 2
     } else {
-      const inlineNum = msgNorm.match(/\b(\d+)\b/)
+      // A digit only counts as a PICK when the message is pick-shaped ("file 2", "send 2",
+      // "use number 2") — not any digit anywhere in any sentence (that ate ordinary messages).
+      const pickShaped = msgNorm.length <= 30 && /\b(file|number|no\.?|pick|choose|send|use|option|that)\b/.test(msgNorm)
+      const inlineNum = pickShaped ? msgNorm.match(/\b(\d+)\b/) : null
       if (inlineNum) targetIdx = parseInt(inlineNum[1], 10) - 1
     }
 
@@ -1576,7 +1622,20 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   let iterations = 0
   let finalResponse = null
   let lastCallWasError = false
+  let lastOverrideContent = null   // circuit breaker: same no-tool reply twice → accept, stop retrying
   const calledTools = new Set()
+
+  // fast-path: pure arithmetic answered deterministically — no LLM, no tools, ~0ms. Measured
+  // 2026-07-06: "what is 25 times 8" was intent-routed to a TOOL tier, answered "200." correctly at
+  // iteration 0, then the no-tool-call OVERRIDE re-ran the identical prompt 3 more times → 75s for
+  // grade-school math. Math has one right answer; a calculator produces it, not a model.
+  {
+    const mathAns = solveArithmetic(effectiveMessage)
+    if (mathAns !== null) {
+      console.log(`[agent] math fast-path: "${effectiveMessage}" → ${mathAns}`)
+      return mathAns
+    }
+  }
 
   // fast-path: job discovery commands skip the LLM entirely.
   // Natural phrasings included — "any new jobs for me" got a useless "check Naukri" web-search
@@ -1887,6 +1946,18 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
           )
 
         if (isHallucination) {
+          // CIRCUIT BREAKER: if the previous OVERRIDE retry produced this SAME reply again, the
+          // model has a stable answer and re-asking is pure waste — measured 2026-07-06: identical
+          // "200." re-generated 3× (once per iteration, ~15s each) before the loop gave up and
+          // returned it anyway. Same content twice = accept it now. (Promises/limitations are
+          // excluded: repeating "I'm looking into it" is still a hallucination, keep forcing.)
+          if (!promisedAction && !claimedLimitation && lastOverrideContent
+              && content.trim() === lastOverrideContent) {
+            console.log('[agent] override circuit-breaker: identical reply twice — accepting it')
+            finalResponse = content
+            break
+          }
+          lastOverrideContent = content.trim()
           console.log(`[agent] no tool call detected — retrying with OVERRIDE (iter ${iterations})`)
 
           // Guard against ambient false-triggers: if the model gave a COHERENT reply that music is

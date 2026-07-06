@@ -141,6 +141,10 @@ async function dispatchTool(name, args, userId) {
       const state = loadState()
       if (!state.pendingAttachmentList) state.pendingAttachmentList = {}
       state.pendingAttachmentList[userId] = matches
+      // Timestamp for TTL: a stale list must not hijack unrelated messages days later — "what is
+      // 1,000 minus 250" got answered with "Resume (1).pdf added" because an old list ate the "1".
+      if (!state.pendingAttachmentListAt) state.pendingAttachmentListAt = {}
+      state.pendingAttachmentListAt[userId] = Date.now()
       saveState(state)
 
       const list = matches.map((f, i) =>
