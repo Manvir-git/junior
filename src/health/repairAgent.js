@@ -48,15 +48,21 @@ function recordRemediation(file) {
   a[file] = { lastTs: new Date().toISOString(), count: (a[file]?.count || 0) + 1 }
   saveAttempts(a)
 }
-const CLAUDE_BIN      = process.env.CLAUDE_CODE_EXECPATH
-  || '/Users/manvirsingh/.vscode/extensions/anthropic.claude-code-2.1.185-darwin-arm64/resources/native-binary/claude'
+// Resolve the Claude binary dynamically — the hardcoded 2.1.185 extension path went stale on every
+// VS Code extension update (current install is 2.1.19x), silently disabling all escalations.
+const CLAUDE_BIN = process.env.CLAUDE_CODE_EXECPATH
+  || (() => { try {
+        return execSync('ls -d ~/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude 2>/dev/null | sort -V | tail -1',
+                        { encoding: 'utf8', shell: '/bin/zsh', timeout: 10000 }).trim()
+      } catch { return '' } })()
+  || (() => { try { return execSync('which claude', { encoding: 'utf8', timeout: 5000 }).trim() } catch { return '' } })()
 
 // ── Claude usage budget — protects the subscription's daily limit ────────────
 // The Claude CLI uses Manvir's subscription, not pay-per-token API. These caps ensure
 // the self-healer can NEVER burn through the daily usage limit: at most N escalations
 // per day, and the SAME issue can't be re-escalated within a cooldown window.
-const MAX_ESCALATIONS_PER_DAY = 3
-const ISSUE_COOLDOWN_H        = 12
+const MAX_ESCALATIONS_PER_DAY = 5   // 20x subscription — Opus sessions affordable, still capped
+const ISSUE_COOLDOWN_H        = 6
 
 function loadBudget() {
   const today = new Date().toISOString().slice(0, 10)
@@ -130,9 +136,38 @@ function safeRemediate(file) {
   }
 }
 
-// ── Layer 2: escalate to Claude (diagnosis only — safe, no destructive edits) ──
-// Returns Claude's analysis text. Claude runs headless in the project dir; without
-// --dangerously-skip-permissions it cannot apply destructive edits, so this is read-only.
+// ── Layer 2: escalate to Claude — FIX mode with a git safety net ──────────────
+// Claude (Opus, 20x subscription) may now actually EDIT code to fix the issue — but only after a
+// git backup commit is taken, so ANY damage is one `git reset --hard <hash>` away. After the run,
+// every modified .js file is syntax-checked; if any fails, the repo auto-reverts to the backup.
+// ARCHITECTURE.md at the repo root is the reference map Claude is told to read first.
+
+// Take a pre-repair backup commit; returns its hash (or null if nothing to commit / git failed).
+function gitBackup(label) {
+  try {
+    execSync('git add -A', { cwd: PROJECT_DIR, stdio: 'pipe', timeout: 30000 })
+    execSync(`git commit -q -m "pre-repair backup: ${label.replace(/"/g, '')}" --allow-empty`,
+             { cwd: PROJECT_DIR, stdio: 'pipe', timeout: 30000 })
+    return execSync('git rev-parse --short HEAD', { cwd: PROJECT_DIR, encoding: 'utf8', timeout: 10000 }).trim()
+  } catch (e) { return null }
+}
+
+// Syntax-check every .js modified since the backup; revert ALL of it if any file is broken.
+function verifyOrRevert(backupHash) {
+  try {
+    const changed = execSync(`git diff --name-only ${backupHash}`, { cwd: PROJECT_DIR, encoding: 'utf8', timeout: 15000 })
+      .split('\n').filter(f => f.endsWith('.js'))
+    for (const f of changed) {
+      const chk = spawnSync('node', ['--check', f], { cwd: PROJECT_DIR, encoding: 'utf8', timeout: 15000 })
+      if (chk.status !== 0) {
+        execSync(`git reset --hard ${backupHash}`, { cwd: PROJECT_DIR, stdio: 'pipe', timeout: 30000 })
+        return { ok: false, reverted: true, broken: f, error: (chk.stderr || '').slice(0, 300) }
+      }
+    }
+    return { ok: true, changed }
+  } catch (e) { return { ok: true, changed: [] } }   // verification itself failing must not revert good work
+}
+
 function escalateToClaude(issue, context) {
   if (!existsSync(CLAUDE_BIN)) {
     log({ layer: 2, issue, result: 'claude_unavailable' })
@@ -146,25 +181,46 @@ function escalateToClaude(issue, context) {
     return { ok: false, reason: allowed.reason, budgetSkipped: true }
   }
   recordEscalation(issueKey)
+
+  // SAFETY NET first: snapshot the codebase so Claude's edits are always revertible.
+  const backup = gitBackup(issue.slice(0, 50))
+
   const prompt = [
     'You are the senior engineer for "Junior", a local AI assistant (Node.js, PM2-managed, data in ~/.junior).',
-    'A self-monitor detected a problem the automatic remediation could NOT fix. Diagnose the ROOT CAUSE and propose a concrete, minimal fix.',
-    'Do NOT make any code edits. Output a short structured plan only: (1) likely root cause, (2) exact fix (commands or file+change), (3) risk level (safe/risky).',
+    'FIRST read ARCHITECTURE.md at the repo root — it maps every service, port and module.',
+    'A self-monitor detected a problem the automatic remediation could NOT fix. Find the ROOT CAUSE and FIX IT:',
+    'make the minimal, surgical code edit that resolves it. Match the surrounding code style. Do not refactor',
+    'unrelated code. If a pm2 restart is needed after your edit, say so on the last line as: RESTART: <name>.',
+    `A git backup commit (${backup || 'unavailable'}) was taken before you ran — your changes are revertible,`,
+    'so fix decisively rather than only proposing. If you are genuinely unsure, output a diagnosis instead.',
     '',
     `ISSUE: ${issue}`,
     `CONTEXT:\n${context}`,
   ].join('\n')
 
   try {
-    const res = spawnSync(CLAUDE_BIN, ['-p', prompt, '--model', 'claude-sonnet-4-6'], {
-      cwd: PROJECT_DIR, encoding: 'utf8', timeout: 180000, maxBuffer: 4 * 1024 * 1024,
+    const res = spawnSync(CLAUDE_BIN, ['-p', prompt, '--model', 'claude-opus-4-8', '--permission-mode', 'acceptEdits'], {
+      cwd: PROJECT_DIR, encoding: 'utf8', timeout: 600000, maxBuffer: 8 * 1024 * 1024,
     })
     const out = (res.stdout || '').trim() || (res.stderr || '').trim()
     if (!out) { log({ layer: 2, issue, result: 'empty_response' }); return { ok: false, reason: 'empty response' } }
-    const proposal = { ts: new Date().toISOString(), issue, diagnosis: out }
+
+    // Verify Claude's edits parse; auto-revert the whole attempt if anything is syntactically broken.
+    const verdict = backup ? verifyOrRevert(backup) : { ok: true, changed: [] }
+    const proposal = { ts: new Date().toISOString(), issue, backup, verdict, diagnosis: out.slice(0, 4000) }
     try { appendFileSync(PROPOSALS_FILE, JSON.stringify(proposal) + '\n') } catch {}
-    log({ layer: 2, issue, result: 'proposal_saved', chars: out.length })
-    return { ok: true, diagnosis: out }
+
+    if (!verdict.ok) {
+      log({ layer: 2, issue, result: 'reverted_bad_edit', broken: verdict.broken, backup })
+      return { ok: false, reason: `Claude's edit broke ${verdict.broken} — auto-reverted to ${backup}` }
+    }
+    // Honor a RESTART: <proc> instruction from the fix.
+    const restart = out.match(/^RESTART:\s*([\w-]+)/m)?.[1]
+    if (restart && /^junior-[\w-]+$/.test(restart)) {
+      try { execSync(`pm2 restart ${restart}`, { cwd: PROJECT_DIR, stdio: 'pipe', timeout: 30000 }) } catch {}
+    }
+    log({ layer: 2, issue, result: 'fix_applied', files: verdict.changed?.length || 0, backup, restarted: restart || null })
+    return { ok: true, diagnosis: out, backup, filesChanged: verdict.changed }
   } catch (e) {
     log({ layer: 2, issue, result: 'error', error: e.message })
     return { ok: false, reason: e.message }
