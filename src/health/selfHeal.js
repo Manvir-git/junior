@@ -18,7 +18,7 @@ const NAG_COOLDOWN_H = 12   // don't re-notify about the same issue more than on
 function loadState() { try { return JSON.parse(readFileSync(STATE, 'utf8')) } catch { return {} } }
 function saveState(s) { try { writeFileSync(STATE, JSON.stringify(s)) } catch {} }
 
-export async function runSelfHeal({ notify = deliver } = {}) {
+export async function runSelfHeal({ notify = deliver, force = false } = {}) {
   // 1. Supervisor → stale data pipelines. Adapt to the shape runRepair expects, then let it
   //    auto-heal (restart owner / clear WhatsApp lock / escalate to a Claude proposal).
   let sup = null
@@ -27,7 +27,8 @@ export async function runSelfHeal({ notify = deliver } = {}) {
     file: p.output, name: p.name, ageH: p.ageH, maxAgeH: p.maxAgeH, critical: true,
   }))
   let repair = { repaired: [], escalated: [] }
-  if (stale.length) { try { repair = await runRepair({ stale }, null) } catch (e) { console.warn('[selfheal] repair error:', e.message) } }
+  // force=true (user explicitly asked to heal) bypasses the daily Claude budget and heals everything.
+  if (stale.length) { try { repair = await runRepair({ stale }, null, { force }) } catch (e) { console.warn('[selfheal] repair error:', e.message) } }
 
   // 2. Active tool probe (catches dead/empty/auth failures passive scanning misses).
   const probe = await probeTools()

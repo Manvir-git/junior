@@ -1581,6 +1581,26 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   // fast-path: job discovery commands skip the LLM entirely.
   // Natural phrasings included — "any new jobs for me" got a useless "check Naukri" web-search
   // answer instead of running HIS pipeline (2026-07-05).
+  // Explicit self-heal — the user directly telling Junior to fix itself BYPASSES the daily Claude
+  // budget (the cap only governs AUTONOMOUS healing). Heals everything stale, not just critical.
+  if (/\b(heal (your\s?self|ur\s?self|junior)?|fix (whatever'?s?|what'?s?|the)?\s*(broken|stale|wrong)|self[-\s]?heal|repair (your\s?self|ur\s?self|junior|whatever'?s? broken))\b/i.test(effectiveMessage)) {
+    try {
+      await send('🩺 Full self-heal now — Opus fixing whatever\'s broken (budget bypassed, you asked directly)…')
+      const { runSelfHeal } = await import('../health/selfHeal.js')
+      const r = await runSelfHeal({ notify: null, force: true })
+      const rep = r.repair || {}
+      const parts = []
+      if (rep.repaired?.length)  parts.push(`auto-fixed: ${rep.repaired.map(x => x.action || x.file).join(', ')}`)
+      if (rep.escalated?.length) parts.push(`Opus repaired: ${rep.escalated.map(x => x.file).join(', ')}`)
+      if (r.probe?.needsAuth?.length) parts.push(`needs your sign-in: ${r.probe.needsAuth.map(x => x.name).join(', ')}`)
+      if (!parts.length) parts.push(r.stale?.length ? 'ran repairs — see repair_proposals.jsonl' : 'nothing stale — all pipelines fresh ✓')
+      finalResponse = `Self-heal done. ${parts.join(' · ')}`
+    } catch (e) {
+      finalResponse = `Self-heal hit an error: ${e.message}`
+    }
+    return finalResponse || ''
+  }
+
   if (/\b(run job search|find (?:me )?jobs|job discovery|search jobs now|any (?:new )?jobs|jobs? for me|job openings for me|naukri (?:dhund|dekh))\b/i.test(effectiveMessage)) {
     try {
       const { runDiscovery } = await import('../jobDiscovery.js')

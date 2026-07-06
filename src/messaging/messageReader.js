@@ -110,7 +110,7 @@ export function groupIntoConversations(messages) {
   // Group by thread key
   const threads = {}
   for (const m of deduped) {
-    const isWA = m.source === 'whatsapp_x' || m.source === 'whatsapp'
+    const isWA = m.source === 'whatsapp_x' || m.source === 'whatsapp' || m.source === 'whatsapp_web'
     const threadKey = isWA ? (m.chatJid || m.senderJid || 'unknown') : (m.contact || 'unknown')
     // Skip channels, newsletters, and status broadcasts — these are one-way spam/announcements,
     // not personal conversations. Ingesting them pollutes people models (e.g. a job-spam channel
@@ -141,7 +141,7 @@ export function groupIntoConversations(messages) {
       if (!seg.length) continue
       const first = seg[0]
       const last  = seg[seg.length - 1]
-      const isWA  = first.source === 'whatsapp_x' || first.source === 'whatsapp'
+      const isWA  = first.source === 'whatsapp_x' || first.source === 'whatsapp' || first.source === 'whatsapp_web'
       const trimmed = seg.slice(-MAX_MESSAGES_PER_CONVERSATION)
       conversations.push({
         contact:      isWA ? (first.senderJid || threadKey) : (first.contact || threadKey),

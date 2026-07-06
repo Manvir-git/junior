@@ -168,17 +168,22 @@ function verifyOrRevert(backupHash) {
   } catch (e) { return { ok: true, changed: [] } }   // verification itself failing must not revert good work
 }
 
-function escalateToClaude(issue, context) {
+function escalateToClaude(issue, context, force = false) {
   if (!existsSync(CLAUDE_BIN)) {
     log({ layer: 2, issue, result: 'claude_unavailable' })
     return { ok: false, reason: 'claude binary not found' }
   }
-  // Budget gate — never burn the daily Claude subscription limit.
+  // Budget gate — never burn the daily Claude subscription limit ON AUTONOMOUS runs. When the USER
+  // explicitly asks Junior to heal (force=true), the cap is bypassed — they asked for it.
   const issueKey = issue.slice(0, 60)
-  const allowed = canEscalate(issueKey)
-  if (!allowed.ok) {
-    log({ layer: 2, issue, result: 'budget_skip', reason: allowed.reason })
-    return { ok: false, reason: allowed.reason, budgetSkipped: true }
+  if (!force) {
+    const allowed = canEscalate(issueKey)
+    if (!allowed.ok) {
+      log({ layer: 2, issue, result: 'budget_skip', reason: allowed.reason })
+      return { ok: false, reason: allowed.reason, budgetSkipped: true }
+    }
+  } else {
+    log({ layer: 2, issue, result: 'user_forced' })
   }
   recordEscalation(issueKey)
 
@@ -231,9 +236,11 @@ function escalateToClaude(issue, context) {
 // Called by the health monitor with the stale report. For each critical stale source:
 // try Layer 1; if it's still broken after a moment, escalate to Claude for a proposal.
 // notify(msg) surfaces outcomes to the user (push/SSE).
-export async function runRepair(staleReport, notify = null) {
-  const criticals = (staleReport?.stale || []).filter(s => s.critical)
-  if (!criticals.length) return { repaired: [], escalated: [] }
+export async function runRepair(staleReport, notify = null, { force = false } = {}) {
+  const all = staleReport?.stale || []
+  // Autonomous: only CRITICAL stale sources. User-forced ("heal yourself"): EVERYTHING stale.
+  const criticals = force ? all : all.filter(s => s.critical)
+  if (!criticals.length) return { repaired: [], escalated: [], skipped: [] }
 
   const repaired = []
   const escalated = []
@@ -252,7 +259,7 @@ export async function runRepair(staleReport, notify = null) {
       `PM2 processes:`,
       safePmList(),
     ].join('\n')
-    const claude = escalateToClaude(`${s.name} pipeline is stale and auto-restart did not help`, context)
+    const claude = escalateToClaude(`${s.name} pipeline is stale and auto-restart did not help`, context, force)
     if (claude.budgetSkipped) skipped.push({ file: s.file, reason: claude.reason })
     else escalated.push({ file: s.file, claude: claude.ok ? 'proposal_saved' : claude.reason })
   }
