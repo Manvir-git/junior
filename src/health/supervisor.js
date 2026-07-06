@@ -94,6 +94,13 @@ function toolErrorScan(limit = 80) {
 function ollamaUp() {
   try { execSync(`curl -s -m 3 ${OLLAMA_URL}/api/tags`, { encoding: 'utf8' }); return true } catch { return false }
 }
+// WhatsApp ingestion is EVENT-DRIVEN — x_messages.jsonl only grows when a message actually
+// arrives, so a stale file can't tell "client died" from "no one messaged for a day". Probe the
+// live connection instead. Returns true (linked), false (server up but not linked), null (unknown).
+function whatsappConnected() {
+  try { return JSON.parse(execSync('curl -s -m 3 http://localhost:3850/status', { encoding: 'utf8' })).ready === true }
+  catch { return null }
+}
 function modelsPresent() {
   try {
     const out = execSync('ollama list', { encoding: 'utf8', timeout: 8000 })
@@ -127,7 +134,16 @@ export async function runSupervisor() {
     const fresh = a <= p.maxAgeH
     const ownerOnline = pm ? pm[p.owner] === 'online' : null
     let ok = fresh, note = ''
-    if (!fresh && ownerOnline === false) { ok = false; note = `output ${Math.round(a)}h stale AND ${p.owner} is DOWN` }
+    // WhatsApp ingestion is event-driven: stale mtime only means "broken" if the client is actually
+    // disconnected. Connected + quiet (no messages arrived) is HEALTHY — don't let the self-healer
+    // bounce a live session (or clear its Chrome lock) and escalate a non-problem to Claude.
+    if (!fresh && p.output === 'x_messages.jsonl') {
+      const connected = whatsappConnected()
+      if (connected === true) { ok = true; note = `${Math.round(a)}h since last message but WhatsApp client is CONNECTED → quiet, not broken` }
+      else if (connected === false) { ok = false; note = `WhatsApp client is UP but NOT linked (${Math.round(a)}h stale) → needs a QR re-link` }
+      else { ok = false; note = `output ${Math.round(a)}h stale and WhatsApp /status unreachable` }
+    }
+    else if (!fresh && ownerOnline === false) { ok = false; note = `output ${Math.round(a)}h stale AND ${p.owner} is DOWN` }
     else if (!fresh && ownerOnline === true) { ok = false; note = `output ${Math.round(a)}h stale but ${p.owner} is UP → likely logic bug` }
     else if (!fresh) { ok = false; note = `output ${Math.round(a)}h stale (max ${p.maxAgeH}h)` }
     return { name: p.name, owner: p.owner, output: p.output, ageH: Math.round(a * 10) / 10, maxAgeH: p.maxAgeH, ownerOnline, ok, note }
