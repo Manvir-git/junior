@@ -1714,22 +1714,31 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
     iterations = MAX_ITERATIONS
   }
 
+  // Tool selection happens ONCE per turn, not per iteration. Re-selecting inside the loop changed
+  // the toolset between iterations (15 → 3 after an override retry), and since ollama serializes
+  // the tools ahead of the conversation, a different tool list = a different prompt PREFIX = the
+  // whole ~6.5k-token KV cache evicted → 8-9s full re-prefill every iteration (measured 2026-07-06;
+  // stable-prefix iterations prefill in ~1.1s). Same turn, same tools, cache hits.
+  let turnTools = null
+  {
+    let intentTools = [...getToolsForIntent(intent), ...getMcpToolDefs()]
+    // Too many tools rot context + confuse a small model → keep only the most relevant ones.
+    if (intentTools.length > 14) {
+      const { selectTools } = await import('./toolSelector.js')
+      // rerank only on the heavy (complex) tier — it's internally gated to fire only when the
+      // shortlist is ambiguous, so clear-cut queries pay no LLM cost; voice stays fast.
+      intentTools = await selectTools(effectiveMessage, intentTools, { topK: 12, rerank: tier === 'complex' })
+    }
+    turnTools = intentTools
+  }
+
   while (iterations < MAX_ITERATIONS) {
     checkAbort()
     const tLLM = Date.now()
     console.log(`[agent] calling LLM (iteration ${iterations})...`)
     let response
     try {
-      // Built-in tools for this intent + any tools from connected MCP servers (filesystem,
-      // github, etc.). MCP tools are only offered on tool-capable (non-normal) turns.
-      let intentTools = [...getToolsForIntent(intent), ...getMcpToolDefs()]
-      // Too many tools rot context + confuse a small model → keep only the most relevant ones.
-      if (intentTools.length > 14) {
-        const { selectTools } = await import('./toolSelector.js')
-        // rerank only on the heavy (complex) tier — it's internally gated to fire only when the
-        // shortlist is ambiguous, so clear-cut queries pay no LLM cost; voice stays fast.
-        intentTools = await selectTools(effectiveMessage, intentTools, { topK: 12, rerank: tier === 'complex' })
-      }
+      const intentTools = turnTools
       // use tier (not model) so tools are sent even when both tiers share the same model string
       const activeTools = tier === 'normal' ? [] : (lastCallWasError ? [] : intentTools)
       // Stream when this is a final text response (after tools ran) or a normal-tier chat call

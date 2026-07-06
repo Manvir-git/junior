@@ -143,7 +143,9 @@ async function llmRerank(query, candidates, core) {
     const out = await callLLM([
       { role: 'system', content: 'You filter a tool shortlist. Given a user request and candidate tools, return ONLY a JSON array of the tool NAMES that could plausibly handle the request (1-4 names, most relevant first). No prose.' },
       { role: 'user', content: `Request: ${query}\n\nCandidates:\n${list}` },
-    ], null, MODELS.GEMMA, 0.1)
+      // maxTokens 48: the answer is a tiny JSON array — uncapped, gemma padded it with ~360
+      // thinking tokens (6+ seconds per agent iteration, measured 2026-07-06).
+    ], null, MODELS.GEMMA, 0.1, null, { maxTokens: 48 })
     const text = typeof out === 'string' ? out : (out?.content || '')
     const names = JSON.parse((text.match(/\[[\s\S]*\]/) || ['[]'])[0])
     if (!Array.isArray(names) || !names.length) return null

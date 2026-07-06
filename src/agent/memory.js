@@ -200,6 +200,18 @@ async function extractAndSaveMemory(userMessage, assistantResponse = '') {
       console.log('[memory] skipped — question detected')
       return []
     }
+    // STEP 1.5 — POSITIVE fact-signal gate: only pay for an LLM extraction when the message is
+    // fact-shaped. Greetings/chit-chat ("hey", "thanks", "nice") passed the command/question gates
+    // and burned an ollama round-trip on EVERY message just to return [] (1-2s of the latency on
+    // trivial turns). Facts are statements about someone/something enduring — detectable by pattern.
+    const hasFactSignal = msgLower.length >= 12 && (
+      /\b(my|our|i'?m|i am|i work|i live|i moved|i have|i got|i like|i love|i hate|i prefer|i usually|i always|i never|remember|call me|note that)\b/.test(msgLower)
+      || /\b(lives? in|works? (at|for)|moved to|birthday|anniversary|married|engaged|studies|studied|graduat|is my|are my|favou?rite)\b/.test(msgLower)
+    )
+    if (!hasFactSignal) {
+      console.log('[memory] skipped — no fact signal')
+      return []
+    }
 
     // STEP 2 — Extract facts via Ollama
     const contextLines = [`User said: "${userMessage}"`]
@@ -238,7 +250,8 @@ If no persistent fact, return exactly: []`,
     const res = await fetch(OLLAMA_URL + '/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: MODELS.GEMMA, messages, stream: false }),
+      body: JSON.stringify({ model: MODELS.GEMMA, messages, stream: false,
+                             options: { temperature: 0, num_predict: 220 } }),   // facts arrays are tiny — don't let gemma pad
       // extraction is auxiliary — it must never hang the turn on a stuck socket
       signal: AbortSignal.timeout(30000),
     })
