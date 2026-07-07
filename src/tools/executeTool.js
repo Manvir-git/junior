@@ -42,6 +42,30 @@ const DANGEROUS_TOOLS = new Set([
 ])
 export function isUntrustedSource(src) { return UNTRUSTED_SOURCES.has(String(src || '')) }
 
+// ── PER-TOOL DEADLINE ────────────────────────────────────────────────────────
+// A single tool dispatch never legitimately runs this long (the slowest real one observed is
+// ~50s for a full email fetch; async jobs like deep-research/web-pilot return immediately). A
+// longer wait means a HANG — a dead MCP server, or a fetch with no timeout. Bound it so one
+// stuck tool can't freeze the whole turn until the outer 90s HTTP cutoff kills the request; the
+// agent gets a clean "took too long" result and moves on. Note: Promise.race can't cancel the
+// orphaned op — but every hot-path fetch now has its own AbortSignal, so the orphan is harmless.
+const TOOL_DEADLINE_MS = 75000
+async function withToolDeadline(fn, name) {
+  let timer
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`__TOOL_TIMEOUT__ ${name}`)), TOOL_DEADLINE_MS)
+  })
+  try {
+    return await Promise.race([Promise.resolve().then(fn), deadline])
+  } catch (e) {
+    if (String(e?.message).startsWith('__TOOL_TIMEOUT__')) {
+      console.warn(`[tool] "${name}" exceeded ${TOOL_DEADLINE_MS / 1000}s — abandoning so the turn can continue`)
+      return `The ${name} step took too long, so I stopped waiting on it — try again in a moment.`
+    }
+    throw e   // real tool errors propagate to the caller's existing handling, unchanged
+  } finally { clearTimeout(timer) }
+}
+
 async function executeTool(toolCall, userId) {
   const name = toolCall.function?.name || toolCall.name
   let args = toolCall.function?.arguments || toolCall.arguments || {}
@@ -64,7 +88,7 @@ async function executeTool(toolCall, userId) {
   // MCP tools (mcp__<server>__<tool>) are dynamic — route them to the connected MCP server.
   if (typeof name === 'string' && name.startsWith('mcp__')) {
     const { callMcpTool } = await import('../mcp/mcpClient.js')
-    return await callMcpTool(name, args)
+    return await withToolDeadline(() => callMcpTool(name, args), name)
   }
 
   try {
@@ -72,7 +96,7 @@ async function executeTool(toolCall, userId) {
     args = validateCall(name, args).args
   } catch (e) { console.warn('[contract] validateCall failed (ignored):', e.message) }
 
-  const result = await dispatchTool(name, args, userId)
+  const result = await withToolDeadline(() => dispatchTool(name, args, userId), name)
 
   try {
     const { validateResult } = await import('./contracts.js')

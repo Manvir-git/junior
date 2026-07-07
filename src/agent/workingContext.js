@@ -92,10 +92,22 @@ const uid = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(
 // openLoops/results are a WORKING set (TTL-pruned). This is the "what has Manvir ever asked me"
 // record: append-only JSONL, never pruned, one line per task promised / result delivered.
 const LEDGER_FILE = join(JUNIOR_DIR, 'task_ledger.jsonl')
+const LEDGER_CAP = 10000        // ~years of tasks — a bound against pathological growth, not real trimming
+let _ledgerAppends = 0
 function appendLedger(entry) {
   try {
     if (!fs.existsSync(JUNIOR_DIR)) fs.mkdirSync(JUNIOR_DIR, { recursive: true })
     fs.appendFileSync(LEDGER_FILE, JSON.stringify({ ts: Date.now(), ...entry }) + '\n')
+    // Every ~200 appends, keep the file from growing without limit: if it's over the cap, rewrite
+    // it atomically with the most-recent LEDGER_CAP lines. Cheap (rare) and preserves ~all history.
+    if (++_ledgerAppends % 200 === 0) {
+      const lines = fs.readFileSync(LEDGER_FILE, 'utf8').split('\n').filter(Boolean)
+      if (lines.length > LEDGER_CAP) {
+        const tmp = `${LEDGER_FILE}.${process.pid}.${Date.now()}.tmp`
+        fs.writeFileSync(tmp, lines.slice(-LEDGER_CAP).join('\n') + '\n')
+        fs.renameSync(tmp, LEDGER_FILE)
+      }
+    }
   } catch (e) { console.error('[wc] ledger append failed:', e.message) }
 }
 export function readTaskLedger({ limit = 30 } = {}) {
