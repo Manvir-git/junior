@@ -632,8 +632,19 @@ async function replay(page, steps, log) {
   for (const s of steps) {
     try {
       if (s.action === 'goto') { await page.goto(s.value, { waitUntil: 'domcontentloaded', timeout: 30000 }); await page.waitForTimeout(1200); continue }
-      const el = page.locator(s.selector).first()
-      if (!(await el.isVisible({ timeout: 2500 }).catch(() => false))) { log(`replay: "${s.selector}" gone — re-exploring`); return false }
+      // Teach-mode step types: a bare Enter press, and "he signed in here" (never the password
+      // itself — replay hands the wall to maybeLogin / the persistent profile's cookies).
+      if (s.action === 'press') { await page.keyboard.press(s.value || 'Enter').catch(() => {}); await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {}); await page.waitForTimeout(1000); continue }
+      if (s.action === 'auth_wall') { if (await isAuthWall(page)) await maybeLogin(page, log); await page.waitForTimeout(1000); continue }
+      if (s.action === 'note' || s.action === 'search' || s.action === 'openTitle') continue
+      let el = page.locator(s.selector).first()
+      if (!(await el.isVisible({ timeout: 2500 }).catch(() => false))) {
+        // FUZZY ANCHOR fallback (taught routes): the exact selector rotted but the control's
+        // visible label survives redesigns — find it by text before giving up.
+        const alt = s.label && page.locator(`:is(button, a, [role=button], [role=tab], [role=menuitem], li, div, span):has-text("${String(s.label).replace(/"/g, '')}")`).last()
+        if (alt && await alt.isVisible({ timeout: 1500 }).catch(() => false)) { log(`replay: selector rotted — matched by label "${s.label}"`); el = alt }
+        else { log(`replay: "${s.selector}" gone — re-exploring`); return false }
+      }
       if (s.action === 'type') { await el.fill(s.value ?? ''); }
       else { await el.click({ timeout: 5000 }) }
       await page.waitForTimeout(1500)
@@ -657,6 +668,8 @@ export async function runWebTask(goal, { startUrl = null, onLog = () => {} } = {
   const started = Date.now()
   let pw
   try { pw = await import('playwright') } catch { return { ok: false, status: 'no_playwright', message: "Browser automation isn't installed." } }
+  // A live teach session owns the browser profile — don't yank it out from under his hands.
+  if (_teach) return { ok: false, status: 'teaching', message: `I'm mid-lesson watching you do "${_teach.goal}" — say "done" to save it (or "cancel learning"), then I'll run this.` }
   await reclaimProfile()   // close any browser left open from a prior task
 
   const key = goalKey(goal)
@@ -692,16 +705,28 @@ export async function runWebTask(goal, { startUrl = null, onLog = () => {} } = {
     const entryUrl = startUrl || book?.startUrl
     if (!entryUrl) return { ok: false, status: 'no_url', message: `I don't know which site to open for "${goal}". Tell me the URL once and I'll remember.` }
 
-    // ── FAST PATH: replay a known playbook (INFO goals only) ──
-    if (!isActionGoal && book?.steps?.length) {
-      log(`known route for "${goal}" — replaying`)
+    // ── FAST PATH: replay a known playbook (INFO goals; TAUGHT routes always — he showed us
+    // the exact hands, so the replay IS the task, action or not) ──
+    if ((!isActionGoal || book?.taught) && book?.steps?.length) {
+      log(`known route for "${goal}" — replaying${book.taught ? ' (taught by Manvir)' : ''}`)
       await page.goto(entryUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }); await page.waitForTimeout(1200)
       await maybeLogin(page, log)
       if (await replay(page, book.steps, log)) {
         const answer = await visionRead(page, `Extract the specific information for this goal and present it clearly: "${goal}". If it's a list or table (marks, grades, amounts), give each item on its own line. If not visible, reply NOT_FOUND.`)
         if (answer && !/not_found/i.test(answer)) {
           log('replay succeeded')
-          return { ok: true, status: 'done', answer, message: answer, recorded: false, viaPlaybook: true }
+          const keepOpen = book.taught && isActionGoal   // he taught an ACTION — leave the result on screen
+          return { ok: true, status: 'done', answer, message: answer, recorded: false, viaPlaybook: true, keepOpen }
+        }
+        // A taught route that REPLAYED CLEAN but has no extractable "answer" (an action: marked
+        // attendance, opened a page, submitted a form) is still a success — report it honestly
+        // as "ran your steps", leave the window open so he sees the result.
+        if (book.taught) {
+          log('taught route replayed clean (no text answer to extract) — done')
+          books[key] = { ...book, runs: (book.runs || 0) + 1 }
+          savePlaybooks(books)
+          return { ok: true, status: 'done', keepOpen: true, recorded: false, viaPlaybook: true,
+            message: `Done — ran the ${book.steps.length}-step route you taught me for "${book.goal || goal}" ✓ (window's open so you can see it).` }
         }
       }
       log('playbook stale — exploring fresh')
@@ -763,6 +788,13 @@ const STREAMING_SITES = {
   // chaupal.tv 301s to chaupal.com — keep BOTH keys so the hint survives the redirect.
   'chaupal.tv':    { search: 'input[type=search], input[placeholder*="Search" i]', result: 'a[href*="/movie"], a[href*="/detail"], a[href*="/watch"], a[href*="/show"], a[href*="/series"]' },
   'chaupal.com':   { search: 'input[type=search], input[placeholder*="Search" i]', result: 'a[href*="/movie"], a[href*="/detail"], a[href*="/watch"], a[href*="/show"], a[href*="/series"]' },
+  // 2026-07-08 expansion (search-box hints, generic result patterns — a wrong guess degrades
+  // safely to the explore loop via FALLBACK, it can't strand the task).
+  'sonyliv.com':   { search: 'input[type=search], input[placeholder*="Search" i]', result: 'a[href*="/movies"], a[href*="/shows"], a[href*="/watch"], a[href*="/details"]' },
+  'jiocinema.com': { search: 'input[type=search], input[placeholder*="Search" i]', result: 'a[href*="/movies"], a[href*="/tv-shows"], a[href*="/watch"]' },
+  'jiohotstar.com':{ search: 'input[type=search], input[placeholder*="Search" i]', result: 'a[href*="/movies/"], a[href*="/shows/"], a[href*="/watch"]' },
+  'mxplayer.in':   { search: 'input[type=search], input[placeholder*="Search" i]', result: 'a[href*="/movie"], a[href*="/show"], a[href*="/watch"]' },
+  'aha.video':     { search: 'input[type=search], input[placeholder*="Search" i]', result: 'a[href*="/movie"], a[href*="/serial"], a[href*="/show"], a[href*="/watch"]' },
 }
 function streamingSiteFor(url) {
   try { const d = domainOf(url).replace(/^www\./, ''); const cfg = STREAMING_SITES[d]; return cfg ? { domain: d, ...cfg } : null } catch { return null }
@@ -1594,8 +1626,11 @@ export async function startWebTask(goal, { startUrl = null } = {}) {
     const r = await runAndManageBrowser(goal, { startUrl, onLog: s => console.log(`[pilot] ${goal}: ${s}`) })
     const { deliver } = await import('../utils/deliver.js')
     if (r.ok) {
-      try { const wc = loadWC(); recordResult(wc, { topic: goal, action, summary: r.answer }); saveWC(wc) } catch {}
-      await deliver(`Done — ${goal}:\n\n${r.answer}${r.recorded ? '\n\n(Learned the route — next time this is instant.)' : ''}`, { topic: 'web task', title: '🌐 Junior' })
+      try { const wc = loadWC(); recordResult(wc, { topic: goal, action, summary: r.answer || r.message }); saveWC(wc) } catch {}
+      // Taught/action successes carry a full message and no extracted answer — don't print "undefined".
+      await deliver(r.answer
+        ? `Done — ${goal}:\n\n${r.answer}${r.recorded ? '\n\n(Learned the route — next time this is instant.)' : ''}`
+        : (r.message || `Done — ${goal} ✓`), { topic: 'web task', title: '🌐 Junior' })
     } else {
       await deliver(r.message, { topic: 'web task', title: '🌐 Junior' })
     }
@@ -1606,10 +1641,213 @@ export async function startWebTask(goal, { startUrl = null } = {}) {
 
 export function listPlaybooks() {
   const b = loadPlaybooks()
-  return Object.values(b).map(p => ({ goal: p.goal, steps: p.steps?.length || 0, runs: p.runs || 0, savedAt: p.savedAt }))
+  return Object.values(b).map(p => ({ goal: p.goal, steps: p.steps?.length || 0, runs: p.runs || 0, savedAt: p.savedAt, taught: !!p.taught }))
 }
 export function forgetPlaybook(goal) {
   const b = loadPlaybooks(); const k = goalKey(goal)
   if (b[k]) { delete b[k]; savePlaybooks(b); return true }
   return false
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// TEACH MODE — Junior learns a route by WATCHING Manvir do it with his own hands.
+// "watch me check my attendance on ums" → the pilot browser opens, he drives, every real
+// click/typed value/navigation is recorded (capture-phase listeners, isTrusted only — site
+// JS can't pollute the trace), "done" distills the trace into a playbook the normal replay
+// engine runs. Passwords/OTP/CVV/PINs are NEVER recorded — a sensitive fill becomes an
+// auth_wall marker and replay leans on the profile's cookies / maybeLogin instead.
+// ═══════════════════════════════════════════════════════════════════════════
+let _teach = null   // { ctx, goal, key, events[], startUrl, at, timer }
+
+// In-page recorder. Same selector logic as enumerate()'s sel() so taught steps look exactly
+// like explored ones. No template ${} — this string is injected verbatim into every page.
+const TEACH_INIT = `(() => {
+  if (window.__juniorTeachWired) return; window.__juniorTeachWired = true
+  var SENS = /(otp|one[\\s-]?time|cvv|cvc|card.?number|\\bpin\\b|security.?code|password|passcode|upi)/i
+  function sel(el) {
+    if (el.id && /^[A-Za-z][\\w-]*$/.test(el.id)) return '#' + el.id
+    var nm = el.getAttribute && el.getAttribute('name'); if (nm) return el.tagName.toLowerCase() + '[name="' + nm + '"]'
+    var al = el.getAttribute && el.getAttribute('aria-label'); if (al) return el.tagName.toLowerCase() + '[aria-label="' + al.replace(/"/g, '') + '"]'
+    var ph = el.getAttribute && el.getAttribute('placeholder'); if (ph) return el.tagName.toLowerCase() + '[placeholder="' + ph.replace(/"/g, '') + '"]'
+    var p = el, parts = []
+    while (p && p.nodeType === 1 && parts.length < 4) {
+      var n = p.tagName.toLowerCase()
+      if (p.parentNode && p.parentNode.children) {
+        var sib = Array.prototype.filter.call(p.parentNode.children, function (c) { return c.tagName === p.tagName })
+        if (sib.length > 1) n += ':nth-of-type(' + (Array.prototype.indexOf.call(sib, p) + 1) + ')'
+      }
+      parts.unshift(n); p = p.parentNode
+    }
+    return parts.join(' > ')
+  }
+  function send(ev) { try { window.juniorTeachEvent(ev) } catch (e) {} }
+  function fieldMeta(el) {
+    return [el.type, el.name, el.id, el.placeholder, el.getAttribute && el.getAttribute('aria-label'), el.autocomplete].join(' ')
+  }
+  document.addEventListener('click', function (e) {
+    if (!e.isTrusted) return
+    var el = e.target && e.target.closest && e.target.closest('button, a[href], [role=button], [role=menuitem], [role=tab], [role=link], [role=option], input, textarea, select, label, [onclick], [tabindex]')
+    if (!el) {
+      // React "div button": no interactive ancestor but the pointer says clickable
+      var t = e.target
+      try { if (t && getComputedStyle(t).cursor === 'pointer') el = t } catch (er) {}
+      if (!el) return
+    }
+    var tag = el.tagName ? el.tagName.toLowerCase() : ''
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return   // focus click — the fill records itself
+    var label = ((el.innerText || el.value || (el.getAttribute && el.getAttribute('aria-label')) || '') + '').trim().replace(/\\s+/g, ' ').slice(0, 60)
+    send({ t: 'click', selector: sel(el), label: label, ts: Date.now() })
+  }, true)
+  document.addEventListener('change', function (e) {
+    if (!e.isTrusted) return
+    var el = e.target; var tag = el.tagName ? el.tagName.toLowerCase() : ''
+    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return
+    var sensitive = el.type === 'password' || SENS.test(fieldMeta(el))
+    send({ t: 'fill', selector: sel(el), value: sensitive ? undefined : ('' + (el.value == null ? '' : el.value)).slice(0, 200), sensitive: sensitive, ts: Date.now() })
+  }, true)
+  document.addEventListener('keydown', function (e) {
+    if (!e.isTrusted || e.key !== 'Enter') return
+    var el = e.target; var tag = el.tagName ? el.tagName.toLowerCase() : ''
+    if (tag !== 'input' && tag !== 'textarea') return
+    // capture the value BEFORE Enter submits — change may never fire on SPA search boxes
+    var sensitive = el.type === 'password' || SENS.test(fieldMeta(el))
+    send({ t: 'fill', selector: sel(el), value: sensitive ? undefined : ('' + (el.value == null ? '' : el.value)).slice(0, 200), sensitive: sensitive, ts: Date.now() })
+    send({ t: 'enter', selector: sel(el), ts: Date.now() })
+  }, true)
+})()`
+
+// Raw event trace → replayable playbook steps. Rules: navs caused by a click/Enter replay
+// themselves (don't goto over them); only DIRECT jumps (typed URL / bookmark, >3.5s after the
+// last action) become gotos; consecutive fills on one field collapse to the final value;
+// sensitive fills become ONE auth_wall marker; rapid double-clicks dedupe.
+function distillTeachEvents(events, startUrl) {
+  const steps = []
+  let lastActionTs = 0
+  const push = s => { if (steps.length < 60) steps.push(s) }
+  for (const e of events) {
+    if (e.t === 'nav') {
+      if (!/^https?:/i.test(e.url || '')) continue
+      if (e.ts - lastActionTs > 3500) {
+        const last = steps[steps.length - 1]
+        if (!(last?.action === 'goto' && last.value === e.url)) push({ action: 'goto', value: e.url })
+      }
+      continue
+    }
+    lastActionTs = e.ts
+    if (e.t === 'fill') {
+      if (e.sensitive) { if (steps[steps.length - 1]?.action !== 'auth_wall') push({ action: 'auth_wall' }); continue }
+      const last = steps[steps.length - 1]
+      if (last?.action === 'type' && last.selector === e.selector) { last.value = e.value ?? last.value; continue }
+      // the Enter-keydown pre-capture + the later blur `change` produce the SAME fill twice with a
+      // press in between — drop the echo (identical selector+value within the last few steps);
+      // a genuine re-use of the field with a NEW value still records.
+      if (steps.slice(-3).some(s => s.action === 'type' && s.selector === e.selector && s.value === e.value)) continue
+      push({ action: 'type', selector: e.selector, value: e.value ?? '' })
+      continue
+    }
+    if (e.t === 'enter') {
+      if (steps[steps.length - 1]?.action !== 'press') push({ action: 'press', value: 'Enter' })
+      continue
+    }
+    if (e.t === 'click') {
+      const last = steps[steps.length - 1]
+      if (last?.action === 'click' && last.selector === e.selector && e.ts - (last._ts || 0) < 800) { last._ts = e.ts; continue }
+      push({ action: 'click', selector: e.selector, label: e.label, _ts: e.ts })
+    }
+  }
+  if (!steps.length || steps[0].action !== 'goto') steps.unshift({ action: 'goto', value: startUrl })
+  for (const s of steps) delete s._ts
+  return steps
+}
+
+export function teachSessionActive() {
+  return _teach ? { goal: _teach.goal, events: _teach.events.length, startedAt: _teach.at } : null
+}
+// Test/diagnostic access to the live teach page.
+export function getTeachPage() { try { return _teach ? (_teach.ctx.pages().slice(-1)[0] || null) : null } catch { return null } }
+
+export async function startTeachSession(goal, { startUrl = null } = {}) {
+  if (_teach) return { ok: false, message: `Already watching for "${_teach.goal}" — say "done" to save it, or "cancel learning" to drop it.` }
+  let pw
+  try { pw = await import('playwright') } catch { return { ok: false, message: "Browser automation isn't installed." } }
+  await reclaimProfile()   // a lingering task browser gives way to the lesson
+  try {
+    fs.mkdirSync(PROFILE_DIR, { recursive: true })
+    const ctx = await pw.chromium.launchPersistentContext(PROFILE_DIR, {
+      channel: 'chrome', headless: false, viewport: { width: 1280, height: 900 },
+      args: ['--disable-blink-features=AutomationControlled'],
+    })
+    _activeCtx = ctx
+    const events = []
+    await ctx.exposeBinding('juniorTeachEvent', (_src, ev) => { if (_teach && ev && ev.t) events.push(ev) })
+    await ctx.addInitScript(TEACH_INIT)
+    const wirePage = (page) => {
+      page.on('framenavigated', fr => { try { if (_teach && fr === page.mainFrame()) events.push({ t: 'nav', url: fr.url(), ts: Date.now() }) } catch {} })
+    }
+    ctx.pages().forEach(wirePage)
+    ctx.on('page', wirePage)
+    const page = ctx.pages()[0] || await ctx.newPage()
+    _teach = {
+      ctx, goal, key: goalKey(goal), events, startUrl, at: Date.now(),
+      // Safety net: an abandoned lesson still saves what it has after 20 min, then closes.
+      timer: setTimeout(async () => {
+        try {
+          const r = await stopTeachSession({ save: true, expired: true })
+          const { deliver } = await import('../utils/deliver.js')
+          deliver(r.ok ? `${r.message} (saved it when the lesson timed out)` : `The watch-and-learn session for "${goal}" timed out — ${r.message}`, { topic: 'teach mode', title: '🎓 Junior' }).catch(() => {})
+        } catch {}
+      }, 20 * 60 * 1000),
+    }
+    if (startUrl) await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {})
+    console.log(`[teach] watching: "${goal}"${startUrl ? ` from ${startUrl}` : ''}`)
+    return { ok: true, message: `Watching 👀 — the browser's open${startUrl ? ` on ${domainOf(startUrl) || startUrl}` : ', go wherever the task starts'}. Do "${goal}" exactly how you normally do it, at your pace. I'm recording every real click and what you type (never passwords, OTPs or card fields). Say "done" when you finish and I'll save the route — after that just ask and I'll do it myself.` }
+  } catch (e) {
+    _teach = null
+    return { ok: false, message: `Couldn't open the browser to watch: ${e.message}` }
+  }
+}
+
+export async function stopTeachSession({ save = true, expired = false } = {}) {
+  const t = _teach
+  if (!t) return { ok: false, message: `I wasn't in a watch-and-learn session.` }
+  _teach = null
+  if (t.timer && !expired) clearTimeout(t.timer)
+  const firstNav = t.events.find(e => e.t === 'nav' && /^https?:/i.test(e.url || ''))
+  const startUrl = t.startUrl || (firstNav && firstNav.url) || null
+  let steps = []
+  if (save && startUrl) {
+    steps = distillTeachEvents(t.events, startUrl)
+    const meaningful = steps.filter(s => s.action !== 'goto' && s.action !== 'auth_wall').length
+    if (meaningful < 1 && steps.length <= 1) steps = []   // pure page-open teaches nothing
+    if (steps.length) {
+      const books = loadPlaybooks()
+      books[t.key] = { goal: t.goal, startUrl, steps, savedAt: new Date().toISOString(), runs: 0, taught: true }
+      savePlaybooks(books)
+      console.log(`[teach] saved "${t.goal}" — ${steps.length} steps (${t.events.length} raw events)`)
+    }
+  }
+  try { await t.ctx.close() } catch {}
+  if (_activeCtx === t.ctx) _activeCtx = null
+  if (!save) return { ok: false, message: `Dropped the lesson — nothing saved.` }
+  if (!steps.length) return { ok: false, message: `I watched but didn't catch any usable steps for "${t.goal}" — nothing saved. If you did do it, tell me and I'll check the recorder; otherwise say "watch me ..." and run through it once more.` }
+  const kinds = steps.reduce((a, s) => { a[s.action] = (a[s.action] || 0) + 1; return a }, {})
+  const summary = ['click', 'type', 'goto', 'press'].filter(k => kinds[k]).map(k => `${kinds[k]} ${k === 'type' ? 'typed field' : k}${kinds[k] > 1 ? 's' : ''}`).join(', ')
+  return { ok: true, message: `Learned it ✓ — "${t.goal}" saved as a ${steps.length}-step route (${summary})${kinds.auth_wall ? '. You signed in during it — I kept the login OUT of the recording; my own login handling covers that part on replay' : ''}. Just ask me next time and I'll run it myself.` }
+}
+
+// Match "his words now" against TAUGHT routes: every keyword of the saved route present in the
+// message (≥75% coverage) → run that route. Only taught books — explored ones already have gates.
+export function findTaughtRoute(text) {
+  const books = loadPlaybooks()
+  const msgTokens = new Set(goalKey(text).split('_').filter(Boolean))
+  if (!msgTokens.size) return null
+  let best = null
+  for (const [k, b] of Object.entries(books)) {
+    if (!b?.taught || !b.steps?.length) continue
+    const toks = k.split('_').filter(Boolean)
+    if (!toks.length) continue
+    const cov = toks.filter(x => msgTokens.has(x)).length / toks.length
+    if (cov >= 0.75 && (!best || cov > best.cov)) best = { goal: b.goal, startUrl: b.startUrl, steps: b.steps, cov }
+  }
+  return best
 }

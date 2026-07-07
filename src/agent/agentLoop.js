@@ -2472,6 +2472,59 @@ async function agentLoop(userMessage, userId, opts = {}) {
     }
   } catch (e) { console.error('[wc] credential-gate error:', e.message) }
 
+  // ── PRE: TEACH MODE — "watch me do X" → Junior records his manual browser session as a
+  // replayable route. Manvir: "junior can learn what i do when i manually open em - junior can
+  // create path by seeing me doing things manually and learn from me too."
+  try {
+    const { teachSessionActive, startTeachSession, stopTeachSession, findTaughtRoute } = await import('./webPilot.js')
+    const teaching = teachSessionActive()
+    if (teaching) {
+      // End-of-lesson signals ONLY — anything else falls through so he can still talk to Junior mid-lesson.
+      if (/\b(cancel|scrap|forget|drop)\b.{0,24}\b(learn\w*|teach\w*|lesson|watch\w*|recording|it|this)\b|^\s*cancel\s*$/i.test(userMessage)) {
+        const r = await stopTeachSession({ save: false })
+        setFocus(wc, 'teach mode'); saveWC(wc)
+        return r.message
+      }
+      if (userMessage.trim().length < 60 && /\b(done|finished|finish(ed)?|that'?s (it|all)|bas|ho ?gaya|save (it|this|the route)|stop (watching|learning|recording)|learned)\b/i.test(userMessage)) {
+        const r = await stopTeachSession({ save: true })
+        setFocus(wc, 'teach mode'); saveWC(wc)
+        return r.message
+      }
+    } else {
+      // "show/teach you" variants REQUIRE "how" — plain "i'll show you the report" is conversation,
+      // not a lesson. "watch me" / "see how i" / "learn how i" are unambiguous on their own.
+      const tm = userMessage.match(/^\s*(?:junior[,: ]+)?(?:watch me|see how i|let me (?:show|teach) you how(?: i| to)?|i'?ll (?:show|teach) you how(?: i| to)?|learn (?:this one|how i))\b[,:\- ]*(.*)$/i)
+      if (tm) {
+        let goal = (tm[1] || '').trim().replace(/^(?:do|doing)\s+/i, '').replace(/[?.!]+$/, '').trim()
+        if (!goal) goal = `manual route ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`
+        // a named site/url becomes the opening page; otherwise he navigates and the first nav is remembered
+        let startUrl = null
+        const um = goal.match(/\b(?:https?:\/\/)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(\/\S*)?/i)
+        if (um) startUrl = um[0].startsWith('http') ? um[0] : `https://${um[0]}`
+        else {
+          const sm = goal.match(/\b(?:on|in|at|from)\s+([a-z0-9][a-z0-9 .+&'-]{1,25})\s*$/i)
+          if (sm) { try { const { resolveSiteUrl } = await import('../tools/resolveSite.js'); startUrl = await resolveSiteUrl(sm[1].trim()) } catch {} }
+        }
+        const r = await startTeachSession(goal, { startUrl })
+        setFocus(wc, `teaching: ${goal}`); saveWC(wc)
+        console.log(`[wc] teach gate: watching "${goal}"${startUrl ? ` @ ${startUrl}` : ''}`)
+        return r.message
+      }
+      // TAUGHT-ROUTE replay: his words carry every keyword of a route he taught → run it directly
+      // (these routes often have no domain in the message, so the generic web gates would miss them).
+      if (userMessage.length < 90 && !/\bplaybooks?\b/i.test(userMessage)) {
+        const route = findTaughtRoute(userMessage)
+        if (route) {
+          const { startWebTask } = await import('./webPilot.js')
+          await startWebTask(route.goal, { startUrl: route.startUrl })
+          setFocus(wc, route.goal); saveWC(wc)
+          console.log(`[wc] taught-route gate: "${route.goal}" (${route.steps.length} steps)`)
+          return `On it — running the route you taught me for "${route.goal}" (${route.steps.length} steps, exactly your way). I'll tell you when it's done.`
+        }
+      }
+    }
+  } catch (e) { console.error('[wc] teach-gate error:', e.message) }
+
   // ── PRE: WEATHER — always tool-backed, never a fabricated context answer ──
   // Weather used to rely on the LLM choosing webSearch; it often answered from the injected GPS
   // location ("Pathlawa") without calling anything, then failed to place the hamlet. Deterministic
