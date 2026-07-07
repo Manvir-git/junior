@@ -29,13 +29,16 @@ def main():
                 e = json.loads(line)
             except Exception:
                 continue
-            text = (e.get("prompt") or "").strip() if e.get("kind") == "scripted" \
+            # wake-session clips carry the prompt as ground truth too ("Junior", "hey Junior",
+            # "gaana laga de Junior" read verbatim) — scripted-quality labels, and they teach
+            # the wake word + command openings in BOTH mics' sound.
+            text = (e.get("prompt") or "").strip() if e.get("kind") in ("scripted", "wake") \
                 else (e.get("transcript") or "").strip()
             # FREESTYLE clips: the prompt is an instruction, not what he said. Label them at
             # training time (large-v3 + a human skim) before including — see README.
             if text.startswith("FREESTYLE"):
                 continue
-            if not text or (e.get("kind") != "scripted" and not include_live):
+            if not text or (e.get("kind") not in ("scripted", "wake") and not include_live):
                 continue
             path = os.path.join(DIR, e["file"])
             sec = wav_seconds(path)
