@@ -2541,8 +2541,14 @@ async function agentLoop(userMessage, userId, opts = {}) {
   try {
     if (/\b(weather|temperature|forecast|mausam|how (?:hot|cold)|raining|will it rain)\b/i.test(userMessage) && userMessage.length < 90) {
       const { webSearch } = await import('../tools/webSearch.js')
-      const hits = await webSearch(userMessage, 3)
-      const live = hits.find(h => /LIVE WEATHER/i.test(h.snippet || ''))
+      // Bound it: this calls webSearch DIRECTLY (not via executeTool's deadline), and its backend
+      // retries can stack into a multi-minute hang (measured 184s on a hamlet that wouldn't geocode).
+      // Cap at 10s → fall through to the normal LLM path instead of freezing the turn.
+      const hits = await Promise.race([
+        webSearch(userMessage, 3),
+        new Promise(res => setTimeout(() => res(null), 10000)),
+      ])
+      const live = hits && hits.find(h => /LIVE WEATHER/i.test(h.snippet || ''))
       if (live) {
         setFocus(wc, 'weather'); saveWC(wc)
         return live.snippet.replace(/^LIVE WEATHER\s*/i, '').trim()
