@@ -40,6 +40,8 @@ export const REGISTRY = [
     aliases: ['going out reminders', 'heading out reminders', 'leaving home reminders'] },
   { key: 'proactive.commitmentNudges', desc: 'Push ~45 min before a due commitment', default: true,
     aliases: ['commitment nudges', 'meeting reminders', 'commitment reminders', 'plan reminders'] },
+  { key: 'proactive.getReady', desc: 'Get-ready push before a commitment (dress time + live route ETA)', default: true,
+    aliases: ['get ready reminders', 'getting ready reminders', 'leave time reminders'] },
   // Capture pipelines
   { key: 'capture.chats',        desc: 'Reading/learning from chats (WhatsApp, iMessage)', default: true,
     aliases: ['chat reading', 'reading my chats', 'chat learning', 'message reading'] },

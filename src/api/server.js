@@ -1617,6 +1617,16 @@ app.post('/device/commands/ack', auth, async (req, res) => {
   console.log(`[device/ack] ${deviceId} / ${commandId}: ${result}`)
   res.json({ ok: true })
 
+  // Small ack ring so schedulers can read command RESULTS (e.g. the get-ready cron asks a
+  // phone for a live route ETA and picks the answer up here on its next tick).
+  try {
+    const ACKS = path.join(JUNIOR_DIR, 'command_acks.json')
+    let acks = []
+    try { acks = JSON.parse(fss.readFileSync(ACKS, 'utf8')) } catch {}
+    acks.push({ commandId, deviceId, result, ts: new Date().toISOString() })
+    fss.writeFileSync(ACKS, JSON.stringify(acks.slice(-50)))
+  } catch {}
+
   // Phone couldn't find the requested song — notify user via Telegram
   if (typeof result === 'string' && result.startsWith('not_found:')) {
     const songName = result.slice('not_found:'.length)

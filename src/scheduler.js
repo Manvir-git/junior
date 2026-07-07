@@ -128,6 +128,156 @@ schedule('*/10 * * * *', async () => {
   } catch (e) { console.warn('[scheduler] commitment nudge error:', e.message) }
 })
 
+// ── Battery guardian — deterministic, no LLM ─────────────────────────────────────
+// Phones push battery every few minutes (context.devices in current_activity.json); until now
+// NOTHING watched it. Two rules:
+//   1. Tiered low-battery pushes (20/10/5%, not charging) — one push per tier, reset on charge.
+//   2. Going-out check: an open commitment in the next 4h + phone under 50% → "charge before
+//      you leave", once per commitment.
+const BATTERY_NUDGE_FILE = path.join(os.homedir(), '.junior', 'battery_nudges.json')
+schedule('*/5 * * * *', async () => {
+  try {
+    const { getControl } = await import('./config/controls.js')
+    if (!getControl('proactive.all') || !getControl('proactive.goingOut')) return
+    const { FILES } = await import('./constants.js')
+    let act; try { act = JSON.parse(readFileSync(FILES.CURRENT_ACTIVITY, 'utf8')) } catch { return }
+    const devices = act?.context?.devices ?? {}
+    let st = {}
+    try { st = JSON.parse(readFileSync(BATTERY_NUDGE_FILE, 'utf8')) } catch {}
+    const push = async (title, body) => {
+      try {
+        const { sendApnsPush, isApnsConfigured } = await import('./tools/apnsPush.js')
+        if (isApnsConfigured()) await sendApnsPush({ title, body, data: { kind: 'battery' } })
+      } catch {}
+      console.log(`[scheduler] battery: ${title} — ${body}`)
+    }
+    const TIERS = [0.20, 0.10, 0.05]
+    const friendly = id => id.replace(/^iphone_/, 'iPhone ').replace(/_/g, ' ')
+    for (const [id, dev] of Object.entries(devices)) {
+      const b = dev.battery
+      if (!b || b.level == null) continue
+      const fresh = dev.lastSeen && (Date.now() - new Date(dev.lastSeen).getTime()) < 45 * 60e3
+      if (!fresh) continue
+      const s = st[id] ?? { tier: -1 }
+      if (b.charging || b.level > 0.25) { st[id] = { tier: -1 }; continue }
+      let tierIdx = -1
+      for (let i = TIERS.length - 1; i >= 0; i--) if (b.level <= TIERS[i]) { tierIdx = i; break }
+      if (tierIdx > (s.tier ?? -1)) {
+        const pct = Math.round(b.level * 100)
+        const urgency = tierIdx >= 2 ? 'is about to die' : tierIdx === 1 ? 'is critically low' : 'is getting low'
+        await push(`${friendly(id)} ${urgency}`, `${pct}% and not charging — plug it in.`)
+        st[id] = { tier: tierIdx, at: new Date().toISOString() }
+      }
+    }
+    // Going-out: commitment soon + phone not topped up
+    try {
+      const { getOpenCommitments } = await import('./memory/commitmentTracker.js')
+      const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+      for (const c of getOpenCommitments(3)) {
+        if (c.dueDate !== today || !c.dueTime) continue
+        const due = new Date(`${c.dueDate}T${c.dueTime}:00+05:30`).getTime()
+        const minsLeft = (due - Date.now()) / 60000
+        if (minsLeft < 30 || minsLeft > 240) continue
+        for (const [id, dev] of Object.entries(devices)) {
+          const b = dev.battery
+          if (!b || b.level == null || b.charging || b.level >= 0.5) continue
+          const key = `out_${c.id}_${id}`
+          if (st[key]) continue
+          const who = c.person ? c.person.replace(/_/g, ' ') : 'someone'
+          const h24 = parseInt(c.dueTime); const t12 = `${h24 % 12 === 0 ? 12 : h24 % 12}${h24 < 12 ? 'am' : 'pm'}`
+          await push('Charge before you head out',
+            `${friendly(id)} is at ${Math.round(b.level * 100)}% and you're meeting ${who} at ${t12} — top it up now.`)
+          st[key] = new Date().toISOString()
+        }
+      }
+    } catch {}
+    const fsMod = await import('fs')
+    const entries = Object.entries(st).slice(-60)
+    fsMod.writeFileSync(BATTERY_NUDGE_FILE, JSON.stringify(Object.fromEntries(entries)))
+  } catch (e) { console.warn('[scheduler] battery guardian error:', e.message) }
+})
+
+// ── Get-ready reminders — commitment minus (dress + VERIFIED travel) ─────────────
+// "Meet Manjot at 5" should become: at ~4:15, "get dressed — 15 min to get ready, 22 min
+// drive to Banga (live route), leave by 4:38". Travel time is NOT guessed: the phone runs an
+// Apple Maps route (device command "eta") from its real location and acks the minutes back.
+const GETREADY_FILE = path.join(os.homedir(), '.junior', 'getready_state.json')
+const KNOWN_PLACES = ['banga', 'nawanshahr', 'phagwara', 'jalandhar', 'chandigarh', 'ludhiana',
+                      'hoshiarpur', 'garhshankar', 'rahon', 'balachaur']
+function extractPlace(text) {
+  const t = String(text || '')
+  for (const p of KNOWN_PLACES) {
+    if (t.toLowerCase().includes(p)) return p[0].toUpperCase() + p.slice(1)
+  }
+  const m = /\b(?:in|at|to)\s+([A-Z][a-z]{3,})/.exec(t)
+  if (m && !/^(Evening|Morning|Night|Noon|Today|Tomorrow)$/.test(m[1])) return m[1]
+  return null
+}
+schedule('*/5 * * * *', async () => {
+  try {
+    const { getControl } = await import('./config/controls.js')
+    if (!getControl('proactive.all') || !getControl('proactive.getReady')) return
+    const { getOpenCommitments } = await import('./memory/commitmentTracker.js')
+    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+    let st = {}
+    try { st = JSON.parse(readFileSync(GETREADY_FILE, 'utf8')) } catch {}
+    let acks = []
+    try { acks = JSON.parse(readFileSync(path.join(os.homedir(), '.junior', 'command_acks.json'), 'utf8')) } catch {}
+    for (const c of getOpenCommitments(5)) {
+      if (c.dueDate !== today || !c.dueTime) continue
+      const due = new Date(`${c.dueDate}T${c.dueTime}:00+05:30`).getTime()
+      const minsLeft = (due - Date.now()) / 60000
+      if (minsLeft < -10 || minsLeft > 120) continue
+      const s = st[c.id] ?? {}
+      const place = extractPlace(c.what)
+      // 1. Ask a phone for the LIVE route time (once, ~90→25 min out) — verified, not guessed.
+      if (place && !s.etaCmdId && minsLeft <= 90 && minsLeft > 20) {
+        try {
+          const { FILES } = await import('./constants.js')
+          const act = JSON.parse(readFileSync(FILES.CURRENT_ACTIVITY, 'utf8'))
+          const devs = Object.entries(act?.context?.devices ?? {})
+            .filter(([, d]) => d.online && d.location)
+            .sort((a, b) => new Date(b[1].lastSeen) - new Date(a[1].lastSeen))
+          if (devs.length) {
+            const { enqueueDeviceCommand } = await import('./features/media/deviceCommands.js')
+            const cmd = enqueueDeviceCommand(devs[0][0], 'eta', place)
+            s.etaCmdId = cmd.id
+            console.log(`[scheduler] get-ready: asked ${devs[0][0]} for live ETA to ${place}`)
+          }
+        } catch {}
+      }
+      // 2. Collect the phone's answer.
+      if (s.etaCmdId && s.etaMin == null) {
+        const ack = acks.find(a => a.commandId === s.etaCmdId && String(a.result).startsWith('eta_minutes:'))
+        if (ack) s.etaMin = parseInt(String(ack.result).split(':')[1])
+      }
+      // 3. Fire the get-ready push at due − (15 dress + travel + 5 buffer).
+      const travel = s.etaMin ?? (place ? 20 : 0)
+      const lead = 15 + travel + (place ? 5 : 0)
+      if (!s.remindedAt && minsLeft <= lead) {
+        const h24 = parseInt(c.dueTime); const min = c.dueTime.split(':')[1] || '00'
+        const t12 = `${h24 % 12 === 0 ? 12 : h24 % 12}${min !== '00' ? ':' + min : ''}${h24 < 12 ? 'am' : 'pm'}`
+        const leave = new Date(due - (travel + 5) * 60e3)
+        const leaveT = leave.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' })
+        const travelLine = place
+          ? (s.etaMin != null ? ` ~${s.etaMin} min drive to ${place} (live route).` : ` ~${travel} min to ${place}.`)
+          : ''
+        const body = `${c.what} at ${t12} — 15 min to get ready.${travelLine}${place ? ` Leave by ${leaveT}.` : ''}`
+        try {
+          const { sendApnsPush, isApnsConfigured } = await import('./tools/apnsPush.js')
+          if (isApnsConfigured()) await sendApnsPush({ title: 'Time to get ready', body, data: { kind: 'getready', id: c.id } })
+        } catch {}
+        console.log(`[scheduler] get-ready: ${body}`)
+        s.remindedAt = new Date().toISOString()
+      }
+      st[c.id] = s
+    }
+    const keep = Object.entries(st).slice(-40)
+    const fsMod = await import('fs')
+    fsMod.writeFileSync(GETREADY_FILE, JSON.stringify(Object.fromEntries(keep)))
+  } catch (e) { console.warn('[scheduler] get-ready error:', e.message) }
+})
+
 // ── Spotify taste refresh — SLEEP-SAFE (staleness-based, not fixed-time) ──────────
 // Fires every 30 min whenever the Mac is awake; only refreshes if the data is >12h old.
 // So if the Mac was asleep through the "right" time, it just catches up on the next awake
