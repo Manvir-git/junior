@@ -282,6 +282,7 @@ async function syncChatContext() {
 app.post('/command', auth, async (req, res) => {
   const { message, sourceDevice, captureMode, source } = req.body
   if (!message?.trim()) return res.status(400).json({ error: 'No message' })
+  noteDeviceActivity(sourceDevice)   // spoken proactivity follows the device he's USING
 
   // BULLETPROOF latency-report block: some client (a stale HUD tab, the phone app's diagnostics)
   // polls "latency report" every 2 min and it pollutes the chat. Diagnostics belong on /hud/latency,
@@ -1296,9 +1297,8 @@ app.post('/internal/say', (req, res) => {
   const ip = req.socket.remoteAddress || ''
   if (!ip.includes('127.0.0.1') && ip !== '::1') return res.status(403).json({ error: 'local only' })
   const text = String(req.body?.text || '').slice(0, 300)
-  const connected = isPhoneConnected()
-  if (text && connected) sendToPhone('speak', { text })
-  res.json({ ok: true, spoken: !!text && connected })
+  const spoken = speakOnBestDevice(text)
+  res.json({ ok: true, spoken })
 })
 
 export function sendToPhone(event, payload) {
@@ -1306,6 +1306,36 @@ export function sendToPhone(event, payload) {
   const line = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`
   for (const res of sseClients) { try { res.write(line) } catch {} }
   return true
+}
+
+// ── Spoken proactivity goes to ONE device, never a chorus ────────────────────
+// Manvir's rule: the stationary node speaks when he's HOME (a mobile device's area matches
+// the stationary's area); otherwise the device he last actually USED; otherwise the 13
+// (the X is usually offline when he's out). Clients identify via /stream?deviceId=.
+let lastActiveDevice = null
+export function noteDeviceActivity(deviceId) {
+  if (deviceId && deviceId !== 'unknown') lastActiveDevice = deviceId
+}
+export function speakOnBestDevice(text) {
+  if (sseClients.size === 0 || !text) return false
+  const byId = new Map()
+  for (const res of sseClients) byId.set(res._deviceId || 'unknown', res)
+  let target = null
+  try {
+    const act = JSON.parse(fss.readFileSync(FILES.CURRENT_ACTIVITY, 'utf-8'))
+    const devs = act?.context?.devices ?? {}
+    const stationary = Object.entries(devs).find(([id, d]) =>
+      (d.role === 'display' || d.role === 'stationary' || id.includes('6s')) && byId.has(id))
+    if (stationary) {
+      const home = Object.entries(devs).some(([id, d]) =>
+        id !== stationary[0] && d.location?.area && d.location.area === stationary[1].location?.area)
+      if (home) target = byId.get(stationary[0])
+    }
+  } catch {}
+  if (!target && lastActiveDevice) target = byId.get(lastActiveDevice)
+  if (!target) target = byId.get('iphone_13') || sseClients.values().next().value
+  const line = `event: speak\ndata: ${JSON.stringify({ type: 'speak', text })}\n\n`
+  try { target.write(line); return true } catch { return false }
 }
 
 // Broadcast a plain data: JSON line to all SSE clients (Mac app + iPhone)
@@ -1322,6 +1352,7 @@ app.get('/stream', auth, async (req, res) => {
   res.setHeader('Connection', 'keep-alive')
   res.setHeader('X-Accel-Buffering', 'no')
   res.flushHeaders()
+  res._deviceId = String(req.query.deviceId || 'unknown')   // lets speakOnBestDevice target ONE phone
   sseClients.add(res)
 
   // Forward proactive messages (with buttons) to this SSE client
@@ -3179,7 +3210,7 @@ async function drainRelayQueue() {
       const reply = await agentLoop(item.text, 'relay', { sourceDevice: 'relay', source: 'relay', ts: item.ts })
       console.log(`[relay] processed queued: "${item.text.slice(0, 60)}"`)
       // Push reply to phone if connected
-      if (reply && isPhoneConnected()) sendToPhone('speak', { text: reply })
+      if (reply) speakOnBestDevice(reply)
     } catch (e) {
       console.error('[relay] drain error:', e.message)
     }
@@ -3196,7 +3227,7 @@ function startRelayHeartbeat() {
         try {
           const { agentLoop } = await import('../agent/agentLoop.js')
           const reply = await agentLoop(item.text, 'relay', { sourceDevice: 'relay', source: 'relay', ts: item.ts })
-          if (reply && isPhoneConnected()) sendToPhone('speak', { text: reply })
+          if (reply) speakOnBestDevice(reply)
         } catch (e) { console.error('[relay] buffered msg error:', e.message) }
       }
     }
