@@ -1289,6 +1289,18 @@ async function maybePushReply(reply, { source, sourceDevice } = {}) {
   } catch {}
 }
 
+// Localhost bridge: the SCHEDULER runs in a separate process, so it holds no SSE handles —
+// its proactive lines were APNs banners only, never a VOICE. It posts here; a connected phone
+// speaks. APNs remains the wake-from-dead fallback the crons already send.
+app.post('/internal/say', (req, res) => {
+  const ip = req.socket.remoteAddress || ''
+  if (!ip.includes('127.0.0.1') && ip !== '::1') return res.status(403).json({ error: 'local only' })
+  const text = String(req.body?.text || '').slice(0, 300)
+  const connected = isPhoneConnected()
+  if (text && connected) sendToPhone('speak', { text })
+  res.json({ ok: true, spoken: !!text && connected })
+})
+
 export function sendToPhone(event, payload) {
   if (sseClients.size === 0) return false
   const line = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`

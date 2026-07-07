@@ -108,6 +108,28 @@ schedule('*/10 * * * *', async () => {
       if (c.dueDate !== today || !c.dueTime || nudged[c.id]) continue
       const due = new Date(`${c.dueDate}T${c.dueTime}:00+05:30`).getTime()
       const minsLeft = (due - Date.now()) / 60000
+      // PRE-QUEUE the nudge on the phone while the Mac is awake — a local notification fires
+      // at due−40min even if the Mac is asleep by then (Manvir's enqueue-ahead design).
+      if (minsLeft > 50 && !nudged[`pre_${c.id}`]) {
+        try {
+          const who2 = c.person ? c.person.replace(/_/g, ' ') : 'someone'
+          const h = parseInt(c.dueTime); const m2 = c.dueTime.split(':')[1] || '00'
+          const t = `${h % 12 === 0 ? 12 : h % 12}${m2 !== '00' ? ':' + m2 : ''}${h < 12 ? 'am' : 'pm'}`
+          const { FILES } = await import('./constants.js')
+          const act = JSON.parse(readFileSync(FILES.CURRENT_ACTIVITY, 'utf8'))
+          const dev = Object.entries(act?.context?.devices ?? {})
+            .filter(([, d]) => d.online)
+            .sort((a, b) => new Date(b[1].lastSeen) - new Date(a[1].lastSeen))[0]
+          if (dev) {
+            const { enqueueDeviceCommand } = await import('./features/media/deviceCommands.js')
+            enqueueDeviceCommand(dev[0], 'schedule_local', JSON.stringify({
+              rid: `commit_${c.id}`, at: (due - 40 * 60e3) / 1000,
+              title: 'In 40 min', body: `${c.what}${c.person ? ` — with ${who2}` : ''} at ${t}`,
+            }))
+            nudged[`pre_${c.id}`] = new Date().toISOString()
+          }
+        } catch {}
+      }
       if (minsLeft < -10 || minsLeft > 45) continue   // nudge inside the 45-min window
       const who = c.person ? c.person.replace(/_/g, ' ') : 'someone'
       const title = minsLeft < 0 ? 'Happening now' : `In ${Math.round(minsLeft)} min`
@@ -134,6 +156,18 @@ schedule('*/10 * * * *', async () => {
 //   1. Tiered low-battery pushes (20/10/5%, not charging) — one push per tier, reset on charge.
 //   2. Going-out check: an open commitment in the next 4h + phone under 50% → "charge before
 //      you leave", once per commitment.
+// Give proactive lines a VOICE: the API process holds the phone SSE connections, so crons
+// hand it the line over localhost; a connected phone speaks it. Best-effort — APNs banner
+// (sent separately) remains the fallback that reaches a dead/asleep app.
+async function sayOnPhone(text) {
+  try {
+    await fetch('http://127.0.0.1:4521/internal/say', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    })
+  } catch {}
+}
+
 const BATTERY_NUDGE_FILE = path.join(os.homedir(), '.junior', 'battery_nudges.json')
 schedule('*/5 * * * *', async () => {
   try {
@@ -149,6 +183,7 @@ schedule('*/5 * * * *', async () => {
         const { sendApnsPush, isApnsConfigured } = await import('./tools/apnsPush.js')
         if (isApnsConfigured()) await sendApnsPush({ title, body, data: { kind: 'battery' } })
       } catch {}
+      await sayOnPhone(`${title}. ${body}`)
       console.log(`[scheduler] battery: ${title} — ${body}`)
     }
     const TIERS = [0.20, 0.10, 0.05]
@@ -251,22 +286,45 @@ schedule('*/5 * * * *', async () => {
         const ack = acks.find(a => a.commandId === s.etaCmdId && String(a.result).startsWith('eta_minutes:'))
         if (ack) s.etaMin = parseInt(String(ack.result).split(':')[1])
       }
-      // 3. Fire the get-ready push at due − (15 dress + travel + 5 buffer).
+      // 3. Compose the line once; fire at due − (15 dress + travel + 5 buffer).
       const travel = s.etaMin ?? (place ? 20 : 0)
       const lead = 15 + travel + (place ? 5 : 0)
+      const h24 = parseInt(c.dueTime); const min = c.dueTime.split(':')[1] || '00'
+      const t12 = `${h24 % 12 === 0 ? 12 : h24 % 12}${min !== '00' ? ':' + min : ''}${h24 < 12 ? 'am' : 'pm'}`
+      const leave = new Date(due - (travel + 5) * 60e3)
+      const leaveT = leave.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' })
+      const travelLine = place
+        ? (s.etaMin != null ? ` ~${s.etaMin} min drive to ${place} (live route).` : ` ~${travel} min to ${place}.`)
+        : ''
+      const body = `${c.what} at ${t12} — 15 min to get ready.${travelLine}${place ? ` Leave by ${leaveT}.` : ''}`
+      // 3b. PRE-QUEUE on the phone (Manvir's design): the reminder time is fixed math, so park
+      // it as a LOCAL notification while the Mac is awake — iOS fires it on time even if the
+      // Mac is asleep by then. Same rid replaces, so a refined live ETA just reschedules it.
+      const readyAtMs = due - lead * 60e3
+      const sig = String(Math.round(readyAtMs / 60e3))
+      if (s.localSig !== sig && readyAtMs > Date.now() + 3 * 60e3) {
+        try {
+          const { FILES } = await import('./constants.js')
+          const act2 = JSON.parse(readFileSync(FILES.CURRENT_ACTIVITY, 'utf8'))
+          const dev = Object.entries(act2?.context?.devices ?? {})
+            .filter(([, d]) => d.online)
+            .sort((a, b) => new Date(b[1].lastSeen) - new Date(a[1].lastSeen))[0]
+          if (dev) {
+            const { enqueueDeviceCommand } = await import('./features/media/deviceCommands.js')
+            enqueueDeviceCommand(dev[0], 'schedule_local', JSON.stringify({
+              rid: `getready_${c.id}`, at: readyAtMs / 1000, title: 'Time to get ready', body,
+            }))
+            s.localSig = sig
+            console.log(`[scheduler] get-ready pre-queued on ${dev[0]} for ${new Date(readyAtMs).toISOString()}`)
+          }
+        } catch {}
+      }
       if (!s.remindedAt && minsLeft <= lead) {
-        const h24 = parseInt(c.dueTime); const min = c.dueTime.split(':')[1] || '00'
-        const t12 = `${h24 % 12 === 0 ? 12 : h24 % 12}${min !== '00' ? ':' + min : ''}${h24 < 12 ? 'am' : 'pm'}`
-        const leave = new Date(due - (travel + 5) * 60e3)
-        const leaveT = leave.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' })
-        const travelLine = place
-          ? (s.etaMin != null ? ` ~${s.etaMin} min drive to ${place} (live route).` : ` ~${travel} min to ${place}.`)
-          : ''
-        const body = `${c.what} at ${t12} — 15 min to get ready.${travelLine}${place ? ` Leave by ${leaveT}.` : ''}`
         try {
           const { sendApnsPush, isApnsConfigured } = await import('./tools/apnsPush.js')
           if (isApnsConfigured()) await sendApnsPush({ title: 'Time to get ready', body, data: { kind: 'getready', id: c.id } })
         } catch {}
+        await sayOnPhone(`Time to get ready. ${body}`)
         console.log(`[scheduler] get-ready: ${body}`)
         s.remindedAt = new Date().toISOString()
       }
