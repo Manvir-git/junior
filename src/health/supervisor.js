@@ -101,6 +101,19 @@ function whatsappConnected() {
   try { return JSON.parse(execSync('curl -s -m 3 http://localhost:3850/status', { encoding: 'utf8' })).ready === true }
   catch { return null }
 }
+// Now-playing is EVENT-DRIVEN too: nowplaying_events.jsonl / song_registry.json only grow when a
+// song actually CHANGES while playing, so a stale mtime can't tell "watcher died" from "no music
+// played for a day". The watcher writes current_state.json's music section on EVERY 2s poll (even
+// with nothing playing), so a fresh music.asOf proves it's alive and polling. Returns true (alive),
+// false (music state also stale → watcher not polling), null (unknown).
+function nowplayingWatcherAlive() {
+  try {
+    const s = JSON.parse(readFileSync(join(JUNIOR_DIR, 'current_state.json'), 'utf8'))
+    const asOf = s?.music?.asOf
+    if (!asOf) return null
+    return (now() - new Date(asOf).getTime()) < 10 * 60 * 1000   // polled within 10 min = alive
+  } catch { return null }
+}
 function modelsPresent() {
   try {
     const out = execSync('ollama list', { encoding: 'utf8', timeout: 8000 })
@@ -142,6 +155,15 @@ export async function runSupervisor() {
       if (connected === true) { ok = true; note = `${Math.round(a)}h since last message but WhatsApp client is CONNECTED → quiet, not broken` }
       else if (connected === false) { ok = false; note = `WhatsApp client is UP but NOT linked (${Math.round(a)}h stale) → needs a QR re-link` }
       else { ok = false; note = `output ${Math.round(a)}h stale and WhatsApp /status unreachable` }
+    }
+    // Now-playing is event-driven: stale mtime only means "broken" if the watcher stopped polling.
+    // Alive + quiet (no music played) is HEALTHY — don't let the self-healer bounce a live process
+    // and escalate a non-problem to Claude (a restart can't manufacture a song play).
+    else if (!fresh && p.owner === 'junior-nowplaying') {
+      const alive = nowplayingWatcherAlive()
+      if (alive === true) { ok = true; note = `${Math.round(a)}h since last song but junior-nowplaying is polling live (music state fresh) → no music played, not broken` }
+      else if (alive === false) { ok = false; note = `junior-nowplaying is UP but not polling — music state ${Math.round(a)}h stale → watcher stuck` }
+      else { ok = false; note = `output ${Math.round(a)}h stale and music watcher liveness unknown` }
     }
     else if (!fresh && ownerOnline === false) { ok = false; note = `output ${Math.round(a)}h stale AND ${p.owner} is DOWN` }
     else if (!fresh && ownerOnline === true) { ok = false; note = `output ${Math.round(a)}h stale but ${p.owner} is UP → likely logic bug` }
