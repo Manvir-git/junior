@@ -36,9 +36,24 @@ if (!fs.existsSync(EVENTS_FILE)) fs.writeFileSync(EVENTS_FILE, '')
 let lastKey = ''
 
 function poll() {
+  let raw
   try {
-    const raw  = execFileSync(NOWPLAYING_CLI, ['get-raw'], { timeout: 2000, encoding: 'utf8' })
-    const info = JSON.parse(raw)
+    raw = execFileSync(NOWPLAYING_CLI, ['get-raw'], { timeout: 2000, encoding: 'utf8' })
+  } catch (e) {
+    // The CLI itself failed (missing binary / timeout) — a real fault, not "no music".
+    // Surface it instead of swallowing silently; don't fake liveness in this case.
+    console.error(`[nowplaying] nowplaying-cli unavailable: ${e.code || e.signal || e.message}`)
+    return
+  }
+
+  try {
+    // nowplaying-cli emits empty / non-JSON output when nothing is playing. Parse
+    // defensively so that case falls through to the "nothing playing" heartbeat below,
+    // which keeps current_state music.asOf fresh — the supervisor's sole proof the watcher
+    // is alive. Throwing here (old behaviour) silently froze music.asOf during no-music
+    // stretches, so a live, polling watcher was misreported as "stuck".
+    let info
+    try { info = JSON.parse(raw) } catch { info = {} }
 
     const title    = info['kMRMediaRemoteNowPlayingInfoTitle']        ?? ''
     const artist   = info['kMRMediaRemoteNowPlayingInfoArtist']       ?? ''
@@ -87,7 +102,9 @@ function poll() {
     }
     fs.appendFileSync(EVENTS_FILE, JSON.stringify(event) + '\n')
     console.log(`[nowplaying] ${title} — ${artist} [${source}]`)
-  } catch {}
+  } catch (e) {
+    console.error(`[nowplaying] poll error: ${e.message}`)
+  }
 }
 
 setInterval(poll, 2000)
