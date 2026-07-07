@@ -22,11 +22,43 @@ import { sendPush } from './apns.js'
 // Violations land in ~/.junior/contract_violations.jsonl, so implicit-contract bugs (the webSearch
 // shape class) surface AT the boundary instead of three layers up. Never blocks a call: the
 // contract layer failing falls straight through to raw dispatch.
+// ── UNTRUSTED-SOURCE TOOL FIREWALL ───────────────────────────────────────────
+// Turns that originate from a channel we don't fully trust — the relay (remote, secret-gated,
+// so a leaked/guessed secret = remote input), and anything derived from web page / email /
+// notification CONTENT — must never be able to reach the tools that can exfiltrate, destroy,
+// impersonate, or execute code. A relayed "play music"/"remind me"/"what's the weather" still
+// works; a relayed (or injected) "run this shell command" / "delete that chat" / "text everyone"
+// is refused at the single tool choke-point, no matter how the model was steered into emitting it.
+// This is the structural fix for the relay→agentLoop→runShellCommand chain: even with the secret,
+// the blast radius is now read-only + music/reminders, not the whole Mac.
+const UNTRUSTED_SOURCES = new Set(['relay', 'web-content', 'email-content', 'notification'])
+const DANGEROUS_TOOLS = new Set([
+  'runShellCommand',                       // arbitrary shell = the RCE
+  'writeFile', 'setVSCodeSetting',         // stage payloads / mutate config on disk
+  'deleteIMessageChat',                    // destructive
+  'sendIMessage', 'sendWhatsAppMessage', 'sendEmail',   // impersonation / spam / exfil
+  'deleteMemory',                          // wipe Junior's memory
+  'lockScreen', 'setClipboard',            // local nuisance / clipboard poisoning
+])
+export function isUntrustedSource(src) { return UNTRUSTED_SOURCES.has(String(src || '')) }
+
 async function executeTool(toolCall, userId) {
   const name = toolCall.function?.name || toolCall.name
   let args = toolCall.function?.arguments || toolCall.arguments || {}
   if (typeof args === 'string') {
     try { args = JSON.parse(args) } catch { args = {} }
+  }
+
+  // Firewall: an untrusted-source turn cannot invoke a dangerous tool. Refused BEFORE any
+  // dispatch/MCP routing so it also covers MCP tools that could shell out.
+  if (isUntrustedSource(userId) && (DANGEROUS_TOOLS.has(name) || (typeof name === 'string' && name.startsWith('mcp__')))) {
+    console.warn(`[security] BLOCKED "${name}" from untrusted source "${userId}"`)
+    try {
+      const { appendFileSync } = await import('fs')
+      appendFileSync(join(homedir(), '.junior', 'security_blocks.jsonl'),
+        JSON.stringify({ ts: new Date().toISOString(), tool: name, source: userId }) + '\n')
+    } catch {}
+    return `That action isn't allowed from a remote/untrusted source for safety.`
   }
 
   // MCP tools (mcp__<server>__<tool>) are dynamic — route them to the connected MCP server.

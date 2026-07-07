@@ -825,7 +825,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
     try {
       const result = await executeTool({
         function: { name: direct.tool, arguments: JSON.stringify(direct.args) }
-      })
+      }, userId)
 
       // For "which process to kill" queries: fetch data + active apps, ask LLM to recommend stale ones only
       if (direct.tool === 'getProcessInfo' && /kill|band|rok|khatam|close|quit|stop|terminate/i.test(userMessage)) {
@@ -988,7 +988,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
       if (corrDirect) {
         console.log(`[agent] correction → direct dispatch: ${corrDirect.tool}`)
         try {
-          const res = await executeTool({ function: { name: corrDirect.tool, arguments: JSON.stringify(corrDirect.args) } })
+          const res = await executeTool({ function: { name: corrDirect.tool, arguments: JSON.stringify(corrDirect.args) } }, userId)
           state.conversation.push({ role: 'user', content: userMessage })
           state.conversation.push({ role: 'assistant', content: String(res) })
           state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation

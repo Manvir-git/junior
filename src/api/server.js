@@ -18,6 +18,7 @@ process.on('SIGINT', () => {
 
 import express from 'express'
 import jwt from 'jsonwebtoken'
+import crypto from 'crypto'
 import cors from 'cors'
 import helmet from 'helmet'
 import rateLimit from 'express-rate-limit'
@@ -39,6 +40,13 @@ const JUNIOR_HOME = JUNIOR_DIR
 const MEMORY_DIR  = path.join(JUNIOR_DIR, 'memory', 'facts')
 const JWT_SECRET  = process.env.JUNIOR_JWT_SECRET || 'change-this-in-production'
 const API_TOKEN   = process.env.JUNIOR_API_TOKEN  || 'junior-dev-token'
+// Refuse to run with the publicly-known default secrets. PM2 (ecosystem.config.cjs) supplies real
+// values, so the live deploy is unaffected — this only fires if the server is ever started with no
+// env (a bare `node index.js`), which would otherwise let ANYONE forge a valid 30-day JWT.
+if (JWT_SECRET === 'change-this-in-production' || API_TOKEN === 'junior-dev-token') {
+  console.error('[security] FATAL: JUNIOR_JWT_SECRET / JUNIOR_API_TOKEN are unset or default. Refusing to start with forgeable auth. Set both to random 32-byte values (see ecosystem.config.cjs).')
+  process.exit(1)
+}
 const CHAT_FILE   = FILES.MOBILE_CHAT
 const AUDIO_DIR   = path.join(JUNIOR_HOME, 'audio')
 const upload = multer({ dest: AUDIO_DIR, limits: { fileSize: 10 * 1024 * 1024 } })
@@ -73,8 +81,10 @@ app.get('/', (req, res) => {
 
 // ── Login ─────────────────────────────────────────────────────────────────────
 app.post('/auth/login', (req, res) => {
-  const { token } = req.body
-  if (token !== API_TOKEN) return res.status(401).json({ error: 'Invalid token' })
+  const token = String(req.body?.token || '')
+  // Constant-time compare so a network attacker can't recover the token byte-by-byte via timing.
+  const a = Buffer.from(token), b = Buffer.from(API_TOKEN)
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.status(401).json({ error: 'Invalid token' })
   const jwt_token = jwt.sign({ client: 'junior-app' }, JWT_SECRET, { expiresIn: '30d' })
   res.json({ token: jwt_token })
 })
@@ -1293,9 +1303,20 @@ async function maybePushReply(reply, { source, sourceDevice } = {}) {
 // Localhost bridge: the SCHEDULER runs in a separate process, so it holds no SSE handles —
 // its proactive lines were APNs banners only, never a VOICE. It posts here; a connected phone
 // speaks. APNs remains the wake-from-dead fallback the crons already send.
-app.post('/internal/say', (req, res) => {
+// TRULY local: the socket is loopback AND the request carries NONE of Cloudflare's injected
+// headers. The bare remoteAddress check is not enough — cloudflared terminates the public tunnel
+// and dials 127.0.0.1, so tunneled internet traffic ALSO looks like 127.0.0.1. Cloudflare stamps
+// cf-ray / cf-connecting-ip on everything it proxies and an outside caller can't strip them, so
+// their presence means "came through the tunnel" = reject. Same-box callers (scheduler,
+// deviceCommands nudge) hit 127.0.0.1 directly and have no such headers.
+function isTrulyLocal(req) {
   const ip = req.socket.remoteAddress || ''
-  if (!ip.includes('127.0.0.1') && ip !== '::1') return res.status(403).json({ error: 'local only' })
+  if (!ip.includes('127.0.0.1') && ip !== '::1') return false
+  if (req.headers['cf-ray'] || req.headers['cf-connecting-ip'] || req.headers['cf-ipcountry'] || req.headers['x-forwarded-for']) return false
+  return true
+}
+app.post('/internal/say', (req, res) => {
+  if (!isTrulyLocal(req)) return res.status(403).json({ error: 'local only' })
   const text = String(req.body?.text || '').slice(0, 300)
   const spoken = speakOnBestDevice(text)
   res.json({ ok: true, spoken })
@@ -1306,8 +1327,7 @@ app.post('/internal/say', (req, res) => {
 // target device's SSE stream gets a nudge, the phone does one immediate fetch. Works from the
 // scheduler process too (it holds no SSE handles). No payload rides the nudge — just the poke.
 app.post('/internal/nudge', (req, res) => {
-  const ip = req.socket.remoteAddress || ''
-  if (!ip.includes('127.0.0.1') && ip !== '::1') return res.status(403).json({ error: 'local only' })
+  if (!isTrulyLocal(req)) return res.status(403).json({ error: 'local only' })
   res.json({ ok: true, nudged: nudgeDevice(String(req.body?.deviceId || '')) })
 })
 
