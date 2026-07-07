@@ -63,6 +63,14 @@ function isErr(result) {
 // broken-tool detection so the supervisor doesn't false-flag them.
 const NOISY_TOOLS = new Set(['runShellCommand', 'searchFiles', 'findFile', 'fetchEmail', 'searchEmails'])
 
+// MCP read/search tools (github search_issues, slack search, db query …) are best-effort just
+// like the local search tools above: their errors are almost always request-level (a bad query,
+// no results, a 422 validation) rather than the connector being down. A genuinely dead connector
+// returns "not connected" (which isErr ignores) or fails on EVERY call (repeated errors) — a lone
+// isolated failure is the request's fault. Since a process restart can't fix a bad query, flagging
+// one just yields an un-remediable escalation, so we treat an isolated such error as best-effort.
+const MCP_READONLY = /^mcp__.+?__(search|list|get|find|read|query|lookup)/i
+
 // Only flags a tool as broken if its MOST RECENT call failed — a tool that errored a few
 // times then started succeeding (e.g. after a fix) is NOT a current problem. This avoids
 // the supervisor crying wolf over historical errors still sitting in the trajectory window.
@@ -85,7 +93,11 @@ function toolErrorScan(limit = 80) {
     // whose failures are request-level (bad command / no search hits).
     const broken = {}
     for (const [tool, outcome] of Object.entries(lastOutcome)) {
-      if (outcome === 'err' && !NOISY_TOOLS.has(tool)) broken[tool] = recentErrCount[tool] || 1
+      if (outcome !== 'err' || NOISY_TOOLS.has(tool)) continue
+      // Best-effort MCP read/search tool: ignore an ISOLATED failure (request-level, un-restartable),
+      // but still flag a genuinely broken connector, which shows up as repeated (>1) errors.
+      if (MCP_READONLY.test(tool) && (recentErrCount[tool] || 0) <= 1) continue
+      broken[tool] = recentErrCount[tool] || 1
     }
     return { total, errors, broken, rate: total ? errors / total : 0 }
   } catch { return { total: 0, errors: 0, broken: {}, rate: 0 } }
