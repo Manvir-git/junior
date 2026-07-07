@@ -2864,6 +2864,28 @@ const PUNJABI_PAIRS = [
   { g: 'ਚੰਗਾ ਫਿਰ, ਗੁੱਡ ਨਾਈਟ ਜੂਨੀਅਰ', r: 'changa fir, good night Junior' },
 ]
 
+// Phone learning backup — the taste/skip/context stores live in the app's UserDefaults and were
+// silently WIPED by every reinstall, so Junior never accumulated taste. Phones mirror the blobs
+// here on background and restore them on a fresh install. Tiny JSON files keyed by device+key.
+const PHONE_BACKUP_DIR = path.join(JUNIOR_HOME, 'phone_backup')
+const backupSafe = s => String(s).replace(/[^a-zA-Z0-9_-]/g, '_')
+app.post('/phone/backup', auth, async (req, res) => {
+  try {
+    const { device, key, data } = req.body || {}
+    if (!device || !key || data === undefined) return res.status(400).json({ error: 'device, key, data required' })
+    await fs.mkdir(PHONE_BACKUP_DIR, { recursive: true })
+    await fs.writeFile(path.join(PHONE_BACKUP_DIR, `${backupSafe(device)}__${backupSafe(key)}.json`),
+                       JSON.stringify(data))
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.get('/phone/backup', auth, async (req, res) => {
+  try {
+    const p = path.join(PHONE_BACKUP_DIR, `${backupSafe(req.query.device)}__${backupSafe(req.query.key)}.json`)
+    res.json({ ok: true, data: JSON.parse(await fs.readFile(p, 'utf-8')) })
+  } catch { res.json({ ok: false }) }
+})
+
 // Wake-word session: JuniorWake needs ACOUSTIC variety (distance, energy, background),
 // not sentence variety — each line pairs what to say with how to say it. The two
 // "Junior at the END" groups target the co-articulated 'de Junior' misses measured
