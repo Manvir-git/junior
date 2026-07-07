@@ -59,7 +59,19 @@ function getProc() {
 // Boot eagerly — model warm before first voice command
 getProc()
 
-async function transcribeAudio(filePath) {
+// The child speaks a strict one-line-in/one-line-out protocol on a single pipe, and
+// _pendingResolve is a single slot. Concurrent callers overwrote it: command A received B's
+// transcript and the other starved to the 15s timeout (field failure 2026-07-07 — interleaved
+// ms=15002/model=null while neighbours succeeded). Serialize: one transcription in flight.
+let _queue = Promise.resolve()
+
+function transcribeAudio(filePath) {
+  const run = _queue.then(() => _transcribeOne(filePath))
+  _queue = run.catch(() => {})   // keep the chain alive after a failure
+  return run
+}
+
+async function _transcribeOne(filePath) {
   ensureAudioDir()
   const proc = getProc()
 
