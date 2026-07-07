@@ -153,11 +153,23 @@ export function enqueueDeviceCommand(deviceId, action, query = '') {
 
   cmds.push(cmd)
   write(cmds)
+  nudgePhone(canonical)
   const label = cmd.resolvedTitle
     ? `${action} "${query}" → "${cmd.resolvedTitle}" / "${cmd.resolvedArtist}"`
     : `${action} "${query}"`
   console.log(`[deviceCmd] enqueued: ${canonical} / ${label}`)
   return cmd
+}
+
+// Poke the device's SSE stream (via the API process — works from the scheduler process too)
+// so the phone fetches this command immediately instead of waiting out its battery-saver
+// poll interval. Fire-and-forget: the poll remains the guaranteed delivery path.
+function nudgePhone(deviceId) {
+  fetch('http://127.0.0.1:4521/internal/nudge', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId }),
+    signal: AbortSignal.timeout(3000),
+  }).catch(() => {})
 }
 
 // Enqueue a full song list for the phone to play (smart playlist: taste + exploration).
@@ -176,6 +188,7 @@ export function enqueuePlaylistCommand(deviceId, name, songs) {
   }
   cmds.push(cmd)
   write(cmds)
+  nudgePhone(canonical)
   console.log(`[deviceCmd] enqueued play_list: ${canonical} / "${name}" (${songs.length} songs)`)
   return cmd
 }

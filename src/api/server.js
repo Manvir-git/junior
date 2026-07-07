@@ -1301,6 +1301,27 @@ app.post('/internal/say', (req, res) => {
   res.json({ ok: true, spoken })
 })
 
+// Localhost bridge: "a command is waiting for you — fetch NOW." Lets the phone's command poll
+// run slow (battery) without costing delivery latency: enqueueDeviceCommand pings this, the
+// target device's SSE stream gets a nudge, the phone does one immediate fetch. Works from the
+// scheduler process too (it holds no SSE handles). No payload rides the nudge — just the poke.
+app.post('/internal/nudge', (req, res) => {
+  const ip = req.socket.remoteAddress || ''
+  if (!ip.includes('127.0.0.1') && ip !== '::1') return res.status(403).json({ error: 'local only' })
+  res.json({ ok: true, nudged: nudgeDevice(String(req.body?.deviceId || '')) })
+})
+
+export function nudgeDevice(deviceId) {
+  if (sseClients.size === 0) return false
+  const line = `event: nudge\ndata: ${JSON.stringify({ type: 'nudge' })}\n\n`
+  let sent = false
+  for (const res of sseClients) {
+    if (deviceId && res._deviceId !== deviceId) continue
+    try { res.write(line); sent = true } catch {}
+  }
+  return sent
+}
+
 export function sendToPhone(event, payload) {
   if (sseClients.size === 0) return false
   const line = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`
