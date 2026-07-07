@@ -2782,7 +2782,7 @@ app.post('/voice/sample', auth, upload.single('audio'), async (req, res) => {
     const entry = {
       ts,
       file: `${ts}.wav`,
-      kind: String(req.body.kind || 'live'),            // scripted | live
+      kind: String(req.body.kind || 'live'),            // scripted | live | wake | ambient
       prompt: String(req.body.prompt || ''),            // scripted ground-truth text (romanized)
       gurmukhi: String(req.body.gurmukhi || ''),        // native-script twin (Punjabi pair set)
       transcript: String(req.body.transcript || ''),    // what STT produced (live samples)
@@ -2864,10 +2864,73 @@ const PUNJABI_PAIRS = [
   { g: 'ਚੰਗਾ ਫਿਰ, ਗੁੱਡ ਨਾਈਟ ਜੂਨੀਅਰ', r: 'changa fir, good night Junior' },
 ]
 
+// Wake-word session: JuniorWake needs ACOUSTIC variety (distance, energy, background),
+// not sentence variety — each line pairs what to say with how to say it. The two
+// "Junior at the END" groups target the co-articulated 'de Junior' misses measured
+// in the v4 held-out eval.
+const WAKE_PROMPTS = [
+  { say: 'Junior', how: 'Phone in hand — normal voice' },
+  { say: 'Junior', how: 'Phone in hand — normal voice' },
+  { say: 'Junior', how: 'Phone in hand — normal voice' },
+  { say: 'hey Junior', how: 'Phone in hand — normal voice' },
+  { say: 'hey Junior', how: 'Phone in hand — normal voice' },
+  { say: 'Junior', how: 'Phone in hand — quiet, soft voice' },
+  { say: 'Junior', how: 'Phone in hand — quiet, soft voice' },
+  { say: 'hey Junior', how: 'Phone in hand — quiet, soft voice' },
+  { say: 'Junior', how: 'Phone in hand — fast and lazy' },
+  { say: 'Junior', how: 'Phone in hand — fast and lazy' },
+  { say: 'Junior?', how: 'Phone in hand — like a question' },
+  { say: 'Junior', how: 'About 1 metre away — normal voice' },
+  { say: 'Junior', how: 'About 1 metre away — normal voice' },
+  { say: 'Junior', how: 'About 1 metre away — normal voice' },
+  { say: 'hey Junior', how: 'About 1 metre away — normal voice' },
+  { say: 'hey Junior', how: 'About 1 metre away — normal voice' },
+  { say: 'o Junior', how: 'About 1 metre away — casual' },
+  { say: 'Junior', how: 'Across the room — call out LOUD' },
+  { say: 'Junior', how: 'Across the room — call out LOUD' },
+  { say: 'Junior', how: 'Across the room — call out LOUD' },
+  { say: 'Junior', how: 'Across the room — call out LOUD' },
+  { say: 'hey Junior', how: 'Across the room — call out LOUD' },
+  { say: 'hey Junior', how: 'Across the room — call out LOUD' },
+  { say: 'Junior', how: 'Across the room — normal voice, no shouting' },
+  { say: 'Junior', how: 'Across the room — normal voice, no shouting' },
+  { say: 'Junior', how: 'Play music on a speaker first — 1 metre, normal voice' },
+  { say: 'Junior', how: 'Music still playing — 1 metre, normal voice' },
+  { say: 'Junior', how: 'Music still playing — 1 metre, normal voice' },
+  { say: 'hey Junior', how: 'Music still playing — 1 metre, normal voice' },
+  { say: 'hey Junior', how: 'Music still playing — 1 metre, normal voice' },
+  { say: 'Junior', how: 'Music still playing — across the room, call out' },
+  { say: 'Junior', how: 'Music still playing — across the room, call out' },
+  { say: 'Junior', how: 'Music still playing — across the room, call out' },
+  { say: 'Junior', how: 'Lying down — lazy mumble' },
+  { say: 'Junior', how: 'Lying down — lazy mumble' },
+  { say: 'Junior, agla gaana', how: 'Normal voice — NO pause after Junior' },
+  { say: 'Junior, agla gaana', how: 'Fast — run the words together' },
+  { say: 'Junior, gaana band kar', how: 'Fast — run the words together' },
+  { say: 'gaana laga de Junior', how: 'Normal voice — Junior at the END, no pause' },
+  { say: 'gaana laga de Junior', how: 'Fast — Junior at the END, run it together' },
+  { say: 'awaaz vadha de Junior', how: 'Across the room — Junior at the END' },
+]
+
 // Prompts for the scripted recording session, generated from HIS real music + command domains.
 // Deterministic order so a session can be resumed by index.
 app.get('/voice/training-prompts', auth, async (req, res) => {
   try {
+    // set=wake → the wake-word session (acoustic-variety clips for JuniorWake retraining).
+    // Lines live in an EDITABLE file, seeded once — same scheme as the Punjabi pairs.
+    if (req.query.set === 'wake') {
+      const wakeFile = path.join(SAMPLES_DIR, 'wake_prompts.json')
+      let wake = WAKE_PROMPTS
+      try {
+        wake = JSON.parse(await fs.readFile(wakeFile, 'utf-8'))
+      } catch {
+        try {
+          await fs.mkdir(SAMPLES_DIR, { recursive: true })
+          await fs.writeFile(wakeFile, JSON.stringify(WAKE_PROMPTS, null, 2))
+        } catch {}
+      }
+      return res.json({ wake: wake.filter(w => w?.say && w?.how) })
+    }
     // set=punjabi → the Gurmukhi/romanized PAIR session (he reads the Gurmukhi; the romanized
     // twin is the training label; both are stored). Lines live in an EDITABLE file — Manvir
     // reviews/deletes/adds his own real Punjabi there; the built-in list only seeds it once.
