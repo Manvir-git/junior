@@ -1127,16 +1127,15 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
     }
   }
 
-  // compress history when it grows too long
+  // Bound the working history so state.conversation can't grow unbounded. We deliberately do NOT
+  // LLM-summarize here anymore: the summary was unshifted to conversation[0], but the anchored
+  // window sent to the model (slice(anchorStart), tail-aligned) NEVER includes index 0 — so the
+  // summary was never sent. It was a pure ~3.4s cost PLUS an extra model call that evicted the KV
+  // cache right before the main call (forcing a cold re-prefill), for output nobody read. Real
+  // cross-turn memory lives in workingContext (openLoops/results/focus), not here. Just drop the
+  // oldest messages; the sent window is identical, minus the wasted work.
   if (state.conversation.length > 24) {
-    const toCompress = state.conversation.splice(0, 10)
-    try {
-      const summary = await summariseHistory(toCompress)
-      state.conversation.unshift({ role: 'system', content: `[Earlier conversation]: ${summary}` })
-      console.log('[agent] compressed 10 messages into summary')
-    } catch {
-      state.conversation.unshift(...toCompress.slice(-2))
-    }
+    state.conversation = state.conversation.slice(-16)
     saveState(state, userId)
   }
 

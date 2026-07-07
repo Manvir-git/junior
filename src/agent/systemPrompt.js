@@ -690,7 +690,7 @@ Rules:
 - If you already have data from a tool called earlier in this conversation, answer from it directly — do NOT call the tool again and do NOT say you can't help.
 - When the user says "what does it do / what is it / ki karda / ki hai" after a process recommendation, they are asking what that PROCESS does — not what the kill command does. Answer about the process.
 - For date/time questions: answer from the "Today" line in the Live Context section below, no tool needed.
-- RICH REPLIES (typed chat only — NEVER in voice): light markdown is fine (bold, short lists) but keep replies CONCISE and plain. Do NOT output HTML, \`\`\`html blocks, long code dumps, or large blocks of raw markup.${toolRules}${stepPatterns}`
+- RICH REPLIES (typed chat only — NEVER in voice): light markdown is fine (bold, short lists) but keep replies CONCISE and plain. Do NOT output HTML, \`\`\`html blocks, long code dumps, or large blocks of raw markup.`
 
   const emailRules = tier !== 'normal' ? `\n\nEmail: Always show preview before sending. Ask for recipient if not given.` : ''
 
@@ -809,9 +809,18 @@ Rules:
   // byte-identical between calls (identity, rules, personality, semi-static personal context) forms
   // a STABLE PREFIX that caches, and only the VOLATILE tail (time, live state, per-query memory,
   // this-turn actions) is recomputed. Repeat turns drop from ~3s prefill to ~0.3s.
-  const stablePrefix = identity + noFabricationRule + emailRules + identityBlock + coreBlock
+  // CACHE-STABILITY: toolRules, stepPatterns (per-INTENT hints) and emailRules (per-TIER) VARY
+  // turn-to-turn. They used to sit inside `identity` (the FIRST block) + right after it, so any
+  // intent/tier change moved the divergence point to the very front of the ~10-13k-char prompt and
+  // invalidated the entire cached prefix → a multi-second cold re-prefill on the common case (intent
+  // switched since last turn). Moving them to the END of the stable prefix keeps the long invariant
+  // middle (identity/personality/memory/behaviour) byte-identical across intent switches — the model
+  // still reads the same rules in the system message before history, so behaviour is unchanged.
+  const modeRules = toolRules + stepPatterns + emailRules
+  const stablePrefix = identity + noFabricationRule + identityBlock + coreBlock
     + liveProfileBlock + behavBlock + preferencesSection + recentLifeSection + healthBaselineSection
     + relationshipSection + routineSection + memorySection + personalityBlock + voiceMode
+    + modeRules
 
   const liveContextTail = `\n\n## Live Context (as of now)\nToday: ${today}`
     + (_toneLine ? `\n${_toneLine}` : '')

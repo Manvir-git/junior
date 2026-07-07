@@ -207,6 +207,11 @@ const T1_PATTERNS = [
     /\b(what (is|are|was|were) (a|an|the) (?!time|date|day|battery|wifi|ram))\b/i,
     /\b(what do you think|what'?s your (opinion|view|take|thought))\b/i,
     /\b(tell me (a joke|something|a fun fact|about yourself))\b/i,
+    // Bare greeting / acknowledgement (the WHOLE message) — trivial chat, so catch it at T1 (0ms)
+    // instead of paying a gemma classify call. Anchored ^…$ so it can't hijack a real request; yes/no
+    // deliberately excluded (they answer confirmation flows, handled upstream).
+    /^(hi+|hey+|hello+|yo|sup|hiya|heya|hlo+|helo|wassup|what'?s up|namaste|sat ?sri ?akal|ssa)[!. ]*$/i,
+    /^(thanks?|thank you|thankyou|thx|ty|tysm|cheers|nice|cool|great|awesome|perfect|got it|understood|sounds good|nvm|never ?mind)[!. ]*$/i,
   ]},
 
 ]

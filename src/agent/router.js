@@ -256,7 +256,9 @@ Reply with exactly one word.`,
     const res = await fetch(OLLAMA_URL + '/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: GEMMA_FAST, messages, stream: false, options: { temperature: 0 } }),
+      // num_predict cap: this returns a ONE-WORD bucket, but uncapped the small model padded it with
+      // thinking tokens — on every non-fast-routed turn. 12 tokens is plenty for the label.
+      body: JSON.stringify({ model: GEMMA_FAST, messages, stream: false, options: { temperature: 0, num_predict: 12 } }),
       // classify sits in EVERY turn's critical path — a hung socket must fail fast to the default
       // route, never hang the turn.
       signal: AbortSignal.timeout(20000),
