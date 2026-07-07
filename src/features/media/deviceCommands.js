@@ -1,5 +1,6 @@
-import { readFileSync, writeFileSync } from 'fs'
+import { readFileSync } from 'fs'
 import { FILES } from '../../constants.js'
+import { writeJsonAtomic } from '../../utils/atomicWrite.js'
 
 const FILE = FILES.DEVICE_COMMANDS
 
@@ -89,8 +90,10 @@ function read() {
   try { return JSON.parse(readFileSync(FILE, 'utf8')) } catch { return [] }
 }
 
+// Atomic write (unique tmp + rename) — a plain writeFileSync could leave truncated JSON on a crash
+// mid-write, and read() would then swallow it to [] → queued phone commands silently vanish.
 function write(cmds) {
-  writeFileSync(FILE, JSON.stringify(cmds.slice(-500), null, 2))
+  writeJsonAtomic(FILE, cmds.slice(-500))
 }
 
 /**

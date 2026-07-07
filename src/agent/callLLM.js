@@ -47,14 +47,13 @@ async function callOllamaModel(model, messages, tools = null, temperature = 0, k
   console.log(`[ollama] model: ${model} | tools: ${tools?.length ?? 0}`)
 
   _ollamaInFlight++
-  const res = await fetch(OLLAMA_URL + '/api/chat', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(120000),
-  })
-
   try {
+    const res = await fetch(OLLAMA_URL + '/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(120000),
+    })
     if (!res.ok) {
       const errText = await res.text().catch(() => '')
       throw new Error(`Ollama error: ${res.status}${errText ? ` — ${errText.slice(0, 120)}` : ''}`)

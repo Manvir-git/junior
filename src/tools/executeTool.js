@@ -79,6 +79,9 @@ async function executeTool(toolCall, userId) {
     validateResult(name, result)
   } catch (e) { console.warn('[contract] validateResult failed (ignored):', e.message) }
 
+  // Central guard: every caller String()-coerces this, so a raw object would surface to the user
+  // as "[object Object]". Coerce objects/arrays to JSON here (all consumers treat it as text).
+  if (result && typeof result === 'object') return JSON.stringify(result)
   return result
 }
 
@@ -147,7 +150,7 @@ async function dispatchTool(name, args, userId) {
         state.pendingEmailList[userId] = result.emails
         saveState(state)
       }
-      return result.text
+      return result.text || 'No emails to summarize.'
     }
 
     case 'createReminder':

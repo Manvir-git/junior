@@ -36,8 +36,43 @@ function loadState() {
   }
 }
 
-function saveState(state) {
+// userId-keyed pending maps ({ [userId]: value }). A concurrent turn from a DIFFERENT source
+// (observer/relay/app all share this one file) must not wipe another source's pending draft —
+// that's the "created a draft, then 'yes send it' fails" bug. Merge by userId: other sources'
+// entries come from disk, the saver's own userId is authoritative (so it can also DELETE its own).
+const USERID_KEYED = ['pendingEmails', 'pendingEmailList', 'activeSessions', 'pendingAttachments', 'pendingAttachmentList', 'pendingOutbound']
+
+function saveState(state, ownerId = null) {
   if (!fs.existsSync(STATE_DIR)) fs.mkdirSync(STATE_DIR, { recursive: true })
+  // RACE-SAFE (mirrors workingContext.saveWC): re-read disk and merge before the atomic write, so
+  // two overlapping turns don't clobber each other's conversation tail or pending state.
+  try {
+    let disk = null
+    try { disk = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) } catch {}
+    if (disk && typeof disk === 'object' && Object.keys(disk).length) {
+      for (const f of USERID_KEYED) {
+        if (!disk[f] && !state[f]) continue
+        const merged = { ...(disk[f] || {}), ...(state[f] || {}) }   // other userIds from disk, mine win
+        // respect the saver DELETING its own userId's entry (don't resurrect it from disk)
+        if (ownerId && state[f] && !(ownerId in state[f])) delete merged[ownerId]
+        state[f] = merged
+      }
+      // conversation has no ids: a concurrent turn may have appended entries I don't have (and I
+      // have some it doesn't). Union by role+content signature so NEITHER turn's messages are lost —
+      // shared base, then the concurrent turn's additions, then mine. Bounded to the last 60.
+      const dc = Array.isArray(disk.conversation) ? disk.conversation : []
+      const sc = Array.isArray(state.conversation) ? state.conversation : []
+      if (dc.length && sc.length) {
+        const sig = m => `${m?.role}:${String(m?.content ?? '').slice(0, 80)}`
+        const mineSigs = new Set(sc.map(sig))
+        const diskSigs = new Set(dc.map(sig))
+        const shared   = sc.filter(m => diskSigs.has(sig(m)))
+        const diskOnly = dc.filter(m => !mineSigs.has(sig(m)))
+        const myOnly   = sc.filter(m => !diskSigs.has(sig(m)))
+        state.conversation = [...shared, ...diskOnly, ...myOnly].slice(-60)
+      }
+    }
+  } catch (e) { console.error('[state] merge-before-save failed (writing as-is):', e.message) }
   // Atomic + unique-temp: a crash mid-write must never leave truncated JSON — loadState's catch
   // would silently reset to DEFAULT_STATE and wipe the conversation + all pending state.
   writeJsonAtomic(STATE_FILE, state)

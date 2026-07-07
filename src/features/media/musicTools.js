@@ -9,6 +9,18 @@ import { run, runScriptAsync } from '../../utils/osascript.js'
 import { MODELS } from '../../constants.js'
 import { OLLAMA_URL } from '../../constants.js'
 
+// iTunes catalog lookups sit on the common "play <song>" path. A bare fetch with no timeout can
+// hang the whole turn until the outer 90s HTTP cutoff (and orphan the request). This bounds every
+// catalog call to 8s and returns {} on any failure so callers degrade to their empty-result path
+// (library fallback) instead of hanging or throwing.
+async function jsonFetch(url, ms = 8000) {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(ms) })
+    if (!res.ok) return {}
+    return await res.json()
+  } catch { return {} }
+}
+
 const REGISTRY_FILE = join(homedir(), '.junior', 'song_registry.json')
 function loadRegistry() {
   try { return JSON.parse(readFileSync(REGISTRY_FILE, 'utf8')) } catch { return [] }
@@ -374,7 +386,7 @@ async function downloadSong(query, artistName = '', trackId = null, albumId = nu
   if (!trackId || !albumId) {
     try {
       const url = `https://itunes.apple.com/search?term=${encodeURIComponent(searchQuery)}&entity=song&limit=5&country=in&media=music`
-      const data = await (await fetch(url)).json()
+      const data = await jsonFetch(url)
       const match = (data.results || [])[0]
       if (!match) return `Could not find "${searchQuery}" in Apple Music catalog.`
       trackId  = match.trackId
@@ -499,7 +511,7 @@ end tell`
 async function lookupCatalogSong(query) {
   try {
     const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=5&country=in&media=music`
-    const data = await (await fetch(url)).json()
+    const data = await jsonFetch(url)
     const r = (data.results || [])[0]
     if (!r || !r.trackId) return null
     return {
@@ -579,7 +591,7 @@ async function playMusicFromCatalog(query, artistSeeds = []) {
   let songs = []
   try {
     const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=30&country=in&media=music`
-    const data = await (await fetch(url)).json()
+    const data = await jsonFetch(url)
     const all = (data.results || [])
       .map(r => ({
         name:     (r.trackName  || '').replace(/['"\\]/g, '').trim(),
@@ -763,7 +775,7 @@ async function playNewReleases(artistQuery) {
   try {
     // Find the latest album via iTunes API
     const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(artist)}&entity=album&limit=10&country=in&media=music`
-    const albumData = await (await fetch(itunesUrl)).json()
+    const albumData = await jsonFetch(itunesUrl)
     const artistLower = artist.toLowerCase()
     const artistFirst = artistLower.split(' ')[0]
     const albums = (albumData.results || [])
@@ -786,7 +798,7 @@ async function playNewReleases(artistQuery) {
       // Fetch the full track list for this album (with trackId + albumId for catalog add)
       try {
         const tracksUrl = `https://itunes.apple.com/lookup?id=${albumId}&entity=song`
-        const tracksData = await (await fetch(tracksUrl)).json()
+        const tracksData = await jsonFetch(tracksUrl)
         const albumSongs = (tracksData.results || [])
           .filter(r => r.wrapperType === 'track')
           .map(r => ({
@@ -815,7 +827,7 @@ async function playNewReleases(artistQuery) {
     let songs = []
     try {
       const url = `https://itunes.apple.com/search?term=${encodeURIComponent(artist)}&entity=song&limit=20&country=in&media=music`
-      const data = await (await fetch(url)).json()
+      const data = await jsonFetch(url)
       songs = (data.results || [])
         .filter(r => r.releaseDate && new Date(r.releaseDate) >= cutoff)
         .map(r => ({

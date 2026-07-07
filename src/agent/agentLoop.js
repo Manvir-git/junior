@@ -509,7 +509,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   // prune invalid pendingEmails (e.g. from LLM hallucination with no recipient)
   if (state.pendingEmails?.[userId] && !state.pendingEmails[userId].to) {
     delete state.pendingEmails[userId]
-    saveState(state)
+    saveState(state, userId)
     console.log('[agent] cleared invalid pendingEmail (no recipient)')
   }
 
@@ -531,10 +531,10 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   if (pendingOut && !state.pendingEmails?.[userId]) {
     const dropPending = async () => {
       if (pendingIsGlobal) { try { const { clearFollowupDraft } = await import('./taskEngine.js'); clearFollowupDraft() } catch {} }
-      else { delete state.pendingOutbound[userId]; saveState(state) }
+      else { delete state.pendingOutbound[userId]; saveState(state, userId) }
     }
     if (!pendingIsGlobal && Date.now() - (pendingOut.at || 0) > 10 * 60000) {
-      delete state.pendingOutbound[userId]; saveState(state)
+      delete state.pendingOutbound[userId]; saveState(state, userId)
     } else {
       const m = userMessage.trim().toLowerCase().replace(/[.!?]+$/, '')
       const AFFIRM = /^(yes|yep|yeah|yup|send( it| that)?|go ahead|do it|ok|okay|sure|👍|send)$/i
@@ -575,7 +575,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
           const d = await draftMessage({ contact: pendingOut.contact, intent: userMessage, channel: pendingOut.channel })
           await dropPending()
           state.pendingOutbound = state.pendingOutbound || {}
-          state.pendingOutbound[userId] = { ...d, at: Date.now() }; saveState(state)
+          state.pendingOutbound[userId] = { ...d, at: Date.now() }; saveState(state, userId)
           return `Updated draft to ${pendingOut.contact}:\n\n"${d.message}"\n\nSend it, or tell me what to change.`
         } catch { /* fall through to normal routing */ }
       }
@@ -633,7 +633,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
         state.conversation.push({ role: 'user', content: userMessage })
         state.conversation.push({ role: 'assistant', content: result })
         state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
-        saveState(state)
+        saveState(state, userId)
         return result
       }
     }
@@ -743,7 +743,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
           state.conversation.push({ role: 'user', content: userMessage })
           state.conversation.push({ role: 'assistant', content: reply })
           state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
-          saveState(state)
+          saveState(state, userId)
           return reply
         }
       } catch (e) { console.log(`[agent] artist-anchor error: ${e.message} — continuing`) }
@@ -757,7 +757,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
         state.conversation.push({ role: 'user', content: userMessage })
         state.conversation.push({ role: 'assistant', content: result })
         state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
-        saveState(state)
+        saveState(state, userId)
         return result
       } catch (err) {
         // Do NOT dead-end here: if the media regex misfired on a non-media message (it happens —
@@ -804,7 +804,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
         state.conversation.push({ role: 'user', content: userMessage })
         state.conversation.push({ role: 'assistant', content: response })
         state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
-        saveState(state)
+        saveState(state, userId)
         return response
       } catch (err) {
         return `❌ Weekly reflection failed: ${err.message}`
@@ -881,7 +881,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
           state.conversation.push({ role: 'user', content: userMessage })
           state.conversation.push({ role: 'assistant', content: response })
           state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
-          saveState(state)
+          saveState(state, userId)
           return response
         }
 
@@ -904,7 +904,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
         state.conversation.push({ role: 'assistant', content: response })
         state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
         state.lastDirectDispatch = { tool: direct.tool, args: direct.args }
-        saveState(state)
+        saveState(state, userId)
         return response
       }
 
@@ -928,7 +928,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
       } else if (direct.tool === 'switchWifiNetwork' || direct.tool === 'getWifiNetwork') {
         delete state.pendingWifiSSID
       }
-      saveState(state)
+      saveState(state, userId)
       if (process.env.CAPTURE_MODE) {
         try {
           const cap = { ts: new Date().toISOString(), message: userMessage, intent: 'direct_dispatch', tier: 'direct', tool_steps: [{ tool: direct.tool, args: JSON.stringify(direct.args), result: String(result).slice(0, 500) }], response: String(result) }
@@ -946,7 +946,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
         state.conversation.push({ role: 'user', content: userMessage })
         state.conversation.push({ role: 'assistant', content: msg })
         state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
-        saveState(state)
+        saveState(state, userId)
         return msg
       }
       console.log(`[agent] direct dispatch failed: ${err.message} — falling through to LLM`)
@@ -968,7 +968,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
     if (state.pendingAttachmentList?.[userId]) { delete state.pendingAttachmentList[userId]; cleared.push('file search') }
     if (state.pendingEmailList?.[userId])      { delete state.pendingEmailList[userId];      cleared.push('email list') }
     if (state.activeSessions?.[userId])        { delete state.activeSessions[userId];        cleared.push('session') }
-    saveState(state)
+    saveState(state, userId)
     console.log(`[agent] hard cancel: cleared [${cleared.join(', ') || 'nothing pending'}]`)
     return cleared.length > 0 ? 'Cancelled.' : "Got it."
   }
@@ -983,7 +983,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
       if (state.pendingAttachments?.[userId])    delete state.pendingAttachments[userId]
       if (state.pendingAttachmentList?.[userId]) delete state.pendingAttachmentList[userId]
       if (state.activeSessions?.[userId])        delete state.activeSessions[userId]
-      saveState(state)
+      saveState(state, userId)
       const corrDirect = resolveDirectCommand(corrected)
       if (corrDirect) {
         console.log(`[agent] correction → direct dispatch: ${corrDirect.tool}`)
@@ -993,7 +993,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
           state.conversation.push({ role: 'assistant', content: String(res) })
           state.conversation = state.conversation.length > 48 ? state.conversation.slice(16) : state.conversation
           state.lastDirectDispatch = { tool: corrDirect.tool, args: corrDirect.args }
-          saveState(state)
+          saveState(state, userId)
           return String(res)
         } catch (err) {
           console.log(`[agent] correction dispatch failed: ${err.message}`)
@@ -1009,7 +1009,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   const CLEAR_PHRASES = ['ignore the previous', 'ignore previous', 'forget previous', 'clear chat', 'clear history', 'clear conversation', 'start fresh', 'start over', 'reset context']
   if (CLEAR_PHRASES.some(p => userMessage.toLowerCase().includes(p))) {
     state.conversation = []
-    saveState(state)
+    saveState(state, userId)
     console.log('[agent] cleared conversation history')
     return 'Conversation history cleared.'
   }
@@ -1018,12 +1018,12 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   const msgLower = userMessage.toLowerCase()
   if (msgLower.includes('quiet mode') || msgLower.includes('quite mode')) {
     state.quietMode = true
-    saveState(state)
+    saveState(state, userId)
     return '🔇 Quiet mode on — I\'ll reply as text only.'
   }
   if (msgLower.includes('voice mode') || msgLower.includes("i'm back") || msgLower.includes('im back')) {
     state.quietMode = false
-    saveState(state)
+    saveState(state, userId)
     return '🔊 Voice mode on — I\'ll reply with audio.'
   }
 
@@ -1134,7 +1134,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
     } catch {
       state.conversation.unshift(...toCompress.slice(-2))
     }
-    saveState(state)
+    saveState(state, userId)
   }
 
   const msgNorm = userMessage.trim().toLowerCase()
@@ -1160,7 +1160,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   // clear stale file list when user starts a new search
   if (/\b(find|search|look for|locate|where is|where are)\b/.test(msgNorm) && state.pendingAttachmentList?.[userId]) {
     delete state.pendingAttachmentList[userId]
-    saveState(state)
+    saveState(state, userId)
   }
 
   // intercept: user acting on pending file list.
@@ -1171,7 +1171,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   const pendingListAge = Date.now() - (state.pendingAttachmentListAt?.[userId] || 0)
   if (pendingFileList && pendingListAge > 10 * 60e3) {
     delete state.pendingAttachmentList[userId]
-    saveState(state)
+    saveState(state, userId)
     pendingFileList = null
     console.log('[files] pending file list expired (age > 10min) — cleared')
   }
@@ -1202,14 +1202,14 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
         if (!Array.isArray(state.pendingAttachments[userId])) state.pendingAttachments[userId] = []
         state.pendingAttachments[userId].push(chosen.path)
         delete state.pendingAttachmentList[userId]
-        saveState(state)
+        saveState(state, userId)
         return `Got it — *${chosen.name}* queued. Tell me who to send it to.`
       } else {
         if (!state.pendingAttachments) state.pendingAttachments = {}
         if (!Array.isArray(state.pendingAttachments[userId])) state.pendingAttachments[userId] = []
         state.pendingAttachments[userId].push(chosen.path)
         delete state.pendingAttachmentList[userId]
-        saveState(state)
+        saveState(state, userId)
         return `Got it — *${chosen.name}* (${chosen.modified}) added. Say 'email it to [address]'.`
       }
     }
@@ -1223,7 +1223,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
       const email = pendingEmailList[num - 1]
       effectiveMessage = `Fetch the full content of email id=${email.id} (subject: "${email.subject}", from: ${email.sender}) and summarize it for me`
       delete state.pendingEmailList[userId]
-      saveState(state)
+      saveState(state, userId)
       console.log(`[agent] email list intercept → ${email.subject}`)
     }
   }
@@ -1233,7 +1233,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   if (state.activeSessions?.[userId]?.since && Date.now() - state.activeSessions[userId].since > SESSION_TTL_MS) {
     console.log(`[agent] session expired: ${state.activeSessions[userId].type}`)
     delete state.activeSessions[userId]
-    saveState(state)
+    saveState(state, userId)
   }
 
   // active session
@@ -1748,8 +1748,14 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
       lastCallWasError = false
     } catch (err) {
       console.error('[agent] callLLM error:', err.message)
+      // The model failed AFTER a tool ran — we have tool output but couldn't get it phrased.
+      // Show it only if it's human-readable; raw JSON (searchEmails etc. return JSON.stringify)
+      // must NOT be dumped at the user — give an honest fallback instead.
       const lastToolMsg = [...messages].reverse().find(m => m.role === 'tool')
-      finalResponse = lastToolMsg ? lastToolMsg.content : 'Sorry, I ran into an error reaching the model. Please try again.'
+      const raw = String(lastToolMsg?.content ?? '').trim()
+      finalResponse = (raw && !/^[[{]/.test(raw))
+        ? raw
+        : 'Sorry, I hit a snag phrasing that just now — try asking again in a moment.'
       break
     }
     console.log(`[agent] LLM responded in ${Date.now() - tLLM}ms`)
