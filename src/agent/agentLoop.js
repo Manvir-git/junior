@@ -317,10 +317,13 @@ async function summariseHistory(messages) {
     .map(m => `${m.role}: ${String(m.content).slice(0, 200)}`)
     .join('\n')
   const res = await callLLM(
-    [{ role: 'user', content: `Summarize this conversation in 2-3 sentences, keeping key facts and decisions:\n${text}` }],
+    [{ role: 'user', content: `Summarize this conversation in 2-3 short sentences, keeping only key facts and decisions. Be concise:\n${text}` }],
     [],
     MODEL_MAP.normal,
-    0.3
+    0.3,
+    null,
+    { maxTokens: 180 }   // a 2-3 sentence summary needs ~150 tok; the small model otherwise rambled
+                         // to 704 tok (11.5s) and blocked the whole turn on long-history messages.
   )
   return res.content || ''
 }
