@@ -56,9 +56,20 @@ function searchMemory(terms) {
       if (typeof node === 'object') {
         for (const [k, v] of Object.entries(node)) walk(v, keyPath ? `${keyPath} · ${k}` : k)
       } else {
-        const text = `${keyPath}: ${node}`
+        const val = String(node)
+        // Skip low-signal leaves: bare timestamps, pure numbers, empties — they match
+        // noisily and read as junk in the results list.
+        if (!val.trim() || /^[\d\s:.\/T\-]+$/.test(val)) return
+        const text = `${keyPath}: ${val}`
         const s = score(text, terms)
-        if (s > 0) hits.push({ what: String(node).slice(0, 90), where: `Memory · ${cat}`, s, ...SRC.memory })
+        if (s > 0) {
+          // Prefix the last key segment so the hit reads with context ("simran: likes indie")
+          // rather than a context-free leaf value.
+          const leafKey = keyPath.split('·').pop()?.trim()
+          const what = leafKey && !val.toLowerCase().includes(leafKey.toLowerCase())
+            ? `${leafKey}: ${val}`.slice(0, 100) : val.slice(0, 100)
+          hits.push({ what, where: `Memory · ${cat}`, s, ...SRC.memory })
+        }
       }
     }
     walk(obj, '')
@@ -111,7 +122,17 @@ export function omniSearch(query, { limit = 12 } = {}) {
   const t0 = Date.now()
 
   let all = [...searchMemory(terms), ...searchTimeline(terms), ...searchChat(terms), ...searchMusic(terms)]
-  all.sort((a, b) => b.s - a.s)
+
+  // When the query has several terms, prefer hits that match MORE of them — but never drop to
+  // zero results: keep the strongest tier that still has hits (AND-ish, gracefully degrading).
+  const maxScore = all.reduce((m, h) => Math.max(m, h.s), 0)
+  if (maxScore >= 2) all = all.filter(h => h.s >= 2)
+
+  // Dedupe identical surface text (same fact stored in multiple places).
+  const seen = new Set()
+  all = all.filter(h => { const k = h.what.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true })
+
+  all.sort((a, b) => b.s - a.s || b.what.length - a.what.length)
   const hits = all.slice(0, limit).map(({ s, ...rest }) => rest)
 
   // A deterministic one-liner from the strongest hit — no LLM, keeps the "0.3 s, on-device"
