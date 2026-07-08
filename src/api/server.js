@@ -2140,6 +2140,22 @@ app.delete('/personas/:id', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
+// ── Trust ledger: "what Junior did today & why" (drives the app's Ledger screen) ──
+app.get('/trust-ledger', auth, async (req, res) => {
+  try {
+    const { buildTrustLedger } = await import('./trustLedger.js')
+    res.json(buildTrustLedger({ limit: req.query.limit ? Number(req.query.limit) : 40 }))
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Omni-search: one query across memory + timeline + chat + music, on-device ──
+app.get('/omni-search', auth, async (req, res) => {
+  try {
+    const { omniSearch } = await import('./omniSearch.js')
+    res.json(omniSearch(String(req.query.q || ''), { limit: req.query.limit ? Number(req.query.limit) : 12 }))
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 app.put('/memory-browser/:key', auth, async (req, res) => {
   try {
     const key = req.params.key.replace(/[^a-z0-9_-]/gi, '')
