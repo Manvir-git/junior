@@ -1,0 +1,5 @@
+{
+  "macURL": "http://<your-mac-lan-ip>:4521",
+  "token": "<run scripts/deploy-daemon.sh to mint this>",
+  "deviceId": "iphone_x"
+}

@@ -35,3 +35,7 @@ undefined.tmp
 scripts/models/
 scripts/whisper_finetune/.venv/
 **/checkpoint-*/
+
+# daemon config carries a signed API token — never commit
+scripts/junior-daemon.json
+scripts/com.junior.daemon.plist
