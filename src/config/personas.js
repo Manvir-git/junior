@@ -80,20 +80,29 @@ export function getPersona(id) {
   return all[id] || all[getActivePersonaId()] || BUILTINS.jarvis
 }
 
-export function getActivePersonaId() {
-  return readJSON(ACTIVE_FILE, {}).active || 'jarvis'
+// PER-DEVICE: each device (iphone_x / iphone_13 / mac / 6s) can run its own persona; a device with
+// no override falls back to the global default. persona.json = { active, devices:{ id: personaId } }.
+export function getActivePersonaId(deviceId = null) {
+  const data = readJSON(ACTIVE_FILE, {})
+  if (deviceId && data.devices?.[deviceId]) return data.devices[deviceId]
+  return data.active || 'jarvis'
 }
 
-export function getActivePersona() { return getPersona(getActivePersonaId()) }
+export function getActivePersona(deviceId = null) { return getPersona(getActivePersonaId(deviceId)) }
 
-export function setActivePersona(id) {
+// setActivePersona(id) sets the GLOBAL default; setActivePersona(id, deviceId) sets THAT device only.
+export function setActivePersona(id, deviceId = null) {
   const all = loadPersonas()
   if (!all[id]) return { ok: false, message: `No persona "${id}". Available: ${Object.keys(all).join(', ')}.` }
   try {
     if (!fs.existsSync(JUNIOR_DIR)) fs.mkdirSync(JUNIOR_DIR, { recursive: true })
-    fs.writeFileSync(ACTIVE_FILE, JSON.stringify({ active: id, at: new Date().toISOString() }, null, 2))
+    const data = readJSON(ACTIVE_FILE, {})
+    if (deviceId) { data.devices = data.devices || {}; data.devices[deviceId] = id }
+    else data.active = id
+    data.at = new Date().toISOString()
+    fs.writeFileSync(ACTIVE_FILE, JSON.stringify(data, null, 2))
   } catch (e) { return { ok: false, message: e.message } }
-  return { ok: true, persona: all[id] }
+  return { ok: true, persona: all[id], deviceId: deviceId || null }
 }
 
 // Create/overwrite a custom persona from picked options (the "fill the gaps" builder). Any trait not

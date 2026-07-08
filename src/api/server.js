@@ -2104,8 +2104,10 @@ app.get('/personas', auth, async (req, res) => {
   try {
     const { loadPersonas, getActivePersonaId, TRAIT_OPTIONS } = await import('../config/personas.js')
     const all = loadPersonas()
+    const deviceId = req.query.deviceId ? String(req.query.deviceId) : null
     res.json({
-      active: getActivePersonaId(),
+      active: getActivePersonaId(deviceId),    // this device's persona (or the global default)
+      globalActive: getActivePersonaId(),
       personas: Object.values(all).map(p => ({
         id: p.id, name: p.name, description: p.description, builtin: !!p.builtin,
         honorific: p.honorific, formality: p.formality, wit: p.wit, verbosity: p.verbosity, register: p.register, adaptive: !!p.adaptive,
@@ -2117,7 +2119,8 @@ app.get('/personas', auth, async (req, res) => {
 app.post('/personas/active', auth, async (req, res) => {
   try {
     const { setActivePersona } = await import('../config/personas.js')
-    const r = setActivePersona(String(req.body?.id || ''))
+    // deviceId present → set THIS device's persona; absent → the global default.
+    const r = setActivePersona(String(req.body?.id || ''), req.body?.deviceId ? String(req.body.deviceId) : null)
     res.status(r.ok ? 200 : 400).json(r)
   } catch (e) { res.status(500).json({ error: e.message }) }
 })

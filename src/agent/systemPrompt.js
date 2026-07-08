@@ -383,7 +383,7 @@ IMPORTANT: Call each tool ONCE only. Answer directly from the result text. Never
 // is the volatile tail (clock, live state, this-turn context). Callers that want one string use
 // buildSystemPrompt below; the agent loop sends `stable` as messages[0] and `live` AFTER the
 // history so a clock tick doesn't force re-prefilling the entire conversation (2026-07-05).
-function buildSystemPromptParts(memoryContext = null, memoryIndex = '', actionsThisTurn = [], tier = 'complex', intent = 'general', activeSession = null, isVoice = false) {
+function buildSystemPromptParts(memoryContext = null, memoryIndex = '', actionsThisTurn = [], tier = 'complex', intent = 'general', activeSession = null, isVoice = false, deviceId = null) {
   const healthSnap = _healthSnap
   const userName = ownerName()
   const _ist = new Date(Date.now() + 5.5 * 60 * 60 * 1000)
@@ -621,7 +621,7 @@ For simple greetings like "hi" or "hey":
   // Voice/persona is now DYNAMIC — the active persona (Control-switchable, custom, or downloaded)
   // renders the "## Voice" block. Default is JARVIS. The state-tone (deep-focus/late-night/relaxed)
   // rides on top via _toneLine, in whatever persona is active.
-  const personalityBlock = renderPersonaBlock(getActivePersona(), { userName })
+  const personalityBlock = renderPersonaBlock(getActivePersona(deviceId), { userName })
 
   const voiceMode = isVoice
     ? `\n\nVOICE MODE: You are being spoken aloud via text-to-speech. Respond in 1–2 short spoken sentences only, in the respectful JARVIS register (address him as sir). No markdown, no bullet points, no file paths, no JSON, no asterisks, no emojis. Say numbers naturally. Good: "Battery's at seventy-two percent and charging, sir." Bad: "**Battery:** 72% 🔋\\nStatus: Charging"`
@@ -633,7 +633,7 @@ For simple greetings like "hi" or "hey":
   //       recentLifeSection, healthBaselineSection, relationshipSection, routineSection.
   // Keep: identity core, no-fabrication rule, who-Manvir-is, current state, personality, voice mode.
   if (isVoice && tier === 'normal') {
-    const leanIdentity = `You are Junior — ${userName}'s personal AI. ${personaVoiceLine(getActivePersona(), userName)}
+    const leanIdentity = `You are Junior — ${userName}'s personal AI. ${personaVoiceLine(getActivePersona(deviceId), userName)}
 Today: ${today}
 
 Real data only — never fabricate. No filler. No "Is there anything else?".

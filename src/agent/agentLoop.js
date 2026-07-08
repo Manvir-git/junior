@@ -1488,7 +1488,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   // A broken index file must degrade to "no memory this turn", never kill the turn.
   const memoryIndex = await getMemoryIndex().catch(e => { console.error('[agent] memory index failed:', e.message); return '' })
 
-  const { stable: systemPrompt, live: liveContextNote } = buildSystemPromptParts(null, memoryIndex, actionsThisTurn, tier, intent, activeSession, isVoice)
+  const { stable: systemPrompt, live: liveContextNote } = buildSystemPromptParts(null, memoryIndex, actionsThisTurn, tier, intent, activeSession, isVoice, sourceDevice)
   const _sph = (await import('crypto')).createHash('md5').update(systemPrompt).digest('hex').slice(0, 8)
   console.log(`[agent] system prompt: ${systemPrompt.length} chars (+${liveContextNote.length} live tail) hash=${_sph}`)
 
@@ -2701,7 +2701,7 @@ async function agentLoop(userMessage, userId, opts = {}) {
   // this gate flips them from plain language. No model involved.
   try {
     const { handleControlCommand } = await import('../config/controls.js')
-    const ctl = handleControlCommand(userMessage)
+    const ctl = handleControlCommand(userMessage, opts.sourceDevice)   // persona switch applies to THIS device
     if (ctl.handled) { setFocus(wc, 'controls'); saveWC(wc); return ctl.reply }
   } catch (e) { console.error('[wc] control-command error:', e.message) }
 

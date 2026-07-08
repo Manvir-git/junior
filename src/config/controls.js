@@ -206,19 +206,19 @@ function matchRegistry(text) {
 }
 
 // Returns {handled, reply} — deterministic, no model.
-export function handleControlCommand(text) {
+export function handleControlCommand(text, deviceId = null) {
   const t = String(text || '').trim()
 
-  // ── PERSONA: list / switch / which ───────────────────────────────────────────
+  // ── PERSONA: list / switch / which (per-device) ──────────────────────────────
   if (/\b(list|show|what)\b.{0,20}\b(personalit(y|ies)|personas?)\b/i.test(t)) {
     const all = Object.values(loadPersonas())
-    const active = getActivePersona().id
+    const active = getActivePersona(deviceId).id
     const lines = all.map(p => `${p.id === active ? '▶' : '•'} ${p.name} — ${p.description}${p.builtin ? '' : ' (custom)'}`)
     return { handled: true, reply: `Personalities (say "switch to <name>"):\n${lines.join('\n')}` }
   }
   if (/\b(which|what)\b.{0,20}\b(personalit(y|ies)|persona)\b.{0,20}\b(active|now|using|are you)\b|\bwho are you being\b/i.test(t)) {
-    const p = getActivePersona()
-    return { handled: true, reply: `Active personality: ${p.name} — ${p.description}` }
+    const p = getActivePersona(deviceId)
+    return { handled: true, reply: `Active personality${deviceId ? ' on this device' : ''}: ${p.name} — ${p.description}` }
   }
   {
     const explicit = /\bpersona\w*\b/i.test(t)   // the word "persona"/"personality" is present
@@ -233,8 +233,8 @@ export function handleControlCommand(text) {
       const hit = Object.values(all).find(p => p.id === want || p.name.toLowerCase() === want)
         || Object.values(all).find(p => p.name.toLowerCase().includes(want) || p.id.includes(want))
       if (hit) {
-        setActivePersona(hit.id)
-        return { handled: true, reply: `Switched to ${hit.name}. ${hit.description}` }
+        setActivePersona(hit.id, deviceId)   // per-device when the command came from a specific device
+        return { handled: true, reply: `Switched to ${hit.name}${deviceId ? ' on this device' : ''}. ${hit.description}` }
       }
       // Only claim it as a persona command when "persona/personality" was actually said — otherwise
       // "switch to dark mode" etc. must fall through to the real handler.
