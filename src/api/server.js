@@ -2148,6 +2148,14 @@ app.get('/trust-ledger', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
+// ── Today's schedule: today's macOS Calendar events (cached; drives the Today screen) ──
+app.get('/today/schedule', auth, async (req, res) => {
+  try {
+    const { todaySchedule } = await import('./todaySchedule.js')
+    res.json({ schedule: todaySchedule() })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 // ── Omni-search: one query across memory + timeline + chat + music, on-device ──
 app.get('/omni-search', auth, async (req, res) => {
   try {
