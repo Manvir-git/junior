@@ -42,9 +42,13 @@ function decorate(entry) {
   return { icon: 'sparkle', color: 'violet' }
 }
 
+// Collapse newlines/runs of whitespace → single spaces, so multi-line ledger entries
+// (e.g. proactive morning briefs) render as a clean one-liner in the card.
+const oneLine = s => String(s).replace(/\s+/g, ' ').trim()
+
 // Best-effort human "what" line from whatever the ledger recorded.
 function whatLine(entry) {
-  return String(
+  return oneLine(
     entry.summary || entry.what || entry.action || entry.text || entry.message ||
     (entry.topicKey ? entry.topicKey.replace(/[_-]/g, ' ') : '') || 'Action taken'
   ).slice(0, 120)
@@ -52,7 +56,7 @@ function whatLine(entry) {
 function whyLine(entry) {
   const src = entry.source || entry.trigger || entry.triggerType || entry.reason || ''
   const fb  = entry.feedback ? ` · ${entry.feedback}` : ''
-  return String(entry.why || (src ? `${src}${fb}` : 'You can ask why any time') || '').slice(0, 140)
+  return oneLine(entry.why || (src ? `${src}${fb}` : 'You can ask why any time') || '').slice(0, 140)
 }
 
 export function buildTrustLedger({ limit = 40 } = {}) {
