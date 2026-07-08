@@ -109,7 +109,10 @@ async function speakResponse(text) {
   // clean up any leftover files from a previous run
   for (const p of [wavPath, aiffPath, oggPath]) { try { fs.unlinkSync(p) } catch {} }
 
-  const safe = text.replace(/"/g, "'").slice(0, 4000)
+  // Verbalize numbers by TYPE before synthesis so the TTS engine can't misread them (a phone number
+  // as a billions cardinal, ₹ wrong, etc.): phone → "nine oh five…", money → "…rupees", year, etc.
+  const { speakNumbers } = await import('./speakNumbers.js')
+  const safe = speakNumbers(text).replace(/"/g, "'").slice(0, 4000)
 
   const { KOKORO_AVAILABLE, synthToFile } = await import('./ttsServer.js')
   let srcPath

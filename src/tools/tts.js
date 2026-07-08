@@ -1,5 +1,6 @@
 import { exec, execSync } from 'child_process'
 import { promisify } from 'util'
+import { speakNumbers } from './speakNumbers.js'
 import { writeFileSync, readFileSync, unlinkSync, existsSync } from 'fs'
 import { join } from 'path'
 import { tmpdir, homedir } from 'os'
@@ -75,6 +76,9 @@ export function toSpeakable(t) {
     .replace(/:\s*\./g, ':')
     .replace(/\.\s*\./g, '.')
     .trim()
+  // Verbalize numbers by TYPE (phone digit-by-digit, money as "…rupees", year, percent, plain
+  // cardinal) so the TTS engine reads words, not its own guess.
+  s = speakNumbers(s)
   // Speech has a budget chat doesn't: cut at a sentence boundary past ~320 chars
   if (s.length > 340) {
     const cut = s.slice(0, 340).lastIndexOf('. ')

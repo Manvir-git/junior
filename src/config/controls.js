@@ -14,6 +14,7 @@
 import fs from 'fs'
 import path from 'path'
 import { homedir } from 'os'
+import { loadPersonas, getActivePersona, setActivePersona } from './personas.js'
 
 const FILE = path.join(homedir(), '.junior', 'controls.json')
 
@@ -207,6 +208,39 @@ function matchRegistry(text) {
 // Returns {handled, reply} — deterministic, no model.
 export function handleControlCommand(text) {
   const t = String(text || '').trim()
+
+  // ── PERSONA: list / switch / which ───────────────────────────────────────────
+  if (/\b(list|show|what)\b.{0,20}\b(personalit(y|ies)|personas?)\b/i.test(t)) {
+    const all = Object.values(loadPersonas())
+    const active = getActivePersona().id
+    const lines = all.map(p => `${p.id === active ? '▶' : '•'} ${p.name} — ${p.description}${p.builtin ? '' : ' (custom)'}`)
+    return { handled: true, reply: `Personalities (say "switch to <name>"):\n${lines.join('\n')}` }
+  }
+  if (/\b(which|what)\b.{0,20}\b(personalit(y|ies)|persona)\b.{0,20}\b(active|now|using|are you)\b|\bwho are you being\b/i.test(t)) {
+    const p = getActivePersona()
+    return { handled: true, reply: `Active personality: ${p.name} — ${p.description}` }
+  }
+  {
+    const explicit = /\bpersona\w*\b/i.test(t)   // the word "persona"/"personality" is present
+    const nameMatch =
+         t.match(/\b(?:to|as|like|be|become|use|adopt)\s+(?:the\s+)?([a-z][a-z0-9-]{1,20})\s+persona\w*\b/i)  // "…to X personality"
+      || t.match(/\bpersona\w*\s+(?:to\s+)?([a-z][a-z0-9-]{1,20})\b/i)                                        // "personality to X" / "persona X"
+      || t.match(/\b(?:talk|act|speak)\s+(?:like|as)\s+(?:the\s+)?([a-z][a-z0-9-]{1,20})\b/i)                 // "talk like X"
+      || t.match(/\b(?:switch|change)\s+(?:to\s+)?(?:the\s+)?([a-z][a-z0-9-]{1,20})\b/i)                      // "switch to X"
+    if (nameMatch) {
+      const want = nameMatch[1].trim().toLowerCase()
+      const all = loadPersonas()
+      const hit = Object.values(all).find(p => p.id === want || p.name.toLowerCase() === want)
+        || Object.values(all).find(p => p.name.toLowerCase().includes(want) || p.id.includes(want))
+      if (hit) {
+        setActivePersona(hit.id)
+        return { handled: true, reply: `Switched to ${hit.name}. ${hit.description}` }
+      }
+      // Only claim it as a persona command when "persona/personality" was actually said — otherwise
+      // "switch to dark mode" etc. must fall through to the real handler.
+      if (explicit) return { handled: true, reply: `I don't have a "${want}" personality. Say "list personalities" to see the options.` }
+    }
+  }
 
   // "what can i control / list controls / show controls"
   if (/\b(what (all )?can i (control|turn off)|list (my )?controls|show (me )?(the )?controls|control panel)\b/i.test(t)) {

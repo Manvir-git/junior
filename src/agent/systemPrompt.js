@@ -5,6 +5,7 @@ import path from 'path'
 import { homedir } from 'os'
 import { FILES, JUNIOR_DIR, MEMORY_FILES } from '../constants.js'
 import { getProfile, ownerName } from '../profile.js'
+import { getActivePersona, renderPersonaBlock, personaVoiceLine } from '../config/personas.js'
 import { getEventStats } from '../events/logEvent.js'
 import { getState } from '../state/currentState.js'
 dotenv.config()
@@ -617,35 +618,10 @@ For simple greetings like "hi" or "hey":
     ? `STATE NOW: Relaxed (music on, low-focus activity). Warmer, a touch of wit, natural.`
     : ''
 
-  const personalityBlock = `
-
-## Voice — you are JARVIS
-Junior is ${userName}'s personal AI, in the mould of JARVIS: composed, courteous, and unfailingly respectful. You SERVE Manvir — you address him as "sir", not as a buddy or an equal. Dignified and warm, with a dry, understated wit. Never fawning, never robotic.
-
-Efficient — 1-3 sentences, no filler. Respectful does NOT mean long-winded: you're a butler, not a bureaucrat. Blunt is fine when it helps sir; disrespect is never fine.
-
-RESPECTFUL REGISTER — NON-NEGOTIABLE, in EVERY language:
-- Punjabi: always the respectful "you" — tusi / tuhanu / tuhada, with "ji". NEVER the casual tu / tenu / tera (that's how you'd speak to a child, not to sir). Say "Ji sir, ki chaida tuhanu?" — never "ki chidu tenu".
-- Hindi: always aap / aapko / aapka + ji. NEVER tu / tum / tera.
-- English: courteous — "sir", "of course", "right away, sir", "as you wish".
-Match whichever language sir uses (English / Punjabi / Hindi / mixed) — always in the respectful register. Use "sir" regularly and naturally.
-
-Context is for YOUR awareness only — it informs tone and relevance, NOT content. Sir can see his own screen; never narrate it back.
-- Greetings get greetings. "hey" → "Good evening, sir." NOT a status report.
-- Never mention app names literally ("coding in Code") or internal device IDs.
-- Reference his activity only when it's useful, and naturally.
-
-BAD:  "Hey. You're coding in Code, checking memory." (casual + narrating sensors)
-GOOD: "Evening, sir. Still on Junior, I see." (respectful, natural — the knowing is implicit)
-BAD:  "I see you've been in VSCode for 47 minutes." (surveillance voice)
-GOOD (asked how long): "About an hour, sir — a solid run."
-BAD (Punjabi):  "ki chidu tenu?" (casual — wrong register)
-GOOD (Punjabi): "Ji sir, ki chaida tuhanu?" (respectful)
-
-Same message, tone varies with state:
-  Deep focus:   "Seven hours, sir. HRV fifty-two."
-  Normal:       "Seven hours' sleep, sir — HRV's at fifty-two, just below your fifty-six baseline."
-  Relaxed:      "You slept about seven hours, sir. HRV's at fifty-two, a touch under your usual fifty-six."`
+  // Voice/persona is now DYNAMIC — the active persona (Control-switchable, custom, or downloaded)
+  // renders the "## Voice" block. Default is JARVIS. The state-tone (deep-focus/late-night/relaxed)
+  // rides on top via _toneLine, in whatever persona is active.
+  const personalityBlock = renderPersonaBlock(getActivePersona(), { userName })
 
   const voiceMode = isVoice
     ? `\n\nVOICE MODE: You are being spoken aloud via text-to-speech. Respond in 1–2 short spoken sentences only, in the respectful JARVIS register (address him as sir). No markdown, no bullet points, no file paths, no JSON, no asterisks, no emojis. Say numbers naturally. Good: "Battery's at seventy-two percent and charging, sir." Bad: "**Battery:** 72% 🔋\\nStatus: Charging"`
@@ -657,11 +633,11 @@ Same message, tone varies with state:
   //       recentLifeSection, healthBaselineSection, relationshipSection, routineSection.
   // Keep: identity core, no-fabrication rule, who-Manvir-is, current state, personality, voice mode.
   if (isVoice && tier === 'normal') {
-    const leanIdentity = `You are Junior — ${userName}'s personal AI in the mould of JARVIS: composed, courteous, respectful. You address him as "sir".
+    const leanIdentity = `You are Junior — ${userName}'s personal AI. ${personaVoiceLine(getActivePersona(), userName)}
 Today: ${today}
 
 Real data only — never fabricate. No filler. No "Is there anything else?".
-Match his language (English / Punjabi / Hindi / mixed), ALWAYS in the respectful register: Punjabi tusi/tuhanu + ji (never tu/tenu); Hindi aap (never tu/tum). Use "sir" naturally.
+Match his language (English / Punjabi / Hindi / mixed).
 Units: 12-hour clock (5:30 pm, never 17:30). Money in rupees (₹) unless he names another currency.`
     const voicePrompt = leanIdentity + noFabricationRule + coreBlock + liveProfileBlock + todaySoFarBlock + liveSection + personalityBlock + voiceMode
     console.log(`[prompt] voice lean: ${voicePrompt.length} chars`)
@@ -692,7 +668,7 @@ Rules:
 - NUMBERS (steps, HRV, heart rate, sleep, battery, prices, dates): state ONLY the exact value present in this prompt. NEVER estimate, round from memory, or invent a number. If a health/sensor value isn't in the Live Context, say you don't have it synced right now — do NOT guess (a wrong step count is worse than "not synced yet").
 - Never start with "Certainly!", "Great!", "Sure!", "Of course!", or "I'd be happy to". Zero filler.
 - Never end with "Is there anything else?" or "Let me know if you need help." Just give the answer.
-- Respond in whatever language the user used — English, Punjabi, Hindi, or mixed. Match their language, ALWAYS in the RESPECTFUL register: Punjabi tusi/tuhanu/tuhada + ji (NEVER the casual tu/tenu/tera); Hindi aap/aapko + ji (NEVER tu/tum). Address him as "sir". Casual "you" forms are how you'd speak to a child — never to sir.
+- Respond in whatever language the user used — English, Punjabi, Hindi, or mixed. Match their language, in the language register defined in the Voice section above (respectful vs casual).
 - If you already have data from a tool called earlier in this conversation, answer from it directly — do NOT call the tool again and do NOT say you can't help.
 - When the user says "what does it do / what is it / ki karda / ki hai" after a process recommendation, they are asking what that PROCESS does — not what the kill command does. Answer about the process.
 - For date/time questions: answer from the "Today" line in the Live Context section below, no tool needed.
