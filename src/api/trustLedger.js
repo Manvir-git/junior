@@ -1,17 +1,20 @@
-// trustLedger.js — "what Junior did & why", aggregated from the local action trail.
-// Feeds the app's Ledger screen (TrustLedgerScreen). Everything here is read-only and
-// local: the interaction ledger, the security-firewall block log, and the pending order.
-// The whole point of the screen is honesty — so we only surface real recorded events,
-// never invented ones. An empty trail yields empty `entries` (the UI shows its footer).
+// trustLedger.js — "what Junior actually did today, and why". Feeds the app's Ledger screen.
+// Read-only, local-only. The old version read ONLY the proactive interaction ledger, so the
+// screen was nothing but (duplicated) morning briefings. This version pulls the REAL action
+// trail — tool calls, web tasks, refusals — dedupes it, and drops the low-signal proactive noise.
 import fs from 'fs'
 import path from 'path'
 import os from 'os'
 
-const HOME       = os.homedir()
-const LEDGER     = path.join(HOME, '.junior', 'interaction_ledger.jsonl')
-const BLOCKS     = path.join(HOME, '.junior', 'security_blocks.jsonl')
+const HOME = os.homedir()
+const F = {
+  tools:   path.join(HOME, '.junior', 'tool_trajectory.jsonl'),   // the real action log {ts,tool,args,result,ms}
+  tasks:   path.join(HOME, '.junior', 'task_ledger.jsonl'),       // web tasks / deep-research / logins / payments
+  blocks:  path.join(HOME, '.junior', 'security_blocks.jsonl'),   // firewall refusals {ts,tool,source}
+  ledger:  path.join(HOME, '.junior', 'interaction_ledger.jsonl'),// proactive/nudge log (kept, but capped + deduped)
+}
 
-function readJsonl(file, cap = 500) {
+function readJsonl(file, cap = 800) {
   try {
     const lines = fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean)
     const out = []
@@ -19,80 +22,129 @@ function readJsonl(file, cap = 500) {
     return out
   } catch { return [] }
 }
+const oneLine = s => String(s ?? '').replace(/\s+/g, ' ').trim()
+function tsMs(v) { const n = typeof v === 'number' ? v : Date.parse(v); return Number.isFinite(n) ? n : NaN }
+function hhmm(ms) { const d = new Date(ms); return isNaN(d) ? '' : d.toTimeString().slice(0, 5) }
 
-// Clock label the UI shows on the right of each row (24h, matches the mock: "16:18").
-function hhmm(ts) {
-  const d = new Date(ts)
-  if (isNaN(d)) return ''
-  return d.toTimeString().slice(0, 5)
-}
+// Internal/noisy tools that aren't "things Junior did FOR you" — never surfaced on the ledger.
+const SKIP_TOOLS = new Set([
+  'loadContext', 'checkSystemHealth', 'getCurrentTrack', 'getState', 'listAudioOutputs',
+  'readFile', 'getWeather', 'getMusicProfile', 'recall', 'searchMemory', 'noop',
+  'getBatteryStatus', 'getBattery', 'getSystemInfo', 'getSystemStatus', 'getStatus',
+])
 
-// Map a ledger entry's kind → an SF-Symbol name + one of the design palette colours the
-// app already knows (violet/cyan/pink/yellow/green/coral/muted). Keeps the row honest about
-// what class of action it was without the client needing to know our internal vocabulary.
-function decorate(entry) {
-  const t = String(entry.triggerType || entry.kind || entry.type || entry.topicKey || '').toLowerCase()
-  if (t.includes('remind') || t.includes('schedule')) return { icon: 'bell.badge.fill',                       color: 'cyan'   }
-  if (t.includes('pay') || t.includes('order') || t.includes('checkout')) return { icon: 'indianrupeesign.circle.fill', color: 'green'  }
-  if (t.includes('login') || t.includes('auth') || t.includes('otp')) return { icon: 'person.crop.circle.badge.checkmark', color: 'pink' }
-  if (t.includes('message') || t.includes('whatsapp') || t.includes('chat') || t.includes('email')) return { icon: 'message.fill', color: 'violet' }
-  if (t.includes('focus') || t.includes('observe') || t.includes('screen')) return { icon: 'macbook',           color: 'muted'  }
-  if (t.includes('music') || t.includes('play')) return { icon: 'music.note',                                   color: 'pink'   }
-  if (t.includes('web') || t.includes('research') || t.includes('search')) return { icon: 'globe',              color: 'cyan'   }
-  return { icon: 'sparkle', color: 'violet' }
-}
+// tool name → { verb template, icon (SF Symbol), palette colour }. Keyword-matched so we cover
+// families without listing every tool. Falls back to a humanised tool name.
+function decorateTool(entry) {
+  const tool = String(entry.tool || '')
+  const t = tool.toLowerCase()
+  const a = entry.args || {}
+  const res = oneLine(entry.result).slice(0, 90)
+  const pick = (what, icon, color) => ({ what, why: res || `via ${tool}`, icon, color })
 
-// Collapse newlines/runs of whitespace → single spaces, so multi-line ledger entries
-// (e.g. proactive morning briefs) render as a clean one-liner in the card.
-const oneLine = s => String(s).replace(/\s+/g, ' ').trim()
-
-// Best-effort human "what" line from whatever the ledger recorded.
-function whatLine(entry) {
-  return oneLine(
-    entry.summary || entry.what || entry.action || entry.text || entry.message ||
-    (entry.topicKey ? entry.topicKey.replace(/[_-]/g, ' ') : '') || 'Action taken'
-  ).slice(0, 120)
-}
-function whyLine(entry) {
-  const src = entry.source || entry.trigger || entry.triggerType || entry.reason || ''
-  const fb  = entry.feedback ? ` · ${entry.feedback}` : ''
-  return oneLine(entry.why || (src ? `${src}${fb}` : 'You can ask why any time') || '').slice(0, 140)
+  if (t.includes('like') || t.includes('love') || t === 'ratecurrenttrack')
+    return pick(`Kept${a.song ? ` “${a.song}”` : ' a song'}`, 'heart.fill', 'pink')
+  if (t.includes('playmusic') || t.includes('playcatalog') || t.includes('playspotify') || t.includes('queue'))
+    return pick(`Played music${a.query ? ` — ${a.query}` : ''}`, 'music.note', 'pink')
+  if (t.includes('controlmusic') || t.includes('volume') || t.includes('shuffle') || t.includes('repeat'))
+    return pick('Adjusted playback', 'slider.horizontal.3', 'muted')
+  if (t.includes('websearch') || t.includes('search')) {
+    const q = oneLine(a.query || a.q)
+    return q ? pick(`Searched “${q.slice(0, 60)}”`, 'magnifyingglass', 'cyan')
+             : pick('Looked something up', 'magnifyingglass', 'cyan')
+  }
+  if (t.includes('research'))
+    return pick(`Researched ${oneLine(a.topic || a.query).slice(0, 60)}`, 'doc.text.magnifyingglass', 'cyan')
+  if (t.includes('email') || t.includes('draft') || t.includes('mail'))
+    return pick(`Handled email${a.to ? ` · ${a.to}` : ''}`, 'envelope.fill', 'cyan')
+  if (t.includes('whatsapp') || t.includes('imessage') || t.includes('sendmessage') || t.includes('message'))
+    return pick('Messaged on your behalf', 'message.fill', 'violet')
+  if (t.includes('remind'))
+    return pick(`Set a reminder${a.text ? ` — ${oneLine(a.text).slice(0, 50)}` : ''}`, 'bell.badge.fill', 'cyan')
+  if (t.includes('calendar') || t.includes('event'))
+    return pick('Touched your calendar', 'calendar', 'yellow')
+  if (t.includes('order') || t.includes('checkout') || t.includes('pay') || t.includes('buy'))
+    return pick('Prepared an order (stopped before paying)', 'indianrupeesign.circle.fill', 'green')
+  if (t.includes('login') || t.includes('signin') || t.includes('auth'))
+    return pick('Logged in as you', 'person.crop.circle.badge.checkmark', 'pink')
+  if (t.includes('shell') || t.includes('command') || t.includes('write') || t.includes('file'))
+    return pick('Ran a system action', 'terminal', 'muted')
+  if (t.includes('web') || t.includes('browse') || t.includes('open'))
+    return pick(`Web task${a.url ? ` · ${a.url}` : ''}`, 'globe', 'cyan')
+  // Generic: humanise camelCase → words.
+  const nice = tool.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, c => c.toUpperCase())
+  return pick(nice || 'Action taken', 'sparkle', 'violet')
 }
 
 export function buildTrustLedger({ limit = 40 } = {}) {
-  const ledger = readJsonl(LEDGER)
-  const blocks = readJsonl(BLOCKS)
-
   const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0)
   const since = dayStart.getTime()
-  const todays = ledger.filter(e => { const t = new Date(e.ts).getTime(); return !isNaN(t) && t >= since })
+  const rows = []
 
-  const entries = todays
-    .slice(-limit)
-    .reverse()
-    .map(e => {
-      const d = decorate(e)
-      return { what: whatLine(e), why: whyLine(e), time: hhmm(e.ts), icon: d.icon, color: d.color }
-    })
+  // 1) The real action log — the heart of "what Junior did".
+  for (const e of readJsonl(F.tools)) {
+    const ms = tsMs(e.ts); if (!(ms >= since)) continue
+    if (!e.tool || SKIP_TOOLS.has(e.tool)) continue
+    const d = decorateTool(e)
+    rows.push({ ms, kind: 'action', what: d.what, why: d.why, time: hhmm(ms), icon: d.icon, color: d.color })
+  }
 
-  // Security blocks are trust-positive events too — "Junior refused X because it came from
-  // an untrusted source." Surface today's, most-recent first, after the actions.
-  for (const b of blocks.filter(b => { const t = new Date(b.ts).getTime(); return !isNaN(t) && t >= since }).slice(-6).reverse()) {
-    entries.push({
-      what: `Refused ${b.tool || 'a risky action'} from an untrusted source`,
-      why: `Firewall — ${b.source || 'external'} content can't run privileged tools`,
-      time: hhmm(b.ts), icon: 'shield.lefthalf.filled', color: 'coral',
+  // 2) Web tasks / deep-research deliveries / logins / payment steps.
+  for (const e of readJsonl(F.tasks)) {
+    const ms = tsMs(e.ts); if (!(ms >= since)) continue
+    const action = oneLine(e.action || e.topic)
+    if (!action) continue
+    rows.push({
+      ms, kind: 'action',
+      what: action.length > 90 ? action.slice(0, 90) + '…' : action,
+      why: e.kind === 'delivered' ? 'Finished — result delivered to you' : `Task · ${oneLine(e.topic)}`.slice(0, 100),
+      time: hhmm(ms), icon: 'checkmark.seal.fill', color: e.kind === 'delivered' ? 'green' : 'violet',
     })
   }
 
-  const approvalsAsked = todays.filter(e => /approve|permission|confirm|asked/i.test(JSON.stringify(e))).length
+  // 3) Firewall refusals — trust-positive ("Junior refused X from an untrusted source").
+  for (const b of readJsonl(F.blocks)) {
+    const ms = tsMs(b.ts); if (!(ms >= since)) continue
+    rows.push({
+      ms, kind: 'refusal',
+      what: `Refused ${b.tool || 'a risky action'} from an untrusted source`,
+      why: `Firewall — ${b.source || 'external'} content can't run privileged tools`,
+      time: hhmm(ms), icon: 'shield.lefthalf.filled', color: 'coral',
+    })
+  }
+
+  // 4) A little proactive context — but ONLY genuine nudges, capped, never the feedback/closure junk.
+  const briefs = []
+  for (const e of readJsonl(F.ledger)) {
+    const ms = tsMs(e.ts); if (!(ms >= since)) continue
+    if (!['proactive', 'morning_brief'].includes(e.type)) continue   // drop feedback/closure/test/help/draft
+    const msg = oneLine(e.message)
+    if (!msg) continue
+    briefs.push({
+      ms, kind: 'nudge', what: msg.slice(0, 90) + (msg.length > 90 ? '…' : ''),
+      why: e.type === 'morning_brief' ? 'Morning brief' : 'Proactive nudge',
+      time: hhmm(ms), icon: e.type === 'morning_brief' ? 'sunrise.fill' : 'sparkles', color: 'yellow',
+    })
+  }
+  // At most 2 nudges, so the ledger reads as actions-first, not a wall of briefings.
+  rows.push(...briefs.slice(-2))
+
+  // Dedupe: same surface text within the same minute is one event (kills the double-fired brief).
+  const seen = new Set()
+  const deduped = rows.filter(r => {
+    const key = r.what.toLowerCase() + '|' + r.time
+    if (seen.has(key)) return false
+    seen.add(key); return true
+  })
+
+  deduped.sort((a, b) => b.ms - a.ms)
+  const entries = deduped.slice(0, limit).map(({ ms, kind, ...rest }) => rest)
+
+  const actionsTaken = deduped.filter(r => r.kind === 'action').length
+  const approvalsAsked = deduped.filter(r => /approv|permission|confirm|before pay/i.test(r.what + r.why)).length
 
   return {
-    stats: {
-      actionsTaken: todays.length,
-      approvalsAsked,
-      sentToCloud: 0,            // local-first invariant; the badge the screen is built around
-    },
+    stats: { actionsTaken, approvalsAsked, sentToCloud: 0 },
     entries,
     generatedAt: new Date().toISOString(),
   }

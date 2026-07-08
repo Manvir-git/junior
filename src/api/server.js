@@ -1837,6 +1837,51 @@ app.get('/music/profile', auth, async (req, res) => {
   }
 })
 
+// ── Music taste actions + reads for the Music screen ─────────────────────────
+// Keep = explicit like (hearts it + records a completed play). Skip = a WEAK signal only — logged
+// as a skipped play; the per-mood-lane veto/exoneration is computed at profile-build time, never here.
+function playCtx(b = {}) {
+  return { timeOfDay: b.timeOfDay, mood: b.mood, lane: b.lane, query: b.query,
+           dayType: b.dayType, position: b.position, deviceId: b.deviceId || 'phone' }
+}
+app.post('/music/keep', auth, async (req, res) => {
+  try {
+    const b = req.body || {}
+    if (!b.song) return res.status(400).json({ error: 'song required' })
+    const dur = Number(b.duration) || 240
+    try { const { likeTrack } = await import('../features/media/musicTools.js'); await likeTrack({ song: b.song, artist: b.artist }) } catch (e) { console.warn('[music/keep] like:', e.message) }
+    try { const { logPlayEvent } = await import('../observer/events.js')
+      logPlayEvent({ title: b.song, artist: b.artist, duration: dur, source: b.source || 'phone', startElapsed: 0, listenedMs: dur * 1000, context: playCtx(b) }) } catch (e) { console.warn('[music/keep] log:', e.message) }
+    const { getSongStats } = await import('./musicStats.js')
+    res.json({ ok: true, kept: true, stats: getSongStats(b.song, b.artist) })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/music/skip', auth, async (req, res) => {
+  try {
+    const b = req.body || {}
+    if (!b.song) return res.status(400).json({ error: 'song required' })
+    const dur = Number(b.duration) || 240
+    try { const { logPlayEvent } = await import('../observer/events.js')
+      // listenedMs < 30s → classified 'skipped'. Weak/situational; keyed to mood/lane, no veto here.
+      logPlayEvent({ title: b.song, artist: b.artist, duration: dur, source: b.source || 'phone', startElapsed: 0, listenedMs: 1000, context: playCtx(b) }) } catch (e) { console.warn('[music/skip] log:', e.message) }
+    const { getSongStats } = await import('./musicStats.js')
+    res.json({ ok: true, skipped: true, note: 'weak signal — a later listen exonerates', stats: getSongStats(b.song, b.artist) })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.get('/music/stats', auth, async (req, res) => {
+  try {
+    const { getSongStats } = await import('./musicStats.js')
+    res.json(getSongStats(String(req.query.song || ''), String(req.query.artist || '')))
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.get('/music/why', auth, async (req, res) => {
+  try {
+    const { whyThis } = await import('./musicStats.js')
+    res.json(await whyThis(String(req.query.song || ''), String(req.query.artist || ''),
+      { timeOfDay: req.query.timeOfDay, mood: req.query.mood }))
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 // ── Activity Timeline ─────────────────────────────────────────────────────────
 
 const SYSTEM_APPS = new Set(['loginwindow', 'finder', 'dock', 'notificationcenter', 'controlcenter',
