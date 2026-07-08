@@ -9,6 +9,9 @@ import { run, runScriptAsync } from '../../utils/osascript.js'
 import { MODELS } from '../../constants.js'
 import { OLLAMA_URL } from '../../constants.js'
 
+// Default lane for a BARE "play music" (no artist/genre/query/mood): a SINGLE mood, never a mix.
+const DEFAULT_MOOD = 'upbeat'
+
 // iTunes catalog lookups sit on the common "play <song>" path. A bare fetch with no timeout can
 // hang the whole turn until the outer 90s HTTP cutoff (and orphan the request). This bounds every
 // catalog call to 8s and returns {} on any failure so callers degrade to their empty-result path
@@ -616,15 +619,31 @@ async function playMusicFromCatalog(query, artistSeeds = []) {
 }
 
 async function playPersonalizedQueue() {
-  // Library-only personalization — no catalog adds, no network, no mood_index.
-  // Source: getTopArtists reads song_registry.json + music_profile.json (real play data).
-  // mood_index is intentionally excluded: it's polluted with Western pop added by
-  // createSmartPlaylist → discoverSongs → classifyWithLLM (Spotify search results get
-  // tagged into mood_index even when the user doesn't own those songs).
-  const { getMusicContext, getTopArtists } = await import('../../tools/musicContext.js')
+  // Bare "play music" (no artist/genre/query/mood) resolves to ONE lane — DEFAULT_MOOD ("upbeat")
+  // — never a mix of moods. Build the queue from that single lane only. appendToJuniorQueue matches
+  // every song against "first library playlist", so un-owned / polluted mood_index entries are
+  // dropped and the queue stays library-grounded (the reason mood_index was excluded before).
+  const { getMusicContext, getTopArtists, getMoodMatchedSongs } = await import('../../tools/musicContext.js')
   const { timeOfDay } = getMusicContext()
 
-  // Top artists from actual listening history (registry play counts + music_profile)
+  // 1. Single-lane default — personalized songs from the DEFAULT_MOOD lane ONLY (no secondary moods).
+  try {
+    const { songs: laneSongs } = getMoodMatchedSongs(60, [DEFAULT_MOOD])
+    if (laneSongs && laneSongs.length >= 3) {
+      const libCount = appendToJuniorQueue(laneSongs.map(s => ({ name: s.song, artist: s.artist })), true)
+      if (libCount >= 3) {
+        try {
+          run(`tell application "Music"\n  set shuffle enabled to true\n  play (first user playlist whose name is "Junior Queue")\nend tell`, 10000)
+          console.log(`[music] default lane "${DEFAULT_MOOD}": ${libCount} tracks`)
+          return `Playing ${libCount} ${DEFAULT_MOOD} tracks from your library`
+        } catch (e) { console.log(`[music] ${DEFAULT_MOOD} lane play failed: ${e.message}`) }
+      } else {
+        console.log(`[music] ${DEFAULT_MOOD} lane sparse in library (${libCount}) — falling back to top artists`)
+      }
+    }
+  } catch (e) { console.log(`[music] ${DEFAULT_MOOD} lane error: ${e.message}`) }
+
+  // 2. Fallback — top artists from actual listening history (registry play counts + music_profile)
   const artistPool = getTopArtists(timeOfDay, 15)
   console.log(`[music] personalized: ${artistPool.length} artists from listening history (${timeOfDay})`)
 

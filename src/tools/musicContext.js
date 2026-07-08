@@ -205,8 +205,11 @@ function getTopArtists(timeOfDay = null, limit = 5) {
 //   2. Ranked by preference score from registry (or loved/top-artist signals)
 
 function getMoodMatchedSongs(limit = 20, overridePrimaryMoods = null) {
-  const { primaryMoods: derived, secondaryMoods, contextLabel } = deriveMoodSignals()
-  const primaryMoods = overridePrimaryMoods ?? derived
+  const { primaryMoods: derived, secondaryMoods: derivedSecondary, contextLabel } = deriveMoodSignals()
+  // Explicit mood(s) → SINGLE lane: honor exactly what was asked, with no auto secondary-mood
+  // mixing. Only the context-derived default fans out into secondary moods.
+  const primaryMoods   = overridePrimaryMoods ?? derived
+  const secondaryMoods = overridePrimaryMoods ? [] : derivedSecondary
   const moodIdx  = loadMoodIndex()
   const registry = loadRegistry()
   const profile  = loadMusicProfile()

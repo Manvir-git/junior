@@ -1852,6 +1852,8 @@ app.post('/music/keep', auth, async (req, res) => {
     try { const { likeTrack } = await import('../features/media/musicTools.js'); await likeTrack({ song: b.song, artist: b.artist }) } catch (e) { console.warn('[music/keep] like:', e.message) }
     try { const { logPlayEvent } = await import('../observer/events.js')
       logPlayEvent({ title: b.song, artist: b.artist, duration: dur, source: b.source || 'phone', startElapsed: 0, listenedMs: dur * 1000, context: playCtx(b) }) } catch (e) { console.warn('[music/keep] log:', e.message) }
+    // Auto-tune live: rebuild the taste profile immediately (fire-and-forget, never blocks the response)
+    import('../music/profileBuilder.js').then(m => m.buildMusicProfile()).catch(() => {})
     const { getSongStats } = await import('./musicStats.js')
     res.json({ ok: true, kept: true, stats: getSongStats(b.song, b.artist) })
   } catch (e) { res.status(500).json({ error: e.message }) }
@@ -1864,6 +1866,8 @@ app.post('/music/skip', auth, async (req, res) => {
     try { const { logPlayEvent } = await import('../observer/events.js')
       // listenedMs < 30s → classified 'skipped'. Weak/situational; keyed to mood/lane, no veto here.
       logPlayEvent({ title: b.song, artist: b.artist, duration: dur, source: b.source || 'phone', startElapsed: 0, listenedMs: 1000, context: playCtx(b) }) } catch (e) { console.warn('[music/skip] log:', e.message) }
+    // Auto-tune live: rebuild the taste profile immediately (fire-and-forget, never blocks the response)
+    import('../music/profileBuilder.js').then(m => m.buildMusicProfile()).catch(() => {})
     const { getSongStats } = await import('./musicStats.js')
     res.json({ ok: true, skipped: true, note: 'weak signal — a later listen exonerates', stats: getSongStats(b.song, b.artist) })
   } catch (e) { res.status(500).json({ error: e.message }) }
