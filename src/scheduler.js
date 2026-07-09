@@ -74,11 +74,10 @@ schedule('20 * * * *', async () => {
   } catch (e) { console.warn('[scheduler] price watch error:', e.message) }
 })
 
-// ── Momentum-vs-Nifty alert — daily ~8pm IST, after Indian MF NAVs publish ───────
-// Reads the tradebot's already-computed edge_pct; nudges once on a fresh crossing of the
-// configured threshold. Silent until the tracker advances (needs paper_track.py mark daily).
-schedule('25 * * * *', async () => {
-  if (hourIST() !== 20) return
+// ── Momentum-vs-Nifty alert — daily 21:45 IST, just AFTER the tradebot's 21:30 NAV mark ──
+// Reads the freshly-marked edge_pct; nudges once on a fresh crossing of the configured threshold.
+schedule('45 * * * *', async () => {
+  if (hourIST() !== 21) return
   try {
     const { checkMomentumAlert } = await import('./observer/momentumWatch.js')
     await checkMomentumAlert()
