@@ -2197,6 +2197,39 @@ app.get('/trust-ledger', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
+// ── Stocks: proxies the local tradebot API into one phone payload (drives the Stocks screen) ──
+app.get('/stocks', auth, async (req, res) => {
+  try {
+    const { buildStocks } = await import('../stocks.js')
+    res.json(await buildStocks())
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Kill switch (halt/resume) — the one real trading control. Forwards to the tradebot.
+app.post('/stocks/halt', auth, async (req, res) => {
+  try {
+    const { haltTradebot } = await import('../stocks.js')
+    res.json(await haltTradebot())
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/stocks/resume', auth, async (req, res) => {
+  try {
+    const { resumeTradebot } = await import('../stocks.js')
+    res.json(await resumeTradebot())
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Place a PAPER order ({symbol, side:"BUY"|"SELL", qty}). Real trading stays server-locked in the
+// tradebot; this only ever routes to the paper broker (returns FILLED / REJECTED with a reason).
+app.post('/stocks/order', auth, async (req, res) => {
+  try {
+    const { placeOrder } = await import('../stocks.js')
+    const { symbol, side, qty } = req.body || {}
+    if (!symbol || !side || !qty) return res.status(400).json({ ok: false, error: 'symbol, side, qty required' })
+    res.json(await placeOrder({ symbol, side, qty }))
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 // ── Today's schedule: today's macOS Calendar events (cached; drives the Today screen) ──
 app.get('/today/schedule', auth, async (req, res) => {
   try {

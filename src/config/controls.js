@@ -43,6 +43,8 @@ export const REGISTRY = [
     aliases: ['commitment nudges', 'meeting reminders', 'commitment reminders', 'plan reminders'] },
   { key: 'proactive.getReady', desc: 'Get-ready push before a commitment (dress time + live route ETA)', default: true,
     aliases: ['get ready reminders', 'getting ready reminders', 'leave time reminders'] },
+  { key: 'proactive.momentumAlert', desc: 'Alert when a momentum fund beats the Nifty by the set threshold', default: true,
+    aliases: ['momentum alerts', 'stock momentum alerts', 'midcap alerts', 'nifty edge alerts', 'market momentum alerts'] },
   // Capture pipelines
   { key: 'capture.chats',        desc: 'Reading/learning from chats (WhatsApp, iMessage)', default: true,
     aliases: ['chat reading', 'reading my chats', 'chat learning', 'message reading'] },

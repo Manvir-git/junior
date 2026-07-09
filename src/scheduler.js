@@ -74,6 +74,17 @@ schedule('20 * * * *', async () => {
   } catch (e) { console.warn('[scheduler] price watch error:', e.message) }
 })
 
+// ── Momentum-vs-Nifty alert — daily ~8pm IST, after Indian MF NAVs publish ───────
+// Reads the tradebot's already-computed edge_pct; nudges once on a fresh crossing of the
+// configured threshold. Silent until the tracker advances (needs paper_track.py mark daily).
+schedule('25 * * * *', async () => {
+  if (hourIST() !== 20) return
+  try {
+    const { checkMomentumAlert } = await import('./observer/momentumWatch.js')
+    await checkMomentumAlert()
+  } catch (e) { console.warn('[scheduler] momentum alert error:', e.message) }
+})
+
 // ── Weekly trend story — "watching up, coding down — trade?" ─────────────────────
 // Sunday 19:00 IST once enough ledger days exist. renderTrendStory returns null until
 // a comparable previous week is banked, so this stays silent for the first ~10 days.
