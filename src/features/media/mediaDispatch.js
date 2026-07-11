@@ -1,3 +1,5 @@
+import { findMoodFromQuery } from './musicTools.js'
+
 const MEDIA_TOOLS = ['playMusic', 'controlMusic', 'setVolume', 'setAudioOutput', 'getCurrentTrack']
 
 // Phrases that route playMusic / controlMusic to phone command queue instead of Mac AppleScript
@@ -10,14 +12,45 @@ function extractDeviceAlias(msg) {
   const phoneRe = /\s+on\s+(?:(?:my|the)\s+)?(?:phone|mobile|device)[.!?]*$/i
   const macRe   = /\s+on\s+(?:the\s+)?(?:mac|laptop|computer|macbook)[.!?]*$/i
 
-  if (xRe.test(msg))     return { phoneTarget: true,  alias: 'iphone_x',  stripped: msg.replace(xRe,    '').trim() }
-  if (sixsRe.test(msg))  return { phoneTarget: true,  alias: 'iphone_6s', stripped: msg.replace(sixsRe, '').trim() }
-  if (phoneRe.test(msg)) return { phoneTarget: true,  alias: 'phone',     stripped: msg.replace(phoneRe,'').trim() }
-  if (macRe.test(msg))   return { phoneTarget: false,  alias: 'mac',       stripped: msg.replace(macRe,  '').trim() }
-  return { phoneTarget: false, alias: 'mac', stripped: msg }
+  if (xRe.test(msg))     return { phoneTarget: true,  alias: 'iphone_x',  explicit: true,  stripped: msg.replace(xRe,    '').trim() }
+  if (sixsRe.test(msg))  return { phoneTarget: true,  alias: 'iphone_6s', explicit: true,  stripped: msg.replace(sixsRe, '').trim() }
+  if (phoneRe.test(msg)) return { phoneTarget: true,  alias: 'phone',     explicit: true,  stripped: msg.replace(phoneRe,'').trim() }
+  if (macRe.test(msg))   return { phoneTarget: false, alias: 'mac',       explicit: true,  stripped: msg.replace(macRe,  '').trim() }
+  return { phoneTarget: false, alias: 'mac', explicit: false, stripped: msg }
 }
 
 const PHONE_ROUTABLE = new Set(['playMusic', 'controlMusic'])
+
+// ── Radio steering verbs (EN/HI/PA) ──────────────────────────────────────────
+// These tune the LIVE queue (phone's queue brain) — they must be checked BEFORE any generic
+// play matching so "more like this" / "kuch naya" never start a fresh song search.
+// Payload contract (steerMusic → phone as action 'steer'): {discoveryDelta} nudge the discovery
+// knob, {discovery} pin it, {seedArtist} anchor on the current artist, {mood} switch lane.
+const HI_PLAY_VERB = '(?:sunao|suna ?do|chalao|chala ?do|bajao|baja ?do|laga ?(?:do|de)|lagao|laa? ?do)'
+function resolveSteer(msg) {
+  // discovery UP — "more new stuff" / "kuch naya (sunao)" / "navan sunao"
+  if (new RegExp(`^(?:play\\s+)?(?:some(?:thing)?\\s+new(?:\\s+(?:stuff|music|songs?))?|more\\s+new\\s+(?:stuff|music|songs?)|new\\s+stuff|kuch\\s+naya(?:\\s+${HI_PLAY_VERB})?|(?:koi\\s+|kujh\\s+|kuch\\s+)?nav(?:aa?)n?\\s+(?:gaane?\\s+)?${HI_PLAY_VERB}|nay(?:a|e)\\s+gaane?\\s+${HI_PLAY_VERB})$`).test(msg))
+    return { tool: 'playMusic', args: { action: 'steer', steer: { discoveryDelta: 0.25 } } }
+
+  // favorites — "stick to my favorites" / "mere favorite (gaane)" / "apne hi gaane"
+  if (new RegExp(`^(?:stick\\s+to\\s+(?:my\\s+)?favou?rites?|(?:play\\s+)?(?:only\\s+)?my\\s+favou?rites?(?:\\s+only)?|mere\\s+favou?rites?(?:\\s+(?:wale\\s+)?gaane)?(?:\\s+${HI_PLAY_VERB})?|apne\\s+hi\\s+gaane(?:\\s+${HI_PLAY_VERB})?|sirf\\s+mere\\s+gaane(?:\\s+${HI_PLAY_VERB})?)$`).test(msg))
+    return { tool: 'playMusic', args: { action: 'steer', steer: { discovery: 0 } } }
+
+  // more like this — seed from the current track (resolved at execution from nowplaying state)
+  if (new RegExp(`^(?:play\\s+)?(?:more\\s+(?:songs?\\s+)?like\\s+(?:this|that)(?:\\s+one)?|(?:play\\s+)?similar\\s+songs?|play\\s+more\\s+by\\s+this\\s+artist|ais(?:a|e)\\s+(?:hor|aur)(?:\\s+gaane)?(?:\\s+${HI_PLAY_VERB})?|is[dk]e\\s+(?:jaise|warge)(?:\\s+(?:hor|aur))?(?:\\s+gaane)?(?:\\s+${HI_PLAY_VERB})?|inde\\s+warge\\s+hor)$`).test(msg))
+    return { tool: 'playMoreLikeThis', args: {} }
+
+  // vibe change — "change the vibe" / "something sad" / "party wale (gaane)" / "kuch sad sunao"
+  const vibe = msg.match(new RegExp(`^(?:change\\s+the\\s+vibe|vibe\\s+(?:change\\s+karo?|badlo|badal\\s+do)|something\\s+([a-z][a-z ]*)|kuch\\s+([a-z][a-z ]*?)\\s+${HI_PLAY_VERB}|([a-z][a-z ]*?)\\s+wale(?:\\s+gaane)?(?:\\s+${HI_PLAY_VERB})?)$`))
+  if (vibe) {
+    const moodText = (vibe[1] || vibe[2] || vibe[3] || '').trim()
+    const mood = moodText ? findMoodFromQuery(moodText) : null
+    if (mood) return { tool: 'playMusic', args: { action: 'steer', steer: { mood } } }
+    // bare "change the vibe" — steerMusic picks a different lane than the current one
+    if (!moodText) return { tool: 'playMusic', args: { action: 'steer', steer: { mood: null } } }
+  }
+  return null
+}
 
 function resolveMediaLocal(userMessage, lastTool, ctx) {
   const msg = userMessage.trim().toLowerCase().replace(/[.!?,;/\\]+$/, '')
@@ -51,6 +84,11 @@ function resolveMediaLocal(userMessage, lastTool, ctx) {
   const ytPlayMatch = msg.match(/^play\s+(.+?)\s+(?:on\s+)?(?:yt music|youtube music)[.!?]*$/i)
   if (ytPlayMatch) return { tool: 'searchAndPlayYT', args: { query: ytPlayMatch[1].trim() } }
 
+  // Steering verbs — BEFORE any generic play matching, so "more like this" / "kuch naya"
+  // tune the live queue instead of starting a new song search.
+  const steer = resolveSteer(msg)
+  if (steer) return steer
+
   // Bare resume ONLY (music is paused → continue). "gaana laga do / gaana chalao" do NOT belong
   // here — those mean "play me a song" (start something), handled by the playMusic branch below.
   if (/^(play|resume|resume music|continue|continue music)$/.test(msg))
@@ -81,12 +119,13 @@ function resolveMediaLocal(userMessage, lastTool, ctx) {
       /\b(download suggestions|suggest downloads)\b/i.test(msg))
     return { tool: 'playMusic', args: { query: '', action: 'suggest_downloads' } }
 
-  // Autoplay on/off — must be before barePlayMatch so "autoplay on" never hits mood detection.
-  // Guard: strip "autoplay" from the message and check there's no separate "play X" left — handles
-  // edge cases like "play X then autoplay" which should NOT be caught as an autoplay toggle.
-  if (/\b(autoplay|auto.?play)\b/i.test(msg) && !/\bplay\s+\w/i.test(msg.replace(/auto.?play/gi, ''))) {
-    const off = /\b(off|disable|stop|turn\s+off)\b/i.test(msg)
-    return { tool: 'controlMusic', args: { action: off ? 'autoplay_off' : 'autoplay_on' } }
+  // Autofill (Junior's radio) on/off — must be before barePlayMatch so "autofill on" never hits
+  // mood detection. Legacy "autoplay" phrasing maps to the SAME autofill semantics (the phone owns
+  // the feature); controlMusic's ack clarifies the rename. Guard: strip the toggle word and check
+  // there's no separate "play X" left — "play X then autoplay" is NOT a toggle.
+  if (/\b(autofill|auto.?fill|autoplay|auto.?play)\b/i.test(msg) && !/\bplay\s+\w/i.test(msg.replace(/auto.?play|auto.?fill/gi, ''))) {
+    const off = /\b(off|disable|stop|turn\s+off|band)\b/i.test(msg)
+    return { tool: 'controlMusic', args: { action: off ? 'autofill_off' : 'autofill_on' } }
   }
 
   // "play X" (bare) → playMusic directly — bypasses LLM so it can't route to file/general
@@ -137,9 +176,6 @@ function resolveMediaLocal(userMessage, lastTool, ctx) {
     return { tool: 'setRepeatMode', args: { mode: 'all' } }
   if (/^(repeat off|disable repeat)$/.test(msg))
     return { tool: 'setRepeatMode', args: { mode: 'off' } }
-  if (/^(more like this|play more like this|similar songs|play similar songs|play more like that|more songs like this|play more by this artist)$/.test(msg))
-    return { tool: 'playMoreLikeThis', args: {} }
-
   // Favourite / love current track. MUST be a short music command — NOT any sentence that happens to
   // contain "like … it" (e.g. "restaurants that have foods like pizza and it should be veg" hijacked
   // this and dispatched loveCurrentTrack). "like" is dropped from the loose branch (too common); the
@@ -196,13 +232,24 @@ function resolveMediaLocal(userMessage, lastTool, ctx) {
 }
 
 export function resolveMedia(userMessage, lastTool = null, ctx = {}) {
-  const { phoneTarget, alias, stripped } = extractDeviceAlias(userMessage)
+  const { phoneTarget, alias, explicit, stripped } = extractDeviceAlias(userMessage)
 
   const result = resolveMediaLocal(stripped, lastTool, ctx)
-  if (!result || !phoneTarget || !PHONE_ROUTABLE.has(result.tool)) return result
+  if (!result) return result
+
+  // Explicit "on mac" pins bare "play music" to the Mac speakers (thin fallback) —
+  // otherwise playPersonalizedQueue prefers a reachable phone.
+  if (!phoneTarget && explicit && result.tool === 'playMusic') result.args.target = 'mac'
+  if (!phoneTarget || !PHONE_ROUTABLE.has(result.tool)) return result
 
   // route to phone command queue — alias resolved to canonical deviceId by executeTool
-  const action = result.args.action || 'play'
-  const query  = result.args.query  || ''
+  let action = result.args.action || 'play'
+  let query  = result.args.query  || ''
+  // steer payload rides in query as JSON (same command-queue channel play/play_taste use)
+  if (action === 'steer') query = JSON.stringify(result.args.steer || {})
+  // autofill toggle → the phone's wire contract (inverse legacy pair:
+  // autoplay_off = Junior's autofill ON, autoplay_on = Junior backs off)
+  if (action === 'autofill_on')  { action = 'autoplay_off'; query = '' }
+  else if (action === 'autofill_off') { action = 'autoplay_on'; query = '' }
   return { tool: 'enqueuePhoneCommand', args: { deviceId: alias, action, query } }
 }

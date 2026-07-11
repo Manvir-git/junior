@@ -478,14 +478,8 @@ export async function runLearningPass() {
 
   console.log('[learning] starting synthesis pass...')
 
-  // ── Last.fm ingest ─────────────────────────────────────────────────────────
-  try {
-    const { ingestTodayMusic } = await import('../../integrations/lastfm.js')
-    const lastfmResult = await ingestTodayMusic()
-    console.log(`[learning] lastfm: ${lastfmResult.ingested} tracks ingested`)
-  } catch (err) {
-    console.warn('[learning] lastfm ingest failed:', err.message)
-  }
+  // Last.fm ingest removed 2026-07-11 — pipeline deleted (src/integrations/lastfm.js);
+  // real listening now flows in via /music/played + the Mac nowplaying watcher.
 
   // ── iPhone Scriptable log ingest ───────────────────────────────────────────
   try {

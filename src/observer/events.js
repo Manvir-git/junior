@@ -93,8 +93,13 @@ function saveRegistry(r) {
 }
 
 export function logPlayEvent(track) {
-  const { title: song, artist, duration, source, startElapsed, listenedMs, context } = track
+  const { title: song, artist, duration, source, startElapsed, context, ts } = track
   if (!song || !artist) return
+  // Cap listened time at 1.5× the track duration at ingest — wall-clock pause pollution was
+  // inflating 17% of events past 150%. The raw value is preserved so nothing is lost.
+  const rawListenedMs = Number(track.listenedMs) || 0
+  const capMs = duration > 0 ? Math.round(duration * 1500) : Infinity
+  const listenedMs = Math.min(rawListenedMs, capMs)
   const listenedSeconds = Math.round(listenedMs / 1000)
   const completionPct = Math.min(100, duration > 0 ? Math.round((listenedSeconds / duration) * 100) : 0)
   // SKIP = moved to next track AND listened < 30 seconds
@@ -124,15 +129,21 @@ export function logPlayEvent(track) {
   if (!entry.preference) entry.preference = { totalListenMinutes: 0, totalPlays: entry.total_plays ?? 0, totalSkips: entry.total_skips ?? 0, lastListened: null, firstListened: null, preferenceScore: 0, tier: 'neutral' }
   if (!entry.mood) entry.mood = { skipsThisWeek: 0, playsThisWeek: 0, currentMoodSignal: 'neutral' }
 
-  const now = new Date()
-  const nowStr = now.toISOString()
+  // Honor the event's OWN timestamp when provided (offline batch flushes were collapsing whole
+  // sessions into one ingest minute); fall back to now for live reports.
+  let now = ts ? new Date(ts) : new Date()
+  if (isNaN(now.getTime())) now = new Date()
   entry.plays.push({
-    date: nowStr.split('T')[0],
+    // date AND time both in LOCAL time — toISOString() gave the UTC day, so 00:00-05:30 IST
+    // plays landed a day early when profileBuilder reconstructed `${date}T${time}` as local.
+    date: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`,
     time: now.toTimeString().slice(0, 5),
     time_of_day: context?.timeOfDay || getTimeOfDay(now),
     start_position: Math.round(startElapsed ?? 0),
     listened_seconds: listenedSeconds,
     completion_percent: completionPct,
+    // raw pre-cap value, only when the cap actually bit (keeps entries lean)
+    ...(rawListenedMs > listenedMs ? { rawListenedMs } : {}),
     action, source,
     // rich per-command context from the phone (null for Mac-watcher plays) — lets Junior
     // reason over WHY a song played (mood, the command, weekday/weekend, queue position).
@@ -153,8 +164,12 @@ export function logPlayEvent(track) {
     entry.preference.totalListenMinutes = (entry.preference.totalListenMinutes ?? 0) + listenedSeconds / 60
     entry.mood.playsThisWeek = (entry.mood.playsThisWeek ?? 0) + 1
   }
-  if (!entry.preference.firstListened) entry.preference.firstListened = nowStr
-  entry.preference.lastListened = nowStr
+  // ISO strings compare lexicographically — honored batch timestamps may arrive out of order,
+  // so first/last must be min/max, not blind assignment. (These stay UTC ISO — only the
+  // per-play date/time fields above are local, since profileBuilder reconstructs those as local.)
+  const nowStr = now.toISOString()
+  if (!entry.preference.firstListened || nowStr < entry.preference.firstListened) entry.preference.firstListened = nowStr
+  if (!entry.preference.lastListened  || nowStr > entry.preference.lastListened)  entry.preference.lastListened  = nowStr
   entry.preference.preferenceScore = entry.preference.totalPlays * 2 - entry.preference.totalSkips
   if (entry.preference.preferenceScore > 15)     entry.preference.tier = 'loved'
   else if (entry.preference.preferenceScore > 5) entry.preference.tier = 'liked'

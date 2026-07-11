@@ -7,10 +7,12 @@ import { loadMoodIndex, updateMoodIndex, classifyWithLLM, searchSpotifyTracks, c
 import { createYTMusicPlaylist } from './ytTools.js'
 import { run, runScriptAsync } from '../../utils/osascript.js'
 import { MODELS } from '../../constants.js'
-import { OLLAMA_URL } from '../../constants.js'
+import { OLLAMA_URL, FILES } from '../../constants.js'
 
-// Default lane for a BARE "play music" (no artist/genre/query/mood): a SINGLE mood, never a mix.
-const DEFAULT_MOOD = 'upbeat'
+// LAST-RESORT lane for a bare "play music" when music_profile.json has no defaultMood yet.
+// The profile's defaultMood is authoritative — the Mac fallback and the phone read the SAME
+// constant from the profile, so there's no upbeat-vs-party divergence between speakers.
+const DEFAULT_MOOD = 'party'   // matches the phone's fallback — profile.defaultMood wins when shipped
 
 // iTunes catalog lookups sit on the common "play <song>" path. A bare fetch with no timeout can
 // hang the whole turn until the outer 90s HTTP cutoff (and orphan the request). This bounds every
@@ -91,7 +93,12 @@ function shuffleLibrary() {
   return 'Shuffling your library'
 }
 
-async function playMusic({ query, isPlaylist = false }) {
+async function playMusic({ query, isPlaylist = false, action = null, steer = null, target = null }) {
+  // Steering verbs ("more new stuff", "kuch naya", "stick to my favorites", "something sad")
+  // arrive as action:'steer' — they tune the LIVE queue, never start a fresh song search.
+  if (action === 'steer' || steer) return await steerMusic(steer || {})
+  // Explicit "on mac" pins the thin Mac fallback; anything else prefers the phone queue brain.
+  const preferPhone = target !== 'mac'
   // detect playlist intent from original query (handles typos like "palylist", "playist")
   const PLAYLIST_TYPOS = /\bplay\s*l[iy]st\b|\bpal[yi]li?st\b|\bpla[yi]list\b|\bplaylist\b/i
   const wantsPlaylist = isPlaylist || PLAYLIST_TYPOS.test(query)
@@ -107,7 +114,7 @@ async function playMusic({ query, isPlaylist = false }) {
   const isGeneric    = /^(music|songs?|tracks?|something|anything|some|a song|play)?$/.test(q.toLowerCase())
   const isNewRelease = /\b(new|latest|recent|fresh)\b/i.test(q)
 
-  if (isGeneric)    return await playPersonalizedQueue()
+  if (isGeneric)    return await playPersonalizedQueue({ preferPhone })
   if (isNewRelease) {
     const artist = q.replace(/\b(new|latest|recent|fresh|songs?|tracks?|music|albums?)\b/gi, '').trim()
     return await playNewReleases(artist || null)
@@ -124,7 +131,7 @@ async function playMusic({ query, isPlaylist = false }) {
     const match = fuzzyMatchPlaylist(q, playlistNames)
     if (match) {
       // Junior Queue is always regenerated fresh — never play the stale cached version
-      if (match === 'Junior Queue') return await playPersonalizedQueue()
+      if (match === 'Junior Queue') return await playPersonalizedQueue({ preferPhone })
       const safeName = match.replace(/"/g, '\\"')
       execSync(
         `osascript -e 'tell application "Music" to play (first user playlist whose name is "${safeName}")'`,
@@ -618,116 +625,66 @@ async function playMusicFromCatalog(query, artistSeeds = []) {
   return await playMusicFromCatalogWithList(songs, query)
 }
 
-async function playPersonalizedQueue() {
-  // Bare "play music" (no artist/genre/query/mood) resolves to ONE lane — DEFAULT_MOOD ("upbeat")
-  // — never a mix of moods. Build the queue from that single lane only. appendToJuniorQueue matches
-  // every song against "first library playlist", so un-owned / polluted mood_index entries are
-  // dropped and the queue stays library-grounded (the reason mood_index was excluded before).
-  const { getMusicContext, getTopArtists, getMoodMatchedSongs } = await import('../../tools/musicContext.js')
-  const { timeOfDay } = getMusicContext()
+// ── Profile-backed thin Mac fallback ─────────────────────────────────────────
+// The PHONE owns the real queue brain (tiers, energy ramp, discovery knob). The Mac speaker is a
+// THIN fallback with NO separate scoring logic: it reads the profile the phone reads
+// (music_profile.json → defaultMood + moodSongs) and plays that one lane from the library.
 
-  // 1. Single-lane default — personalized songs from the DEFAULT_MOOD lane ONLY (no secondary moods).
+function readMusicProfile() {
+  try { return JSON.parse(readFileSync(FILES.MUSIC_PROFILE, 'utf8')) } catch { return {} }
+}
+
+// Preferred phone for playback, only if it's actually reachable (same 30-min TTL musicRouter uses).
+const PHONE_REACHABLE_TTL_MS = 1800_000
+async function preferredReachablePhone() {
   try {
-    const { songs: laneSongs } = getMoodMatchedSongs(60, [DEFAULT_MOOD])
-    if (laneSongs && laneSongs.length >= 3) {
-      const libCount = appendToJuniorQueue(laneSongs.map(s => ({ name: s.song, artist: s.artist })), true)
-      if (libCount >= 3) {
-        try {
-          run(`tell application "Music"\n  set shuffle enabled to true\n  play (first user playlist whose name is "Junior Queue")\nend tell`, 10000)
-          console.log(`[music] default lane "${DEFAULT_MOOD}": ${libCount} tracks`)
-          return `Playing ${libCount} ${DEFAULT_MOOD} tracks from your library`
-        } catch (e) { console.log(`[music] ${DEFAULT_MOOD} lane play failed: ${e.message}`) }
-      } else {
-        console.log(`[music] ${DEFAULT_MOOD} lane sparse in library (${libCount}) — falling back to top artists`)
-      }
+    const { resolveDeviceId } = await import('./deviceCommands.js')
+    const { getDevice } = await import('./deviceRegistry.js')
+    const id = resolveDeviceId('phone')
+    const d = getDevice(id)
+    if (!d?.reachable || !d.lastSeen) return null
+    if (Date.now() - new Date(d.lastSeen).getTime() > PHONE_REACHABLE_TTL_MS) return null
+    return id
+  } catch { return null }
+}
+
+// Play ONE mood lane from music_profile.json on the Mac speakers. mood=null → the profile's
+// defaultMood (DEFAULT_MOOD only if the profile hasn't shipped one yet).
+async function playProfileLane(mood = null) {
+  const profile = readMusicProfile()
+  const lane = mood || profile.defaultMood || DEFAULT_MOOD
+  const laneSongs = profile.moodSongs?.[lane] ?? []
+  if (laneSongs.length >= 3) {
+    const libCount = appendToJuniorQueue(laneSongs.map(s => ({ name: s.song, artist: s.artist })), true)
+    if (libCount >= 3) {
+      try {
+        run(`tell application "Music"\n  set shuffle enabled to true\n  play (first user playlist whose name is "Junior Queue")\nend tell`, 10000)
+        console.log(`[music] profile lane "${lane}": ${libCount} tracks (thin Mac fallback)`)
+        return `Playing ${libCount} ${lane} tracks from your library`
+      } catch (e) { console.log(`[music] ${lane} lane play failed: ${e.message}`) }
+    } else {
+      console.log(`[music] ${lane} lane sparse in library (${libCount}) — shuffling library`)
     }
-  } catch (e) { console.log(`[music] ${DEFAULT_MOOD} lane error: ${e.message}`) }
-
-  // 2. Fallback — top artists from actual listening history (registry play counts + music_profile)
-  const artistPool = getTopArtists(timeOfDay, 15)
-  console.log(`[music] personalized: ${artistPool.length} artists from listening history (${timeOfDay})`)
-
-  if (artistPool.length >= 2) {
-    const asList = artistPool.map(a => `"${a.replace(/['"\\]/g, '')}"`).join(', ')
-    const script = `
-tell application "Music"
-  set lib to first library playlist
-  set artistList to {${asList}}
-  set found to {}
-  repeat with aName in artistList
-    try
-      set results to (every track of lib whose artist contains aName)
-      repeat with t in results
-        if (count of found) >= 60 then exit repeat
-        set end of found to t
-      end repeat
-    end try
-    if (count of found) >= 60 then exit repeat
-  end repeat
-  if (count of found) < 3 then return "SPARSE"
-  try
-    delete (first user playlist whose name is "Junior Queue")
-  end try
-  set tmpPL to (make new user playlist with properties {name:"Junior Queue"})
-  repeat with t in found
-    duplicate t to tmpPL
-  end repeat
-  set shuffle enabled to true
-  play tmpPL
-  return "ok:" & (count of found)
-end tell`
-    const tmpPath = `/tmp/junior_pq_${Date.now()}.scpt`
-    try {
-      writeFileSync(tmpPath, script)
-      const result = await runScriptAsync(tmpPath, 20000)
-      if (result?.startsWith('ok:')) {
-        const count = parseInt(result.split(':')[1])
-        console.log(`[music] personalized queue: ${count} tracks from ${artistPool.length} artists`)
-        if (count >= 3) return `Playing ${count} tracks from your library`
-      }
-    } catch (e) {
-      console.log(`[music] personalized queue error: ${e.message}`)
-    } finally { try { unlinkSync(tmpPath) } catch {} }
+  } else {
+    console.log(`[music] profile lane "${lane}" missing/sparse (${laneSongs.length}) — shuffling library`)
   }
+  return shuffleLibrary()
+}
 
-  // Fallback: random-start library sample — picks a random track index so we never
-  // land on A-artists the way "play library playlist 1" always does alphabetically.
-  const fallbackScript = `
-tell application "Music"
-  set lib to first library playlist
-  set total to count of tracks of lib
-  if total = 0 then return "EMPTY"
-  set startAt to (random number from 1 to total)
-  try
-    delete (first user playlist whose name is "Junior Queue")
-  end try
-  set tmpPL to (make new user playlist with properties {name:"Junior Queue"})
-  set added to 0
-  set i to startAt
-  repeat
-    try
-      duplicate (track i of lib) to tmpPL
-      set added to added + 1
-    end try
-    set i to (i mod total) + 1
-    if added >= 50 or i = startAt then exit repeat
-  end repeat
-  set shuffle enabled to true
-  play tmpPL
-  return "ok:" & added
-end tell`
-  const tmpPath2 = `/tmp/junior_pq_${Date.now()}.scpt`
-  try {
-    writeFileSync(tmpPath2, fallbackScript)
-    const result = await runScriptAsync(tmpPath2, 20000)
-    if (result?.startsWith('ok:')) return `Shuffling your library`
-  } catch (e) {
-    console.log(`[music] library fallback error: ${e.message}`)
-  } finally { try { unlinkSync(tmpPath2) } catch {} }
-
-  // Last resort — plain library play (always works even if Junior Queue creation fails)
-  run(`tell application "Music"\n  set shuffle enabled to true\n  play library playlist 1\nend tell`, 8000)
-  return `Shuffling your library`
+async function playPersonalizedQueue({ preferPhone = true } = {}) {
+  // Phone-first: a bare "play music" belongs on the phone's queue brain whenever a phone is
+  // reachable. The Mac speaker path below runs ONLY when no phone is reachable (or the user
+  // explicitly said "on mac" → preferPhone=false).
+  if (preferPhone) {
+    const phoneId = await preferredReachablePhone()
+    if (phoneId) {
+      const { enqueueDeviceCommand } = await import('./deviceCommands.js')
+      enqueueDeviceCommand(phoneId, 'play_taste', 'music')
+      console.log(`[music] bare play → play_taste on ${phoneId} (phone owns the queue brain)`)
+      return `📱 Starting your mix on your phone…`
+    }
+  }
+  return await playProfileLane(null)
 }
 
 async function playSpotify(query) {
@@ -866,10 +823,18 @@ async function playNewReleases(artistQuery) {
   }
 }
 
-async function playMoreLikeThis() {
-  let trackInfo
+// ── Live radio steering (Manvir's steering verbs) ────────────────────────────
+// "more new stuff / kuch naya" → {discoveryDelta:+0.25} · "stick to my favorites" → {discovery:0}
+// "more like this / aisa hor"  → {seedArtist:<current>}  · "something sad / party wale" → {mood}.
+// The phone owns the queue brain, so a steer rides the SAME channel play/play_taste use:
+// SSE push when the app is connected, device command queue otherwise — as action 'steer' with
+// the payload (JSON in `query` on the queue path). Mac-speaker playback gets a minimal local
+// interpretation only (thin fallback, no separate scoring brain).
+
+// Direct Music.app read for when the nowplaying watcher state is stale.
+function macCurrentArtist() {
   try {
-    trackInfo = run(
+    const trackInfo = run(
       `tell application "Music"\n` +
       `  if player state is not stopped then\n` +
       `    return (artist of current track) & "|||" & (name of current track)\n` +
@@ -877,14 +842,93 @@ async function playMoreLikeThis() {
       `  return "NOTHING"\n` +
       `end tell`
     )
-  } catch { return 'Nothing is playing right now.' }
+    if (!trackInfo || trackInfo === 'NOTHING') return null
+    return trackInfo.split('|||')[0]?.trim() || null
+  } catch { return null }
+}
 
-  if (!trackInfo || trackInfo === 'NOTHING') return 'Nothing is playing right now.'
+// Short, persona-neutral acks — the persona renderer adds register/language downstream.
+function steerAck(payload) {
+  if (payload.discovery === 0)     return 'Sticking to your favorites.'
+  if (payload.discoveryDelta > 0)  return 'Mixing in more new music.'
+  if (payload.discoveryDelta < 0)  return 'Easing off the new stuff.'
+  if (payload.seedArtist)          return `More like ${payload.seedArtist}.`
+  if (payload.mood)                return `Shifting the vibe to ${payload.mood}.`
+  return 'Tuned.'
+}
 
-  const [artist] = trackInfo.split('|||')
-  if (!artist?.trim()) return 'Could not identify current track.'
+async function steerMusic(steer = {}) {
+  let music = {}
+  try {
+    const { getState } = await import('../../state/currentState.js')
+    music = getState()?.music ?? {}
+  } catch {}
+  const fresh = music.updatedAt && (Date.now() - new Date(music.updatedAt).getTime()) < 30 * 60_000
+  // Phone sources look like "apple_music:iphone_x"; Mac sources are bare ("apple_music", "spotify").
+  const phoneId = String(music.source || '').match(/^apple_music:(\S+)$/)?.[1] || null
 
-  return await playMusicFromCatalog(artist.trim())
+  const payload = { ...steer }
+  // seed "more like this" from what's actually on right now
+  if ('seedArtist' in payload && !payload.seedArtist)
+    payload.seedArtist = (music.artist || '').trim() || null
+  // bare "change the vibe" (mood:null) → pick a different lane than the current one, deterministically
+  if ('mood' in payload && !payload.mood) {
+    const lanes = Object.keys(readMusicProfile().moodSongs ?? {})
+    payload.mood = lanes.find(l => l !== music.currentMood) || 'chill'
+  }
+
+  // A phone is the active player (playing, or paused mid-queue) → steer THAT phone via the
+  // SAME channel play_taste uses: the reliable device command queue (+ instant SSE nudge inside
+  // enqueueDeviceCommand). Deliberately NOT a raw SSE event push — that path proved unreliable
+  // for play_list, and the queue works from any process (scheduler included).
+  if (phoneId && fresh && (music.playing || music.title)) {
+    if ('seedArtist' in payload && !payload.seedArtist) return 'Could not identify the current track.'
+    const { enqueueDeviceCommand } = await import('./deviceCommands.js')
+    enqueueDeviceCommand(phoneId, 'steer', JSON.stringify(payload))
+    console.log(`[music] steer → queued ${JSON.stringify(payload)} → ${phoneId}`)
+    return steerAck(payload)
+  }
+
+  // Mac speakers are the active MUSIC player → minimal local moves (thin fallback, no queue
+  // brain). Only real Mac music sources count — a playing web video (youtube_music/nowplaying)
+  // must never get hijacked into a Music.app queue by a steering verb.
+  const macActive = fresh && music.playing && !phoneId
+                    && ['apple_music', 'spotify'].includes(String(music.source || ''))
+  if (macActive) {
+    if ('seedArtist' in payload) {
+      const artist = payload.seedArtist || macCurrentArtist()
+      if (!artist) return 'Could not identify the current track.'
+      return await playMusicFromCatalog(artist)
+    }
+    if (payload.mood)             return await playProfileLane(payload.mood)
+    if (payload.discoveryDelta > 0) return await playNewReleases(null)
+    return await playProfileLane(null)   // favorites / discovery:0 → the default profile lane
+  }
+
+  // Nothing playing. A mood steer is still an explicit "put this vibe on" — start it.
+  // Everything else has nothing to steer.
+  if (payload.mood) {
+    const phone = await preferredReachablePhone()
+    if (phone) {
+      const { enqueueDeviceCommand } = await import('./deviceCommands.js')
+      enqueueDeviceCommand(phone, 'play_taste', `${payload.mood} music`)
+      return `📱 Starting a ${payload.mood} mix on your phone…`
+    }
+    return await playProfileLane(payload.mood)
+  }
+  if ('seedArtist' in payload) {
+    // watcher state may be stale while Music.app is actually playing — ask it directly
+    const artist = macCurrentArtist()
+    if (artist) return await playMusicFromCatalog(artist)
+  }
+  return `Nothing's playing right now — say "play music" and I'll start a mix.`
+}
+
+async function playMoreLikeThis() {
+  // Steer-first: when a phone is the active player, its queue brain handles "more like this"
+  // (seed = current artist). Mac-speaker playback gets the minimal local version inside
+  // steerMusic (current artist → library/catalog queue).
+  return await steerMusic({ seedArtist: null })
 }
 async function setAudioOutput({ deviceName }) {
   // requires: brew install switchaudio-osx
@@ -919,10 +963,17 @@ async function listAudioOutputs() {
 async function controlMusic({ action }) {
   const a = action.toLowerCase()
 
-  if (a === 'autoplay_on') return await playPersonalizedQueue()
-  if (a === 'autoplay_off') {
-    run(`tell application "Music" to stop`)
-    return 'Autoplay stopped.'
+  // Autofill = Junior's radio (the phone's queue top-up). The feature lives on the PHONE; the
+  // wire contract there is the legacy inverse pair: autoplay_off = Junior's autofill ON,
+  // autoplay_on = Apple Music ∞ / Junior backs off. Legacy "autoplay on/off" phrasing maps to
+  // the same autofill semantics — the ack teaches the rename.
+  if (a === 'autofill_on' || a === 'autofill_off' || a === 'autoplay_on' || a === 'autoplay_off') {
+    const on = a.endsWith('_on')
+    try {
+      const { enqueueDeviceCommand } = await import('./deviceCommands.js')
+      enqueueDeviceCommand('phone', on ? 'autoplay_off' : 'autoplay_on', '')
+    } catch (e) { console.log(`[music] autofill toggle enqueue failed: ${e.message}`) }
+    return `Autofill — Junior's radio — is now ${on ? 'on' : 'off'}.`
   }
   if (a === 'automix_on' || a === 'automix_off') {
     return `Automix can't be toggled via automation — use the ⚡ button in Music's Now Playing bar.`
@@ -1523,4 +1574,4 @@ async function sharePlaylist({ from, to, name }) {
 // ── Mac system settings ────────────────────────────────────────────────────────
 
 
-export { playMusic, controlMusic, setVolume, setAudioOutput, listAudioOutputs, getCurrentTrack, setRepeatMode, setShuffleMode, loveCurrentTrack, rateCurrentTrack, likeTrack, addToPlaylist, addToQueue, sharePlaylist, playMoreLikeThis, createSmartPlaylist, playMusicFromCatalogWithList, playSpotify, downloadSong, suggestDownloads, searchAndPlayCatalog, playPersonalizedQueue, playMusicFromCatalog, playNewReleases, lookupCatalogSong, tryLibraryExactPlay }
+export { playMusic, controlMusic, setVolume, setAudioOutput, listAudioOutputs, getCurrentTrack, setRepeatMode, setShuffleMode, loveCurrentTrack, rateCurrentTrack, likeTrack, addToPlaylist, addToQueue, sharePlaylist, playMoreLikeThis, createSmartPlaylist, playMusicFromCatalogWithList, playSpotify, downloadSong, suggestDownloads, searchAndPlayCatalog, playPersonalizedQueue, playMusicFromCatalog, playNewReleases, lookupCatalogSong, tryLibraryExactPlay, steerMusic, findMoodFromQuery }

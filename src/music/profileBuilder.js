@@ -6,16 +6,23 @@
  * offline for intelligent autofill — without needing Mac to be online.
  *
  * Data sources:
- *   - nowplaying_events.jsonl  → listen durations, skip inference, time patterns
+ *   - nowplaying_events.jsonl  → Mac watcher plays (listen durations inferred from gaps)
+ *   - song_registry.json       → the phone's REAL plays (ground-truth listened/completion) —
+ *                                merged with watcher events, deduped, weighted identically.
+ *                                This was the split brain: 1,100+ phone plays used to be invisible here.
+ *   - music_skips.json         → explicit skip ledger (skipStore) — unioned with organic skips
  *   - behavioral_model.json    → mood-by-slot, peak hour, avg songs/day
  *   - mood_index.json          → song→mood tags
  *   - current_activity.json    → right-now context (work session, steps, etc.)
+ *   - music_denylist.json      → non-music leaks (browser/YouTube generic media) excluded by artist
  *
- * Rebuilt: on demand (GET /music/profile) + on API startup.
+ * Rebuilt: on demand (GET /music/profile) + on API startup + debounced on keep/skip.
  */
 
 import { readFileSync, writeFileSync, existsSync } from 'fs'
 import { FILES } from '../constants.js'
+import { listKept } from './keptStore.js'
+import { recentSkips as ledgerRecentSkips } from './skipStore.js'
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -38,6 +45,84 @@ function timeSlot(hour) {
   return 'night'
 }
 
+// ── Non-music denylist ─────────────────────────────────────────────────────────
+// Browser/YouTube generic media leaked into the listening data before the watcher learned to
+// divert it ('BrainBooster' study videos, 'Zee News' made it into artistAffinity). Explicit
+// artist denylist at ~/.junior/music_denylist.json — seeded once, Manvir can extend it.
+const DENYLIST_FILE = `${process.env.HOME}/.junior/music_denylist.json`
+
+function loadDenylist() {
+  if (!existsSync(DENYLIST_FILE)) {
+    try { writeFileSync(DENYLIST_FILE, JSON.stringify({ artists: ['BrainBooster', 'Zee News'] }, null, 2)) } catch {}
+  }
+  const raw = load(DENYLIST_FILE, {})
+  const artists = Array.isArray(raw?.artists) ? raw.artists : []
+  return new Set(artists.map(a => String(a).trim().toLowerCase()))
+}
+
+// ── Unified play collection (the split-brain fix) ──────────────────────────────
+// Normalizes BOTH sources into one shape: { ts, tsMs, title, artist, duration, listenedSec }.
+//   - Watcher events (nowplaying_events.jsonl): listened inferred from the gap to the NEXT
+//     watcher event (gaps must never span an interleaved phone play, so it's computed here,
+//     before the merge).
+//   - Phone plays (song_registry.json plays[] carrying a device/day_type context): ground-truth
+//     listened_seconds, ts reconstructed from the play's local date+time.
+// Dedupe: a watcher event whose song+artist also has a phone play within ±5 min is dropped
+// (the phone record carries real listened data). Both sources weight identically after that.
+const DEDUPE_WINDOW_MS = 5 * 60 * 1000
+
+function collectPlays() {
+  const denied = loadDenylist()
+  const notDenied = p => p.artist && !denied.has(p.artist.trim().toLowerCase())
+
+  // Watcher events → normalized, with gap-inferred listened time
+  const watcherEvents = loadLines(FILES.NOWPLAYING_EVENTS)
+    .filter(e => !EPISODE_RE.test(e.title || ''))
+    .filter(e => e.title && e.artist)
+    .sort((a, b) => new Date(a.ts) - new Date(b.ts))
+  const watcher = watcherEvents.map((ev, i) => {
+    const next   = watcherEvents[i + 1]
+    const durSec = ev.duration || 180
+    const listenedSec = next
+      ? Math.max(0, (new Date(next.ts) - new Date(ev.ts)) / 1000)
+      : durSec  // last event — assume completed
+    return { ts: ev.ts, tsMs: new Date(ev.ts).getTime(), title: ev.title.trim(),
+             artist: ev.artist.trim(), duration: durSec, listenedSec }
+  }).filter(notDenied)
+
+  // Phone plays from the registry (identified by their rich per-command context keys —
+  // Mac-watcher registry writes carry none). Old collapsed timestamps stay as recorded.
+  const registry = load(FILES.SONG_REGISTRY, [])
+  const phone = []
+  for (const e of (Array.isArray(registry) ? registry : [])) {
+    if (!e?.song || !e?.artist || EPISODE_RE.test(e.song)) continue
+    for (const p of (e.plays || [])) {
+      if (!('device' in p) && !('day_type' in p)) continue   // not a phone-reported play
+      if (!p.date || !p.time) continue
+      const ts = `${p.date}T${p.time}:00`                    // local time, matches how it was written
+      const tsMs = new Date(ts).getTime()
+      if (!Number.isFinite(tsMs)) continue
+      phone.push({ ts, tsMs, title: e.song.trim(), artist: e.artist.trim(),
+                   duration: e.duration_seconds || 180, listenedSec: p.listened_seconds ?? 0 })
+    }
+  }
+  const phoneClean = phone.filter(notDenied)
+
+  // Dedupe watcher vs phone: same song+artist within the window = one play (keep the phone one)
+  const phoneTimes = {}
+  for (const p of phoneClean) {
+    (phoneTimes[`${p.title}::${p.artist}`.toLowerCase()] ||= []).push(p.tsMs)
+  }
+  const deduped = watcher.filter(w => {
+    const times = phoneTimes[`${w.title}::${w.artist}`.toLowerCase()]
+    return !times || !times.some(t => Math.abs(t - w.tsMs) <= DEDUPE_WINDOW_MS)
+  })
+
+  const merged = [...deduped, ...phoneClean].sort((a, b) => a.tsMs - b.tsMs)
+  console.log(`[musicProfile] plays: ${deduped.length} watcher + ${phoneClean.length} phone (${watcher.length - deduped.length} deduped, denylist=${denied.size} artists)`)
+  return merged
+}
+
 // ── Mood lists (moodSongs) ──────────────────────────────────────────────────────
 // The LLM bulk-tagger gave most Punjabi pop BOTH "romantic" and "upbeat" (574 of the
 // 973 romantic tags are also upbeat) — that's why "romantic" queues played bangers.
@@ -54,7 +139,9 @@ function timeSlot(hour) {
 const CALM_MOODS      = ['romantic', 'sad', 'chill', 'devotional']
 const ENERGETIC_MOODS = ['upbeat', 'party', 'bhangra']
 
-// song key ("title::artist" lowercased) → mood → {keep, skip} from real plays
+// song key ("title::artist" lowercased) → mood → {keep, skip} from real plays UNION the explicit
+// skip ledger (skipStore). Explicit skip taps used to be synthetic play events in the registry;
+// they now live in their own ledger — same veto math, same weight as an organic skip.
 function moodEvidenceFromRegistry() {
   const registry = load(FILES.SONG_REGISTRY, [])
   const evid = {}
@@ -68,10 +155,29 @@ function moodEvidenceFromRegistry() {
       else if (p.action === 'skipped') e.skip++
     }
   }
+  try {
+    for (const s of ledgerRecentSkips(30 * 24)) {   // same 30d horizon the rest of the analysis uses
+      const mood = s.context?.mood || s.context?.lane
+      if (!mood || !s.song || !s.artist) continue
+      const key = `${s.song}::${s.artist}`.toLowerCase()
+      const e = ((evid[key] ||= {})[mood] ||= { keep: 0, skip: 0 })
+      e.skip++
+    }
+  } catch {}
   return evid
 }
 
-function buildMoodSongs(moodIndex, evid) {
+// keptSet = live explicit-keep state from keptStore ("song::artist" lowercased). This is where
+// the keep boost comes from now — NOT synthetic completed plays — so un-keeping a song reverts
+// its boost on the very next rebuild.
+// Live kept-toggle keys, same "song::artist" lowercased shape as the evidence map
+function keptKeySet() {
+  try {
+    return new Set(listKept().map(k => `${String(k.song).trim()}::${String(k.artist).trim()}`.toLowerCase()))
+  } catch { return new Set() }
+}
+
+function buildMoodSongs(moodIndex, evid, keptSet = new Set()) {
   const MOODS = [...CALM_MOODS, ...ENERGETIC_MOODS]
   const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]] } return a }
 
@@ -95,6 +201,8 @@ function buildMoodSongs(moodIndex, evid) {
 
     const eligible = arr.filter(s => {
       const key = `${s.song}::${s.artist}`.toLowerCase()
+      // explicit keep = strong like (live, revertible) → in, overriding veto + tag exclusivity
+      if (keptSet.has(key)) return true
       const e = evid[key]?.[mood]
       // behavioral veto: repeatedly skipped in THIS lane, never kept
       if (e && e.skip >= 2 && e.keep === 0) { vetoed++; return false }
@@ -109,8 +217,10 @@ function buildMoodSongs(moodIndex, evid) {
     // Diverse pick: round-robin across artists (up to 2 top songs each), ranked by
     // tag score + behavioral lift so proven keepers surface first within an artist.
     const rank = s => {
-      const e = evid[`${s.song}::${s.artist}`.toLowerCase()]?.[mood]
-      return (s.score || 0) + (e ? e.keep * 3 - e.skip * 2 : 0)
+      const key = `${s.song}::${s.artist}`.toLowerCase()
+      const e = evid[key]?.[mood]
+      // kept boost (+4) outranks a single behavioral keep (+3) — it's an explicit strong like
+      return (s.score || 0) + (e ? e.keep * 3 - e.skip * 2 : 0) + (keptSet.has(key) ? 4 : 0)
     }
     const byArtist = {}
     for (const s of eligible) { const a = (s.artist || 'Unknown').trim(); (byArtist[a] ||= []).push(s) }
@@ -130,11 +240,13 @@ function buildMoodSongs(moodIndex, evid) {
 
 // ── Core analysis ──────────────────────────────────────────────────────────────
 
+// Takes the unified play list from collectPlays() — listened time is already resolved per source
+// (gap-inferred for watcher events, ground-truth for phone plays), so every play is weighted
+// identically here regardless of where it came from.
 function analyseEvents(events) {
   const now        = Date.now()
   const cut48h     = now - 48 * 3600 * 1000
   const cut7d      = now - 7  * 24 * 3600 * 1000
-  const cut30d     = now - 30 * 24 * 3600 * 1000
 
   // artist → { plays, completions, skips, songs:{}, hours:{}, slotCounts:{} }
   const artistStats = {}
@@ -153,18 +265,14 @@ function analyseEvents(events) {
     const next = events[i + 1]
     if (!ev.artist || !ev.title) continue
 
-    const artist  = ev.artist.trim()
-    const title   = ev.title.trim()
+    const artist  = ev.artist
+    const title   = ev.title
     const key     = `${title}::${artist}`
-    const tsMs    = new Date(ev.ts).getTime()
+    const tsMs    = ev.tsMs
     const hour    = new Date(ev.ts).getHours()
     const slot    = timeSlot(hour)
     const durSec  = ev.duration || 180
-
-    // Infer how long this song was actually listened to
-    const listenedSec = next
-      ? Math.max(0, (new Date(next.ts) - new Date(ev.ts)) / 1000)
-      : durSec  // last event — assume completed
+    const listenedSec = ev.listenedSec
 
     const skipped   = listenedSec < Math.min(30, durSec * 0.25)
     const completed = listenedSec >= durSec * 0.65
@@ -328,18 +436,56 @@ function analyseEvents(events) {
 // nowplayingWatcher's EPISODE_RE.
 const EPISODE_RE = /^e\d{1,4}\s*[-–]|\bepisode\s*\d+\b|\bs\d{1,2}\s*e\d{1,3}\b/i
 
+// ── Song energy (deterministic, from tags/genres — no new APIs) ────────────────
+// 0–2 scale the phone's ramp logic reads (context-seeded start, adjacent songs ≤ ±0.6 apart).
+// A song's energy = the MAX across its mood tags (a party+romantic track is playable high).
+// Songs with no mapped tag are omitted — the phone treats unknown as "no constraint".
+const MOOD_ENERGY = {
+  party: 2.0, bhangra: 2.0, hiphop: 2.0,
+  upbeat: 1.5,
+  romantic: 0.7, chill: 0.7,
+  sad: 0.4, devotional: 0.4,
+}
+const HIPHOP_GENRE_RE = /hip.?hop|\brap\b/i
+
+function buildSongEnergy(moodIndex) {
+  const energy = {}   // "song::artist" lowercased → 0-2
+  const bump = (song, artist, val) => {
+    if (!song || !artist || val == null) return
+    const key = `${song}::${artist}`.trim().toLowerCase()
+    energy[key] = Math.max(energy[key] ?? 0, val)
+  }
+  for (const [mood, val] of Object.entries(MOOD_ENERGY)) {
+    for (const s of (Array.isArray(moodIndex[mood]) ? moodIndex[mood] : [])) bump(s.song, s.artist, val)
+  }
+  // Registry metadata: genre/moods carry hiphop signal the 7-lane mood index doesn't
+  const registry = load(FILES.SONG_REGISTRY, [])
+  for (const e of (Array.isArray(registry) ? registry : [])) {
+    const meta = e?.metadata || {}
+    if (HIPHOP_GENRE_RE.test(meta.genre || '')) bump(e.song, e.artist, 2.0)
+    for (const m of (Array.isArray(meta.moods) ? meta.moods : [])) bump(e.song, e.artist, MOOD_ENERGY[m])
+  }
+  return energy
+}
+
 export function buildMusicProfile() {
-  const events = loadLines(FILES.NOWPLAYING_EVENTS)
-    .filter(e => !EPISODE_RE.test(e.title || ''))
+  _lastBuildAt = Date.now()
+
+  // Unified plays: Mac watcher events + the phone's real plays, deduped + denylist-filtered
+  const events = collectPlays()
   if (events.length < 20) {
     console.log('[musicProfile] not enough events to build profile')
     return null
   }
 
-  // Sort chronologically
-  events.sort((a, b) => new Date(a.ts) - new Date(b.ts))
-
   const analysis = analyseEvents(events)
+
+  // Explicit skip ledger UNION organic recent skips (same key shape, same avoidance semantics)
+  try {
+    const organic = new Set(analysis.recentSkips)
+    for (const s of ledgerRecentSkips(7 * 24)) organic.add(`${s.song}::${s.artist}`)
+    analysis.recentSkips = [...organic]
+  } catch {}
 
   // Merge the user's REAL Spotify taste (top/recent/saved artists from sync_spotify_taste.mjs)
   // into artistAffinity, so phone seeds + taste-ranking reflect actual Spotify listening — not
@@ -372,7 +518,15 @@ export function buildMusicProfile() {
 
   const profile = {
     generatedAt:      new Date().toISOString(),
-    version:          2,
+    version:          3,
+
+    // Shared playback constants — the ONE source of truth the phone AND the Mac speaker
+    // fallback both read (kills the upbeat-vs-party divergence between the two players).
+    defaultMood:      'party',
+
+    // "song::artist" (lowercased) → 0-2 energy from mood tags/genres, for the phone's
+    // gentle ramp (adjacent songs never jump more than ±0.6). Deterministic; see MOOD_ENERGY.
+    songEnergy:       buildSongEnergy(moodIndex),
 
     // Core intelligence
     artistAffinity:      analysis.artistAffinity,
@@ -388,7 +542,7 @@ export function buildMusicProfile() {
     // mood → a DIVERSE, behavior-corrected set of {song, artist} (see buildMoodSongs).
     // The raw moodIndex is no longer shipped — nothing consumed it and it was ~450KB
     // of the payload the phone re-downloads on every sync.
-    moodSongs: buildMoodSongs(moodIndex, moodEvidenceFromRegistry()),
+    moodSongs: buildMoodSongs(moodIndex, moodEvidenceFromRegistry(), keptKeySet()),
 
     // Behavioral patterns
     moodSignals:      musicBehavior.moodSignals  || {},
@@ -417,4 +571,26 @@ export function buildMusicProfile() {
     `${profile.dataQuality.totalEvents} events | ${profile.dataQuality.dateRange}`
   )
   return profile
+}
+
+// ── Debounced rebuild (what keep/skip should call) ─────────────────────────────
+// Rapid keep/skip toggles used to fire a full rebuild per tap (360 rebuilds logged = pure churn).
+// If a rebuild ran <30s ago, schedule ONE trailing rebuild for when the window reopens instead of
+// stacking — the live auto-tune still lands, just coalesced.
+const REBUILD_MIN_GAP_MS = 30 * 1000
+let _lastBuildAt = 0
+let _trailingRebuild = null
+
+export function requestProfileRebuild() {
+  const elapsed = Date.now() - _lastBuildAt
+  if (elapsed >= REBUILD_MIN_GAP_MS) {
+    try { buildMusicProfile() } catch (e) { console.warn('[musicProfile] rebuild error:', e.message) }
+    return
+  }
+  if (_trailingRebuild) return   // one trailing rebuild already pending — it'll see this change too
+  _trailingRebuild = setTimeout(() => {
+    _trailingRebuild = null
+    try { buildMusicProfile() } catch (e) { console.warn('[musicProfile] rebuild error:', e.message) }
+  }, REBUILD_MIN_GAP_MS - elapsed)
+  if (typeof _trailingRebuild.unref === 'function') _trailingRebuild.unref()
 }

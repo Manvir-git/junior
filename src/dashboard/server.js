@@ -506,18 +506,6 @@ app.post('/api/trigger', async (req, res) => {
       await buildWeeklyReflection()
       result = { summary: 'Weekly reflection saved' }
 
-    } else if (action === 'music_queue') {
-      const { suggestMusicToUser } = await import('../music/queueBuilder.js')
-      const h = new Date().getHours()
-      const timeOfDay = h < 12 ? 'morning' : h < 18 ? 'afternoon' : h < 22 ? 'evening' : 'night'
-      const r = await suggestMusicToUser({ timeOfDay, mood: null, energy: null, context: null })
-      const q = r?.queue ?? []
-      result = {
-        summary: `Queue built — ${q.length} tracks`,
-        details: q.slice(0, 3).map(s => `${s.title} — ${s.artist}`).join('\n'),
-        queue:   q,
-      }
-
     } else if (action === 'recommendation_check') {
       const { runRecommendationChecks } = await import('../recommendations/delivery.js')
       const r = await runRecommendationChecks()

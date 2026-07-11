@@ -400,7 +400,6 @@ h3{font-size:15px;font-weight:600;margin-bottom:12px;color:var(--text)}
     <button class="modal-btn" data-action="morning_briefing">📨 Send Morning Briefing</button>
     <button class="modal-btn" data-action="learning_pass">🧠 Run Learning Pass Now</button>
     <button class="modal-btn" data-action="weekly_reflection">📊 Run Weekly Reflection</button>
-    <button class="modal-btn" data-action="music_queue">🎵 Build Music Queue</button>
     <button class="modal-btn" data-action="recommendation_check">📋 Run Recommendation Check</button>
     <div class="modal-result" id="modal-result"></div>
     <button class="modal-done" id="modal-done" style="display:none;width:100%;padding:10px;background:var(--green);color:#0f172a;border:none;border-radius:8px;cursor:pointer;font-weight:600;margin-top:8px">✓ Done</button>
@@ -898,9 +897,9 @@ async function loadMusic() {
     `<div class="fact-row"><span class="fact-key">${k}</span><span class="fact-val">${v}</span></div>`
   ).join('') || '<div class="text-muted">No stats</div>'
 
-  // Queue
+  // Queue — the Last.fm queueBuilder pipeline is gone; the phone builds queues now.
   document.getElementById('queue-content').innerHTML =
-    `<button class="action-btn" onclick="triggerAction('music_queue')">🎵 Build Queue</button>`
+    '<div class="text-muted">Queues are built on the phone from the live taste profile</div>'
 }
 
 // ── LIVE STATE ───────────────────────────────────────────────────────────────
@@ -1106,12 +1105,6 @@ const ACTION_RESULT_MSG = {
     return `Model updated — quality: ${r.result.dataQuality?.daysOfFocusData ?? '?'}d focus data`
   },
   weekly_reflection:    () => 'Weekly reflection saved',
-  music_queue:          r => {
-    const songs = r?.result?.tracks ?? r?.result?.songs
-    return Array.isArray(songs) && songs.length
-      ? `Queue built: ${songs.slice(0,3).map(s => s.song ?? s.title).filter(Boolean).join(', ')}`
-      : 'Queue built'
-  },
   recommendation_check: r => r?.result
     ? `Sent: ${r.result.category} — ${(r.result.message || '').slice(0, 70)}`
     : 'No recommendations ready',

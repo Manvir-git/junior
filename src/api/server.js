@@ -1759,7 +1759,7 @@ app.post('/device/commands/ack', auth, async (req, res) => {
 app.post('/music/played', auth, async (req, res) => {
   try {
     const { title, artist, duration, listenedMs, startElapsed, deviceId,
-            mood, lane, query, timeOfDay, dayType, position } = req.body || {}
+            mood, lane, query, timeOfDay, dayType, position, timestamp } = req.body || {}
     if (!title || !artist) return res.status(400).json({ error: 'title and artist required' })
     const { logPlayEvent } = await import('../observer/events.js')
     const track = {
@@ -1768,6 +1768,7 @@ app.post('/music/played', auth, async (req, res) => {
       duration:     Number(duration)     || 0,
       listenedMs:   Number(listenedMs)   || 0,
       startElapsed: Number(startElapsed) || 0,
+      ts:           timestamp || undefined,   // honor the phone's own event time when sent
       source:       'apple_music',
       // rich per-command context (so Junior reasons over WHY/when, not just what)
       context: { mood: mood ?? null, lane: lane ?? null, query: query ?? null,
@@ -1811,6 +1812,9 @@ app.post('/music/played/batch', auth, async (req, res) => {
         duration:     Number(ev.duration)     || 0,
         listenedMs:   Number(ev.listenedMs)   || 0,
         startElapsed: Number(ev.startElapsed) || 0,
+        // each outbox event carries its OWN ISO timestamp — honoring it keeps an offline
+        // session's time-of-day patterns real instead of collapsing into one ingest minute
+        ts:           ev.timestamp || ev.ts || undefined,
         source:       'apple_music',
         context: { mood: ev.mood ?? null, lane: ev.lane ?? null, query: ev.query ?? null,
                    timeOfDay: ev.timeOfDay ?? null, dayType: ev.dayType ?? null,
@@ -1871,8 +1875,13 @@ app.get('/music/profile', auth, async (req, res) => {
 })
 
 // ── Music taste actions + reads for the Music screen ─────────────────────────
-// Keep = explicit like (hearts it + records a completed play). Skip = a WEAK signal only — logged
-// as a skipped play; the per-mood-lane veto/exoneration is computed at profile-build time, never here.
+// Keep = explicit like, held as REVERTIBLE state in keptStore (a toggle: tap → kept, tap → unkept).
+// It never writes synthetic play events — those pollute play history irreversibly and un-keep
+// couldn't undo them. The Apple Music Love now happens PHONE-side via MusicKit ratings (the old
+// Mac likeTrack call seeded liked:true + total_plays:1 permanently — removed); the phone reports
+// lovedByJunior so un-keep can revert Junior's own Love without ever touching a manual heart.
+// Skip = a WEAK signal only — recorded in the skip LEDGER (skipStore), never as a synthetic play;
+// the per-mood-lane veto/exoneration is computed at profile-build time, never here.
 function playCtx(b = {}) {
   return { timeOfDay: b.timeOfDay, mood: b.mood, lane: b.lane, query: b.query,
            dayType: b.dayType, position: b.position, deviceId: b.deviceId || 'phone' }
@@ -1881,26 +1890,47 @@ app.post('/music/keep', auth, async (req, res) => {
   try {
     const b = req.body || {}
     if (!b.song) return res.status(400).json({ error: 'song required' })
-    const dur = Number(b.duration) || 240
-    try { const { likeTrack } = await import('../features/media/musicTools.js'); await likeTrack({ song: b.song, artist: b.artist }) } catch (e) { console.warn('[music/keep] like:', e.message) }
-    try { const { logPlayEvent } = await import('../observer/events.js')
-      logPlayEvent({ title: b.song, artist: b.artist, duration: dur, source: b.source || 'phone', startElapsed: 0, listenedMs: dur * 1000, context: playCtx(b) }) } catch (e) { console.warn('[music/keep] log:', e.message) }
-    // Auto-tune live: rebuild the taste profile immediately (fire-and-forget, never blocks the response)
-    import('../music/profileBuilder.js').then(m => m.buildMusicProfile()).catch(() => {})
+    const { isKept, setKept } = await import('../music/keptStore.js')
+    // Toggle by default; body may pin the state explicitly with {kept: true|false}
+    const next = typeof b.kept === 'boolean' ? b.kept : !isKept(b.song, b.artist)
+    // lovedByJunior = the phone set the Apple Music Love as part of this keep → un-keep may
+    // remove THAT love (and only that one). Manual hearts are never Junior's to touch.
+    setKept(b.song, b.artist, next, { ...playCtx(b), lovedByJunior: !!b.lovedByJunior })
+    console.log(`[music/keep] "${b.song}" — ${b.artist || 'unknown artist'} → ${next ? 'kept' : 'unkept'}`)
+    if (next && b.mood) {
+      // Keep-triggered mood tagging: tag ONLY the lane the song was actually kept in — no LLM
+      // bulk-classification into other lanes. Fire-and-forget; existing tags are left alone.
+      import('../tools/spotify.js').then(({ loadMoodIndex, updateMoodIndex }) => {
+        const idx = loadMoodIndex()
+        const normK = s => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '')
+        const tagged = Object.entries(idx)
+          .filter(([k, v]) => !k.startsWith('_') && Array.isArray(v))
+          .flatMap(([, arr]) => arr)
+          .some(s => normK(s.song + s.artist) === normK(b.song + (b.artist || '')))
+        if (!tagged) {
+          updateMoodIndex(b.song, b.artist || '', [b.mood], 2)
+          console.log(`[music/keep] tagged "${b.song}" → ${b.mood} (kept-in lane only)`)
+        }
+      }).catch(() => {})
+    }
+    // Auto-tune live on BOTH keep and unkeep — debounced (rapid toggles coalesce into one rebuild)
+    import('../music/profileBuilder.js').then(m => m.requestProfileRebuild()).catch(() => {})
     const { getSongStats } = await import('./musicStats.js')
-    res.json({ ok: true, kept: true, stats: getSongStats(b.song, b.artist) })
+    res.json({ ok: true, kept: next, stats: getSongStats(b.song, b.artist) })
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 app.post('/music/skip', auth, async (req, res) => {
   try {
     const b = req.body || {}
     if (!b.song) return res.status(400).json({ error: 'song required' })
-    const dur = Number(b.duration) || 240
-    try { const { logPlayEvent } = await import('../observer/events.js')
-      // listenedMs < 30s → classified 'skipped'. Weak/situational; keyed to mood/lane, no veto here.
-      logPlayEvent({ title: b.song, artist: b.artist, duration: dur, source: b.source || 'phone', startElapsed: 0, listenedMs: 1000, context: playCtx(b) }) } catch (e) { console.warn('[music/skip] log:', e.message) }
-    // Auto-tune live: rebuild the taste profile immediately (fire-and-forget, never blocks the response)
-    import('../music/profileBuilder.js').then(m => m.buildMusicProfile()).catch(() => {})
+    // Skip LEDGER, not a synthetic play event — real history stays real. Weak/situational;
+    // keyed to mood/lane, no veto here (profileBuilder unions this with organic skips).
+    try {
+      const { addSkip } = await import('../music/skipStore.js')
+      addSkip(b.song, b.artist, playCtx(b))
+    } catch (e) { console.warn('[music/skip] ledger:', e.message) }
+    // Auto-tune live — debounced (rapid skips coalesce into one rebuild)
+    import('../music/profileBuilder.js').then(m => m.requestProfileRebuild()).catch(() => {})
     const { getSongStats } = await import('./musicStats.js')
     res.json({ ok: true, skipped: true, note: 'weak signal — a later listen exonerates', stats: getSongStats(b.song, b.artist) })
   } catch (e) { res.status(500).json({ error: e.message }) }
