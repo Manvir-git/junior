@@ -10,6 +10,7 @@ import { snapEntities, bhaiToBy } from '../features/media/musicVocab.js'
 import { getToolsForIntent, tools as ALL_TOOLS } from '../tools/index.js'
 import { getMcpToolDefs } from '../mcp/mcpClient.js'
 import { classify, MODEL_MAP } from './router.js'
+import { tradingRoute, isTradingSignal } from './tradingRouter.js'
 import { normalizeMsg } from '../features/normalizeMsg.js'
 import { getSetupMode } from '../state/setupMode.js'
 import { getDevice } from '../features/media/deviceRegistry.js'
@@ -1451,8 +1452,28 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
     }
   }
 
+  // Trading route (additive): the trading EDGE is deterministic code, not the model — a bigger
+  // model does NOT trade better (blind tests showed LLM-on-strategy subtracts alpha). So for
+  // trading messages we pick a LANE: qualitative/research → Claude; everything else → local gemma.
+  // The 'code' lane (backtest/sizing/execution) stays on gemma purely as a tool-caller — it must
+  // run the deterministic tradebot tools, never compute or decide. Fires only on finance-signal
+  // messages; all other turns are untouched. See tradingRouter.js.
+  let tradingLane = null, tradingModel = null
+  if (!isVoice && isTradingSignal(effectiveMessage)) {
+    const tr = tradingRoute(effectiveMessage)
+    tradingLane = tr.lane
+    if (tr.lane === 'claude') {
+      // qualitative/research → Claude via the Max SUBSCRIPTION CLI (callLLM viaCLI), not the API
+      tier = 'complex'
+      tradingModel = (tr.model && tr.model.startsWith('claude-')) ? tr.model : 'claude-sonnet-5'
+    } else {
+      tier = 'normal'   // gemma-local: lookups answer directly; 'code' lane only orchestrates deterministic tools
+    }
+    console.log(`[agent] trading route: ${tr.lane} — ${tr.reason}`)
+  }
+
   // Voice conversational turns use the non-thinking 7B model — ~120ms first-token vs ~5s
-  const model = (isVoice && tier === 'normal') ? MODEL_MAP.voice : MODEL_MAP[tier]
+  const model = tradingModel || ((isVoice && tier === 'normal') ? MODEL_MAP.voice : MODEL_MAP[tier])
   console.log(`[agent] tier: ${tier} | model: ${model} | intent: ${intent}`)
 
   // Skip memory extraction for system/file/media intents — nothing memorisable in those
@@ -1595,8 +1616,10 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   } catch (e) { console.error('[rag] auto-inject error:', e.message) }
 
   // CONNECTOR-AWARE ROUTING: tell the model which connectors are live so it reaches for the right
-  // one ("GitHub connected → use its tools for repo questions"). Only on tool-capable turns.
-  if (tier !== 'normal') {
+  // one ("GitHub connected → use its tools for repo questions"). Only on tool-capable turns —
+  // and never on the trading claude lane: that call goes through the CLI (viaCLI), which cannot
+  // return tool_calls, so telling Claude it has callable tools would be a lie.
+  if (tier !== 'normal' && tradingLane !== 'claude') {
     try {
       const { getMcpStatus } = await import('../mcp/mcpClient.js')
       const live = getMcpStatus().filter(s => s.connected && s.tools > 0)
@@ -1604,6 +1627,40 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
         messages.push({ role: 'system', content: `[Connectors available — prefer these tools when the request matches]: ${live.map(s => `${s.name} (mcp__${s.name}__*)`).join(', ')}. Their tools appear as mcp__<name>__<tool>; call them like any other tool.` })
       }
     } catch {}
+  }
+
+  // TRADING claude-lane data prefetch: viaCLI flattens the conversation to plain text and the
+  // CLI returns text only (tool_calls: null) — Claude can NEVER actually call tradebot on this
+  // lane. Answering portfolio questions blind is a fabrication risk, so fetch the real numbers
+  // deterministically (src/stocks.js → local tradebot API) and put them in context, stating
+  // explicitly that tools are unavailable. If the tradebot is down, say so out loud in the
+  // prompt — never silently omit the data.
+  if (tradingLane === 'claude') {
+    let block
+    try {
+      const { buildStocks } = await import('../stocks.js')
+      const systems = await Promise.all(['longterm', 'swing', 'intraday'].map(s => buildStocks(s).catch(() => null)))
+      if (!systems.some(s => s?.online)) throw new Error('tradebot API offline')
+      const r2 = v => (v == null ? '—' : Math.round(v * 100) / 100)
+      const lines = []
+      for (const s of systems) {
+        if (!s?.online) continue
+        const a = s.account || {}
+        lines.push(`## ${s.system}: equity ₹${r2(a.equity)} | net P&L ₹${r2(a.netPnl)}${a.returnPct != null ? ` (${r2(a.returnPct)}%)` : ''} | open positions ${a.openPositions ?? 0}${a.heroNote ? ` | ${a.heroNote}` : ''}`)
+        if (s.positions?.length) lines.push('positions: ' + s.positions.slice(0, 8).map(p => `${p.symbol} x${p.qty} @${r2(p.avg)}${p.ltp != null ? ` ltp ${r2(p.ltp)}` : ''}${p.pnl != null ? ` pnl ${r2(p.pnl)}` : ''}`).join('; '))
+        if (s.trades?.length) lines.push('recent trades: ' + s.trades.slice(0, 5).map(tr => `${tr.side} ${tr.qty} ${tr.symbol}${tr.price != null ? ` @${r2(tr.price)}` : ''} [${tr.status}${tr.reason ? `: ${tr.reason}` : ''}]`).join('; '))
+        if (s.decisions?.length) lines.push('recent decisions: ' + s.decisions.slice(0, 3).map(d => `${d.title} → ${d.verdict} (${String(d.detail || '').slice(0, 80)})`).join('; '))
+        if (s.tracker?.holdings?.length) lines.push(`tracker edge vs ${s.tracker.benchName || 'benchmark'} (as of ${s.tracker.lastMark || '—'}): ` + s.tracker.holdings.filter(h => h.role !== 'benchmark').map(h => `${h.name} ${h.returnPct != null ? r2(h.returnPct) + '%' : '—'} (edge ${h.edgePct != null ? r2(h.edgePct) + '%' : '—'})`).join('; '))
+      }
+      block = lines.join('\n').slice(0, 2800)
+    } catch (e) {
+      block = `LIVE TRADING DATA UNAVAILABLE RIGHT NOW (${e.message}). Say so plainly and do NOT invent or estimate any portfolio numbers.`
+    }
+    messages.push({
+      role: 'system',
+      content: `[Live trading data — fetched just now, ${new Date().toISOString().slice(0, 16)}Z. You CANNOT call any tools in this session; answer ONLY from this block and the conversation. If a figure is not here, say you don't have it.]\n${block}`,
+    })
+    console.log(`[agent] trading claude lane: injected ${block.length} chars of live tradebot data`)
   }
 
   // Continuous working memory: what Junior offered/promised/delivered earlier in this conversation,
@@ -1731,6 +1788,15 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
       // shortlist is ambiguous, so clear-cut queries pay no LLM cost; voice stays fast.
       intentTools = await selectTools(effectiveMessage, intentTools, { topK: 12, rerank: tier === 'complex' })
     }
+    // Trading turns get ONLY the deterministic tradebot tool — the lane exists so real data comes
+    // from the engine, never the model inventing numbers or wandering to another tool.
+    // EXCEPT the claude lane: it runs via the CLI (viaCLI), which cannot return tool_calls, so
+    // offering the tool there is a lie — that lane gets real data prefetched into context instead.
+    if (tradingLane && tradingLane !== 'claude') {
+      const bt = intentTools.find(t => t.function?.name === 'tradebot')
+        || getToolsForIntent(intent).find(t => t.function?.name === 'tradebot')
+      if (bt) intentTools = [bt]
+    }
     turnTools = intentTools
   }
 
@@ -1741,12 +1807,16 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
     let response
     try {
       const intentTools = turnTools
-      // use tier (not model) so tools are sent even when both tiers share the same model string
-      const activeTools = tier === 'normal' ? [] : (lastCallWasError ? [] : intentTools)
+      // use tier (not model) so tools are sent even when both tiers share the same model string.
+      // Trading code/gemma lanes run at tier 'normal' but MUST still get the tradebot tool —
+      // with the plain tier gate they got [] and gemma answered P&L questions from thin air.
+      const tradingToolsForced = tradingLane && tradingLane !== 'claude'
+      const activeTools = lastCallWasError ? [] : ((tier === 'normal' && !tradingToolsForced) ? [] : intentTools)
       // Stream when this is a final text response (after tools ran) or a normal-tier chat call
-      const isFinalTextCall = calledTools.size > 0 || tier === 'normal'
+      // (trading-forced normal turns may emit a tool call first — don't stream those).
+      const isFinalTextCall = calledTools.size > 0 || (tier === 'normal' && !tradingToolsForced)
       const streamCb = (isFinalTextCall && onStream) ? onStream : null
-      response = await callLLM(messages, activeTools, model, 0, streamCb)
+      response = await callLLM(messages, activeTools, model, 0, streamCb, { viaCLI: tradingLane === 'claude' })
       lastCallWasError = false
     } catch (err) {
       console.error('[agent] callLLM error:', err.message)

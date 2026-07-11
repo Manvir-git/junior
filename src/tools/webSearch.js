@@ -38,8 +38,8 @@ async function searchMojeek(query, limit) {
 
 // DuckDuckGo HTML — fallback. Often blocks ("anomaly"), but works intermittently and has a broader
 // index than Mojeek for some queries, so it's a useful second try.
-async function searchDDG(query, limit) {
-  const url = 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(query)
+async function searchDDG(query, limit, df) {
+  const url = 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(query) + (df ? '&df=' + df : '')
   const res = await fetch(url, { headers: { 'User-Agent': pickUA() }, signal: AbortSignal.timeout(12000) })
   const html = await res.text()
   if (/anomaly|unusual traffic|are you a robot/i.test(html.slice(0, 2000))) return []
@@ -61,11 +61,11 @@ async function searchDDG(query, limit) {
 // ── Search ──────────────────────────────────────────────────────────────────
 // lite.duckduckgo.com — a stripped POST endpoint that frequently serves when the main HTML one is
 // blocked with "anomaly" (different anti-bot posture). Third backend for resilience.
-async function searchLite(query, limit) {
+async function searchLite(query, limit, df) {
   const res = await fetch('https://lite.duckduckgo.com/lite/', {
     method: 'POST',
     headers: { 'User-Agent': pickUA(), 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: 'q=' + encodeURIComponent(query),
+    body: 'q=' + encodeURIComponent(query) + (df ? '&df=' + df : ''),
     signal: AbortSignal.timeout(12000),
   })
   const html = await res.text()
@@ -119,6 +119,30 @@ async function weatherAnswer(query) {
   } catch { return null }
 }
 
+// ── News recency ─────────────────────────────────────────────────────────────
+// "latest news" queries were surfacing 2025 articles — none of the backends has a default recency
+// bias. For news-shaped queries: pin the current year into the query (helps every backend, and is
+// all Mojeek supports), pass DDG's df date-filter, and drop results whose URL path is dated to a
+// past year.
+// Deliberately NARROW: bare "update/today/recent/live" marked evergreen queries as news
+// ("how to update macOS" got year-appended + past-month filtered → correct old tutorials excluded).
+// Only genuinely news-shaped phrasing qualifies.
+const NEWS_RE = /\b(news|headlines?|breaking|current (events|affairs)|what'?s happening)\b/i
+
+export function isNewsQuery(q) { return NEWS_RE.test(String(q)) }
+
+// Filter out results with a past-year date in the URL path (/2025/07/...). If the filter would
+// empty the list, return it unfiltered — stale results beat no results.
+function dropStale(results, nowYear) {
+  // January edge: a December-of-last-year article is still current news — accept last year too.
+  const minYear = nowYear - (new Date().getMonth() === 0 ? 1 : 0)
+  const fresh = results.filter(r => {
+    const m = String(r.url).match(/\/(20\d\d)\//)
+    return !m || parseInt(m[1]) >= minYear
+  })
+  return fresh.length ? fresh : results
+}
+
 // Try backends in order; retry the whole chain once on a total miss (mojeek intermittently returns
 // empty, ddg intermittently blocks — a single pass then failed even though a retry would've worked).
 export async function webSearch(query, limit = 8) {
@@ -127,13 +151,20 @@ export async function webSearch(query, limit = 8) {
     const wx = await weatherAnswer(query)
     if (wx) return wx
   }
+  const isNews = isNewsQuery(query)
+  const nowYear = new Date().getFullYear()
+  let q = String(query), df = null
+  if (isNews) {
+    df = 'm'   // DDG date-filter: past month
+    if (!/\b20\d\d\b/.test(q)) q = `${q} ${nowYear}`
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     for (const [name, fn] of [['mojeek', searchMojeek], ['ddg', searchDDG], ['lite', searchLite]]) {
       try {
-        const r = await fn(query, limit)
+        const r = await fn(q, limit, df)
         if (Array.isArray(r) && r.length) {
           if (name !== 'mojeek' || attempt) console.log(`[webSearch] via ${name}${attempt ? ' (retry)' : ''}`)
-          return r
+          return isNews ? dropStale(r, nowYear) : r
         }
       } catch (e) { lastErr = e }
     }

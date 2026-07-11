@@ -159,6 +159,24 @@ async function callClaudeModel(model, messages, temperature = 0.7) {
 // gemma pads tiny JSON answers with hundreds of thinking tokens at ~57 t/s (a ["toolName"] rerank
 // generated 362 tokens = 6+ wasted seconds per agent iteration, measured 2026-07-06).
 async function callLLM(messages, tools = null, model = MODELS.GEMMA, temperature = 0, onChunk = null, opts = {}) {
+  // Subscription path: run Claude through the Claude Code CLI (Max plan, no per-token API cost).
+  // Used by the trading 'claude' lane. Flattens the messages to one prompt; CLI returns text only.
+  if (opts.viaCLI && model.startsWith('claude-')) {
+    const { claudeCLI } = await import('./claudeCLI.js')
+    // ALL system messages, in order — the agent loop appends extra system blocks after the main
+    // prompt (live trading data, working-memory notes); taking only the first silently dropped them.
+    const system = messages.filter(m => m.role === 'system')
+      .map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content))
+      .join('\n\n')
+    const convo = messages.filter(m => m.role !== 'system')
+      .map(m => `${String(m.role).toUpperCase()}: ${typeof m.content === 'string' ? m.content : JSON.stringify(m.content)}`)
+      .join('\n\n')
+    const r = await claudeCLI((system ? system + '\n\n' : '') + convo, { model })
+    return {
+      content: r.ok ? r.text : `I couldn't reach Claude via your subscription (${r.error}) — answering locally instead may help; try again or check the claude CLI.`,
+      tool_calls: null, finish_reason: 'stop',
+    }
+  }
   if (model.startsWith('claude-') && process.env.ANTHROPIC_API_KEY) {
     return callClaudeModel(model, messages, temperature)
   }

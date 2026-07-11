@@ -204,6 +204,39 @@ app.post('/jobs/run', auth, async (req, res) => {
   })()
 })
 
+// ── Job auto-apply (Junior drafts AND sends daily, capped — see src/jobs/autoApply.js) ──
+app.get('/jobs/auto/status', auth, async (req, res) => {
+  try {
+    const { getAutoStatus } = await import('../jobs/autoApply.js')
+    res.json(await getAutoStatus())
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/jobs/auto/toggle', auth, async (req, res) => {
+  try {
+    if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'enabled (boolean) required' })
+    const { setAutoEnabled } = await import('../jobs/autoApply.js')
+    res.json(await setAutoEnabled(req.body.enabled))
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+let _autoApplyRunning = false
+app.post('/jobs/auto/run', auth, async (req, res) => {
+  if (_autoApplyRunning) return res.json({ ok: true, status: 'already_running' })
+  _autoApplyRunning = true
+  try {
+    const { runAutoApply } = await import('../jobs/autoApply.js')
+    // Synchronous on purpose — a manual trigger wants the summary back. Discovery can
+    // take 30–60s (Playwright); the cap + cooldown are enforced inside runAutoApply.
+    const summary = await runAutoApply({ dryRun: !!req.body?.dryRun, trigger: 'manual' })
+    res.json({ ok: summary.status !== 'error', summary })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  } finally {
+    _autoApplyRunning = false
+  }
+})
+
 // ── Music ─────────────────────────────────────────────────────────────────────
 app.get('/music', auth, async (req, res) => {
   const state = await fs.readFile(FILES.CURRENT_STATE, 'utf-8').then(JSON.parse).catch(() => ({}))
@@ -2201,7 +2234,7 @@ app.get('/trust-ledger', auth, async (req, res) => {
 app.get('/stocks', auth, async (req, res) => {
   try {
     const { buildStocks } = await import('../stocks.js')
-    res.json(await buildStocks())
+    res.json(await buildStocks(req.query.system || 'longterm', req.query.symbol || null))
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 

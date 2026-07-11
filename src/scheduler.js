@@ -381,6 +381,13 @@ function hourIST() {
   return new Date(istMs).getHours()
 }
 
+function isWeekdayIST() {
+  const d = new Date()
+  const istMs = d.getTime() + (d.getTimezoneOffset() + 330) * 60000
+  const day = new Date(istMs).getDay()
+  return day >= 1 && day <= 5
+}
+
 // Check job_digest.json's generatedAt — if it's from today (IST) discovery already ran
 function discoveryRanToday() {
   try {
@@ -417,6 +424,35 @@ schedule('*/30 * * * *', async () => {
   const inMorningFallback = h >= 6  && h < 7   // 06:00–07:00 IST
   if (!inEveningWindow && !inMorningFallback) return
   await runDiscoveryOnce(inEveningWindow ? 'evening_idle' : 'morning_fallback')
+})
+
+// ── Job AUTO-APPLY — weekdays 11:00 IST (Manvir's ask: draft AND send daily) ──
+// runAutoApply(): discovery → auto-send the autodraft tier via the SAME path as manual
+// approval (≤ dailyCap; the tracker's sentBy:'auto' entries are the cap's source of
+// truth) → review-tier jobs land in the tracker as status 'review' for the app.
+// Toggle/state: ~/.junior/jobs_auto.json (also POST /jobs/auto/toggle).
+schedule('0 * * * *', async () => {
+  if (hourIST() !== 11 || !isWeekdayIST()) return
+  try {
+    const { runAutoApply } = await import('./jobs/autoApply.js')
+    const s = await runAutoApply({ trigger: 'cron' })
+    console.log(`[auto-apply] status=${s.status} applied=${s.applied.length} review=${s.review.length} skipped=${JSON.stringify(s.skipped)}`)
+  } catch (e) { console.warn('[scheduler] auto-apply error:', e.message) }
+})
+
+// ── Auto-apply evening digest — 21:00 IST via the deliver() chokepoint ───────
+// "Applied to N jobs today: X @ A, Y @ B. M more waiting for your approval in the app."
+// buildDailyJobDigest() returns null when nothing happened → no message, no nag.
+schedule('10 * * * *', async () => {
+  if (hourIST() !== 21) return
+  try {
+    const { buildDailyJobDigest } = await import('./jobs/autoApply.js')
+    const msg = await buildDailyJobDigest()
+    if (!msg) return
+    const { deliver } = await import('./utils/deliver.js')
+    await deliver(msg, { topic: 'jobs auto-apply', title: 'Junior · jobs', transactional: true })
+    console.log('[auto-apply] evening digest delivered')
+  } catch (e) { console.warn('[scheduler] auto-apply digest error:', e.message) }
 })
 
 // ── Mark stale unacknowledged proactive items as 'ignored' every 6h ──────────

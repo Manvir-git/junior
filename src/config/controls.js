@@ -224,16 +224,40 @@ export function handleControlCommand(text, deviceId = null) {
   }
   {
     const explicit = /\bpersona\w*\b/i.test(t)   // the word "persona"/"personality" is present
+    // "mode/voice/character" also mean the user is talking about how Junior behaves — fuzzy
+    // matching is safe there too. Without any of these words, matching must be strict (below).
+    const aboutPersona = explicit || /\b(?:mode|voice|character)\b/i.test(t)
     const nameMatch =
          t.match(/\b(?:to|as|like|be|become|use|adopt)\s+(?:the\s+)?([a-z][a-z0-9-]{1,20})\s+persona\w*\b/i)  // "…to X personality"
       || t.match(/\bpersona\w*\s+(?:to\s+)?([a-z][a-z0-9-]{1,20})\b/i)                                        // "personality to X" / "persona X"
       || t.match(/\b(?:talk|act|speak)\s+(?:like|as)\s+(?:the\s+)?([a-z][a-z0-9-]{1,20})\b/i)                 // "talk like X"
       || t.match(/\b(?:switch|change)\s+(?:to\s+)?(?:the\s+)?([a-z][a-z0-9-]{1,20})\b/i)                      // "switch to X"
-    if (nameMatch) {
-      const want = nameMatch[1].trim().toLowerCase()
-      const all = loadPersonas()
-      const hit = Object.values(all).find(p => p.id === want || p.name.toLowerCase() === want)
-        || Object.values(all).find(p => p.name.toLowerCase().includes(want) || p.id.includes(want))
+    // Regex backtracking can capture junk: "switch to a slower voice" drops the optional
+    // "to " group and captures literal "to" — which then fuzzy-hit the 'auto' alias and flipped
+    // the persona to Adaptive. A candidate must be a real word: ≥3 chars and not a stopword;
+    // otherwise this is NOT a persona command (voice-adjustment phrases must fall through).
+    const CANDIDATE_STOPWORDS = new Set(['to', 'a', 'the', 'my', 'that'])
+    const want = nameMatch ? nameMatch[1].trim().toLowerCase() : ''
+    if (nameMatch && want.length >= 3 && !CANDIDATE_STOPWORDS.has(want)) {
+      const all = Object.values(loadPersonas())
+      const exact = all.find(p => p.id === want || p.name.toLowerCase() === want || (p.aliases || []).includes(want))
+      // Loose phrasings ("switch to X") hijacked unrelated commands: "switch to chill music"
+      // switched persona to Mate via the 'chill' alias, "change to workout playlist" hit
+      // Professional via the 'work' substring — and handleControlCommand is a PRE gate, so the
+      // real music handler never saw them. Rule: unless the message explicitly mentions
+      // persona/personality/mode/voice/character, only accept an EXACT id/name/alias match AND
+      // only when the captured word is the whole tail of the command ("switch to casual" ✓,
+      // "switch to chill music" ✗ — words follow). Fuzzy/substring matching stays available for
+      // explicit persona phrasing ("switch persona to formal"); ambiguous everyday words
+      // ('chill'/'work'/'auto') live in explicitAliases and only resolve on that explicit path.
+      const rest = t.slice(nameMatch.index + nameMatch[0].length).trim()
+      const wholeTail = /^[?!.]*$/.test(rest)
+      const hit = aboutPersona
+        ? (exact
+            || all.find(p => (p.explicitAliases || []).includes(want))
+            || all.find(p => p.name.toLowerCase().includes(want) || p.id.includes(want)
+                 || (p.aliases || []).some(a => a.includes(want) || want.includes(a))))
+        : (wholeTail ? exact : null)
       if (hit) {
         setActivePersona(hit.id, deviceId)   // per-device when the command came from a specific device
         return { handled: true, reply: `Switched to ${hit.name}${deviceId ? ' on this device' : ''}. ${hit.description}` }

@@ -23,6 +23,7 @@ import { tools } from './index.js'
 // pre:      preconditions that must hold or the tool CANNOT succeed
 export const meta = {
   webSearch:               { effects: 'read-network',  confirm: 'never', output: 'text', pre: ['network'] },
+  tradebot:                { effects: 'read-network',  confirm: 'never', output: 'json', pre: ['tradebot-api'], note: 'localhost tradebot engine — deterministic portfolio/P&L/backtest numbers' },
   searchKnowledge:         { effects: 'read-local',    confirm: 'never', output: 'text' },
   searchEmails:            { effects: 'read-network',  confirm: 'never', output: 'json', pre: ['gmail-auth'] },
   sendEmail:               { effects: 'write-external', confirm: 'gated', output: 'text', pre: ['gmail-auth'], note: 'drafts only — real send happens after user confirms' },

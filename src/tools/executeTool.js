@@ -111,11 +111,24 @@ async function executeTool(toolCall, userId) {
 
 async function dispatchTool(name, args, userId) {
   switch (name) {
+    case 'tradebot': {
+      const { tradebot } = await import('./tradebot.js')
+      return await tradebot(args || {})
+    }
+
     case 'webSearch': {
-      const { webSearch } = await import('./webSearch.js')
+      const { webSearch, isNewsQuery } = await import('./webSearch.js')
       const results = await webSearch(args.query || '')
       if (!results?.length) return `No web results for "${args.query}".`
-      return results.slice(0, 8).map((r, i) => `${i + 1}. ${r.title}\n${r.snippet}\n${r.url}`).join('\n\n')
+      // Dated header — the model was presenting stale (last-year) hits as "latest" news.
+      // The disregard-older sentence is NEWS-ONLY: blanket-prepending it made small models
+      // dismiss perfectly good evergreen tutorials just for carrying a 2023/24 date.
+      const today = new Date().toISOString().slice(0, 10)
+      const recencyNote = isNewsQuery(args.query || '')
+        ? ' Prefer the most recent; disregard anything clearly older than the current year.'
+        : ''
+      return `Web results retrieved ${today} (today).${recencyNote}\n\n`
+        + results.slice(0, 8).map((r, i) => `${i + 1}. ${r.title}\n${r.snippet}\n${r.url}`).join('\n\n')
     }
 
     case 'findJobs': {

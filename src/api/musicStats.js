@@ -58,8 +58,23 @@ export function getSongStats(song, artist) {
   }
 }
 
+// Same hour→slot buckets profileBuilder uses; a time habit only counts when the artist's
+// AGGREGATED peakHours all land in one slot (one play's time_of_day is an anecdote, not a habit).
+function timeSlot(hour) {
+  if (hour >= 6  && hour < 12) return 'morning'
+  if (hour >= 12 && hour < 18) return 'afternoon'
+  if (hour >= 18 && hour < 22) return 'evening'
+  return 'night'
+}
+function peakSlot(aff) {
+  const hours = Array.isArray(aff?.peakHours) ? aff.peakHours : []
+  if (!hours.length) return null
+  const slots = new Set(hours.map(timeSlot))
+  return slots.size === 1 ? [...slots][0] : null
+}
+
 // A natural-language reason this song fits — composed from mood provenance + artist affinity +
-// the song's last play context. Best-effort; degrades to a simple line if data is thin.
+// the artist's aggregated listening pattern. Best-effort; degrades to a simple line if data is thin.
 export async function whyThis(song, artist, ctx = {}) {
   const e = findEntry(song, artist)
   const profile = readJson(PROFILE, {})
@@ -72,14 +87,23 @@ export async function whyThis(song, artist, ctx = {}) {
     if (r) { mood = r.primary; moodSource = r.source; moodConf = r.confidence }
   } catch {}
 
-  const last = e && Array.isArray(e.plays) && e.plays.length ? e.plays[e.plays.length - 1] : null
   const stats = getSongStats(song, artist)
 
   const bits = []
   if (mood) bits.push(`fits your ${mood} lane`)
-  if (aff && typeof aff.completionRate === 'number')
-    bits.push(`you finish ${Math.round(aff.completionRate * 100)}% of ${artist}`)
-  if (last?.time_of_day) bits.push(`you tend to play it in the ${last.time_of_day}`)
+  // Completion claim needs real evidence: ≥5 recorded plays. That floor alone excludes the
+  // completionRate:1 default profileBuilder assigns Spotify-boosted artists (they get plays:0),
+  // so a genuine 12/12 = 1.0 completion — the strongest evidence — is no longer suppressed.
+  // Phrase must match the actual rate — "you finish most of X (25%)" was a lie. ≥0.7 = "most",
+  // 0.4–0.7 = "often", below 0.4 the completion claim is omitted entirely.
+  if (aff && typeof aff.completionRate === 'number' && (aff.plays ?? 0) >= 5) {
+    const pct = Math.round(aff.completionRate * 100)
+    if (aff.completionRate >= 0.7) bits.push(`you finish most of ${artist} (${pct}%)`)
+    else if (aff.completionRate >= 0.4) bits.push(`you often finish ${artist} (${pct}%)`)
+    // < 0.4 → no completion claim
+  }
+  const habit = peakSlot(aff)
+  if (habit) bits.push(`you tend to play ${artist} in the ${habit}`)
   if (stats.found && stats.tier === 'loved') bits.push(`it's in your loved tier`)
 
   const reason = bits.length

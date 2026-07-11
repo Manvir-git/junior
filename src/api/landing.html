@@ -2,36 +2,40 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Junior — Personal AI Assistant</title>
 <meta name="description" content="Junior is a private, on-device AI assistant for iOS and macOS. Voice-first, multilingual (English · Hindi · Punjabi), and local by design.">
 <style>
   :root { --bg:#0b0b13; --bg2:#12101f; --fg:#f2f0fa; --fg2:#b9b4cc; --fg3:#7d7794; --acc:#7a53db; --acc2:#a58bf0; }
   * { margin:0; padding:0; box-sizing:border-box; }
-  body { background:linear-gradient(165deg,var(--bg) 30%,var(--bg2)); color:var(--fg);
+  body { background:linear-gradient(180deg,#100f16 0%,#0c0b12 50%,#08070c 100%); color:var(--fg);
          font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;
          min-height:100vh; display:flex; flex-direction:column; }
-  main { flex:1; max-width:880px; margin:0 auto; padding:9rem 2rem 4rem; }
-  .orb { width:72px; height:72px; border-radius:50%;
-         background:radial-gradient(circle at 32% 26%, #b79bff 0%, #7a53db 42%, #2c1f57 100%);
-         box-shadow:0 0 60px rgba(122,83,219,.45); margin-bottom:2.2rem; }
-  h1 { font-size:clamp(2.4rem,6vw,3.8rem); letter-spacing:-.02em; line-height:1.12; font-weight:700; }
+  /* the Junior mark — a full-bleed ambient particle field that drifts over the whole
+     surface (and over the content) with a living orb at its centre. pointer-events:none
+     keeps every link and button beneath it fully clickable. */
+  #field { position:fixed; inset:0; z-index:10; pointer-events:none; display:block; }
+  main { flex:1; max-width:880px; margin:0 auto; padding:9rem 2rem 4rem; position:relative; }
+  h1 { font-size:clamp(2.4rem,6vw,3.8rem); letter-spacing:-.02em; line-height:1.12; font-weight:700;
+       text-shadow:0 2px 24px rgba(8,7,12,.6); }
   h1 span { color:var(--acc2); }
-  .tag { margin-top:1.4rem; font-size:1.18rem; color:var(--fg2); max-width:36rem; }
+  .tag { margin-top:1.4rem; font-size:1.18rem; color:var(--fg2); max-width:36rem;
+         text-shadow:0 1px 16px rgba(8,7,12,.7); }
   .points { margin-top:3.6rem; display:grid; gap:1.1rem; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); }
-  .pt { background:rgba(255,255,255,.045); border:1px solid rgba(255,255,255,.08);
-        border-radius:14px; padding:1.15rem 1.3rem; }
+  .pt { background:rgba(18,16,31,.55); border:1px solid rgba(255,255,255,.08);
+        border-radius:14px; padding:1.15rem 1.3rem; backdrop-filter:blur(3px); -webkit-backdrop-filter:blur(3px); }
   .pt b { display:block; margin-bottom:.3rem; font-size:.98rem; }
   .pt p { font-size:.9rem; color:var(--fg3); }
   .status { margin-top:3.4rem; display:inline-block; font-size:.85rem; color:var(--acc2);
-            border:1px solid rgba(165,139,240,.35); border-radius:999px; padding:.4rem 1rem; }
-  footer { text-align:center; padding:2rem; color:var(--fg3); font-size:.85rem; }
+            border:1px solid rgba(165,139,240,.35); border-radius:999px; padding:.4rem 1rem;
+            background:rgba(11,11,19,.5); }
+  footer { text-align:center; padding:2rem; color:var(--fg3); font-size:.85rem; position:relative; }
   a { color:var(--acc2); text-decoration:none; }
 </style>
 </head>
 <body>
+<canvas id="field"></canvas>
 <main>
-  <div class="orb"></div>
   <h1>Junior<br><span>a personal AI assistant that actually knows you.</span></h1>
   <p class="tag">Voice-first assistant for iPhone and Mac. Junior handles your music, reminders,
   research, messages and daily briefings — in English, Hindi and Punjabi, with on-device wake-word
@@ -47,5 +51,198 @@
   <div class="status">In private development · iOS &amp; macOS</div>
 </main>
 <footer>© 2026 Junior Design · Punjab, India · <a href="mailto:manvir@juniordesign.uk">manvir@juniordesign.uk</a></footer>
+
+<script>
+"use strict";
+/* ───────────────────────────────────────────────────────────
+   Junior — the ambient mark.
+   Ported verbatim from ambient-field.jsx (the finalised 5a presence):
+   one living particle field + a central orb, pinned to the calm "idle"
+   state for the landing surface. Particles wrap the screen edges
+   (infinite field) and glow additively over everything, text included.
+   ─────────────────────────────────────────────────────────── */
+
+const A = '#a36bf5', B = '#6bd6f2';
+
+function _rgb(h){h=h.replace('#','');if(h.length===3)h=h.split('').map(x=>x+x).join('');const n=parseInt(h,16);return [(n>>16)&255,(n>>8)&255,n&255];}
+function _mixArr(a,b,t){return [Math.round(a[0]+(b[0]-a[0])*t),Math.round(a[1]+(b[1]-a[1])*t),Math.round(a[2]+(b[2]-a[2])*t)];}
+function _s(c,al){return `rgba(${c[0]},${c[1]},${c[2]},${al})`;}
+
+// pinned to the calm ambient presence
+const stateRef = { current: 'idle' };
+
+let _stop = null;
+function mountField(cv, w, h) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cv.width = w * dpr; cv.height = h * dpr;
+  cv.style.width = w + 'px'; cv.style.height = h + 'px';
+  const ctx = cv.getContext('2d');
+  ctx.scale(dpr, dpr);
+
+  const cx = w / 2, cy = h * 0.36;            // orb sits upper-middle
+  const R = Math.min(w, h) * 0.24;            // thinking orbit radius
+  const M = 16;                               // off-screen margin (spawn/wrap just outside)
+
+  // keep density + scale consistent from a phone up to a desktop surface
+  const areaF = Math.max(1, Math.min(3, Math.sqrt((w * h) / (390 * 844))));
+  const rScale = Math.min(areaF, 2);
+  const ACT = {
+    idle: Math.round(24 * areaF), listening: Math.round(34 * areaF),
+    thinking: Math.round(72 * areaF), error: Math.round(50 * areaF),
+  };
+  const POOL = Math.max(ACT.thinking + 4, Math.round(80 * areaF));
+  const orbBase = Math.min(w, h) * 0.0615;    // ≈24px on a 390-wide phone
+
+  const colA = _rgb(A), colB = _rgb(B);
+  const errRed = _rgb('#f7554e');
+  const deadRed = _rgb('#8a3630');
+
+  const rndEdge = () => {
+    const side = Math.floor(Math.random() * 4);
+    if (side === 0) return [-M, Math.random() * h];
+    if (side === 1) return [w + M, Math.random() * h];
+    if (side === 2) return [Math.random() * w, -M];
+    return [Math.random() * w, h + M];
+  };
+
+  const P = Array.from({ length: POOL }, (_, i) => ({
+    x: Math.random() * w, y: Math.random() * h,
+    vx: 0, vy: 0, al: i < ACT.idle ? 1 : 0,
+    seed: (i + 0.5) / POOL, r: (0.8 + (i % 3) * 0.35) * rScale,
+    band: 0.55 + ((i * 37) % 100) / 100 * 0.85,   // personal orbit band (scattered look)
+  }));
+
+  const wt = { idle: 1, listening: 0, thinking: 0, error: 0 };
+
+  let raf, t0 = performance.now();
+  const loop = (now) => {
+    const t = (now - t0) / 1000;
+    const st = stateRef.current;
+    for (const k in wt) wt[k] += ((st === k ? 1 : 0) - wt[k]) * 0.04;
+
+    // active density per state (blended), particles fade in/out smoothly
+    const act = ACT.idle * wt.idle + ACT.listening * wt.listening + ACT.thinking * wt.thinking + ACT.error * wt.error;
+
+    ctx.clearRect(0, 0, w, h);
+    ctx.globalCompositeOperation = 'lighter';
+
+    P.forEach((p, i) => {
+      p.al += ((i < act ? 1 : 0) - p.al) * 0.03;
+
+      const dx = p.x - cx, dy = p.y - cy;
+      const dist = Math.hypot(dx, dy) || 0.001;
+      const ux = dx / dist, uy = dy / dist;       // outward unit
+      const txv = -uy, tyv = ux;                  // tangent unit
+
+      // ── target velocity per behaviour (no randomness — smooth sine wander) ──
+      let tvx = 0, tvy = 0;
+
+      if (wt.idle > 0.01) {
+        const ang = p.seed * 6.283 + 0.7 * Math.sin(t * 0.13 + p.seed * 31) + 0.5 * Math.sin(t * 0.06 + p.seed * 57);
+        const sp = (0.14 + p.seed * 0.08) * rScale;   // very slow, relaxed — full-screen roam
+        p._ang = ang; p._want = sp;
+        tvx += Math.cos(ang) * sp * wt.idle;
+        tvy += Math.sin(ang) * sp * wt.idle;
+      }
+      if (wt.listening > 0.01) {
+        // information flowing in from outside → toward the orb, gentle curve
+        const sp = 0.34 * rScale;
+        tvx += (-ux * sp + txv * 0.08) * wt.listening;
+        tvy += (-uy * sp + tyv * 0.08) * wt.listening;
+      }
+      if (wt.thinking > 0.01) {
+        const band = R * (0.85 + p.seed * 0.35);
+        const radial = (band - dist) * 0.02;      // hold the ring
+        const orbSp = Math.min(dist * 0.011, 1.15); // constant ANGULAR speed → steady revolution
+        tvx += (txv * orbSp + ux * radial) * wt.thinking;
+        tvy += (tyv * orbSp + uy * radial) * wt.thinking;
+      }
+      if (wt.error > 0.01) {
+        // spilled out of the orb: loose scattered slow orbit, close to home
+        const band = R * p.band * 0.9;
+        const radial = (band - dist) * 0.010;
+        const wob = 0.06 * Math.sin(t * 0.5 + p.seed * 40);
+        tvx += (txv * (0.17 + wob) + ux * radial) * wt.error;
+        tvy += (tyv * (0.17 + wob) + uy * radial) * wt.error;
+      }
+
+      // ease velocity toward target — fluid, zero vibration
+      p.vx += (tvx - p.vx) * 0.05;
+      p.vy += (tvy - p.vy) * 0.05;
+      // idle: EXACT constant cruise — velocity set directly from the smooth heading,
+      // so speed can never surge or stall
+      if (wt.idle > 0.6) {
+        p.vx = Math.cos(p._ang) * p._want;
+        p.vy = Math.sin(p._ang) * p._want;
+      }
+      p.x += p.vx; p.y += p.vy;
+
+      // ── edges & absorption ──
+      if (wt.listening > 0.5 && dist < 26) {
+        // absorbed by the orb → a new one arrives from outside the window
+        const [nx, ny] = rndEdge();
+        p.x = nx; p.y = ny;
+        p.vx = (cx - nx) * 0.004; p.vy = (cy - ny) * 0.004;
+        p.al = 0;                                  // fade in on arrival
+      } else if (wt.error > 0.5 && dist < 14) {
+        // error: particles emerge FROM the orb, drifting outward
+        p.vx = ux * 0.32; p.vy = uy * 0.32;
+      } else {
+        // infinite field: wrap just outside the window
+        if (p.x < -M) p.x = w + M; else if (p.x > w + M) p.x = -M;
+        if (p.y < -M) p.y = h + M; else if (p.y > h + M) p.y = -M;
+      }
+
+      if (p.al < 0.02) return;
+      const col = _mixArr(_mixArr(colA, colB, p.seed), errRed, wt.error * 0.8);
+      const alpha = p.al * 0.8;
+      // soft-blurred dot + wide glow; listening runs dimmer
+      const inten = alpha * (1 - wt.listening * 0.35);
+      ctx.fillStyle = _s(col, inten * 0.65);
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r * 1.15, 0, Math.PI * 2); ctx.fill();
+      const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.r * 3.4);
+      g.addColorStop(0, _s(col, inten * 0.55));
+      g.addColorStop(1, _s(col, 0));
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r * 3.4, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // ── central orb (the mark) ──────────────────────────────
+    const dead = wt.error;
+    const orbCol = _mixArr(_mixArr(colA, colB, 0.5), deadRed, dead);
+    const pulse = Math.sin(t * 1.6) * 0.05 * (1 - dead);   // dead = still
+    const orbR = orbBase * (1 + wt.listening * 0.15 + pulse);
+    const glowA = 0.9 - dead * 0.55;                        // dim when dead
+    const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, orbR * 2.5);
+    glow.addColorStop(0, _s(orbCol, glowA));
+    glow.addColorStop(0.4, _s(orbCol, glowA * 0.5));
+    glow.addColorStop(1, _s(orbCol, 0));
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(cx, cy, orbR * 2.5, 0, Math.PI * 2); ctx.fill();
+    // core — bright (near-white) when alive, dull when dead
+    ctx.fillStyle = _s(_mixArr(orbCol, [255, 255, 255], 0.5 - dead * 0.35), 0.95 - dead * 0.4);
+    ctx.beginPath(); ctx.arc(cx, cy, orbR * (0.5 - dead * 0.12), 0, Math.PI * 2); ctx.fill();
+
+    ctx.globalCompositeOperation = 'source-over';
+    raf = requestAnimationFrame(loop);
+  };
+  raf = requestAnimationFrame(loop);
+  return () => cancelAnimationFrame(raf);
+}
+
+const cv = document.getElementById('field');
+function boot() {
+  if (_stop) _stop();
+  _stop = mountField(cv, window.innerWidth, window.innerHeight);
+}
+boot();
+
+// debounce resize so we re-init cleanly on rotate / window change
+let _rt;
+window.addEventListener('resize', () => {
+  clearTimeout(_rt);
+  _rt = setTimeout(boot, 150);
+});
+</script>
 </body>
 </html>

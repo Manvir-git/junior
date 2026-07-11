@@ -386,6 +386,15 @@ IMPORTANT: Call each tool ONCE only. Answer directly from the result text. Never
 function buildSystemPromptParts(memoryContext = null, memoryIndex = '', actionsThisTurn = [], tier = 'complex', intent = 'general', activeSession = null, isVoice = false, deviceId = null) {
   const healthSnap = _healthSnap
   const userName = ownerName()
+
+  // Active persona (per-device) drives the register EVERYWHERE below — hoisted once so the
+  // no-fabrication examples, the Voice block, and voice mode all agree (no hardcoded "sir" when
+  // the device runs a casual persona). Stable within a turn — it only changes on an explicit
+  // persona switch, so the KV-cache prefix stays byte-identical between turns.
+  const persona     = getActivePersona(deviceId)
+  const _hon        = persona.honorific                                    // 'sir'|'master'|'boss'|'name'|'none'
+  const _addr       = (_hon === 'none' || _hon === 'name') ? '' : `, ${_hon}`
+  const _respectful = persona.register === 'respectful'
   const _ist = new Date(Date.now() + 5.5 * 60 * 60 * 1000)
   const _h = _ist.getUTCHours(), _m = _ist.getUTCMinutes()
   const _ampm = _h >= 12 ? 'PM' : 'AM'
@@ -429,6 +438,27 @@ Speak when: ${(core.junior_meta?.when_to_speak ?? []).join(' | ')}
     return lines.length ? `\n\n## About Manvir\n${lines.join('\n')}` : ''
   })()
 
+  // Greeting examples in the ACTIVE persona's register — a casual persona must never be told
+  // "yo is too casual", and a no-honorific persona's prompt must not carry the honorific token
+  // at all (small models echo tokens even from negated instructions).
+  const _greetExamples = _hon === 'sir'
+    ? `  GOOD: "Good evening, sir." (bare greeting, always works)
+  GOOD: "Sir." / "At your service." (right tone)
+  BAD:  "yo" / "Hey." (too casual — you address him as sir)`
+    : (_hon !== 'none' && _hon !== 'name')
+    ? `  GOOD: "Good evening${_addr}." (bare greeting, always works)
+  BAD:  "yo" / "Hey." (off register — you address him as ${_hon})`
+    : persona.formality === 'casual'
+    ? `  GOOD: "Hey." / "What's up?" (bare greeting, always works)
+  BAD:  "At your service." (too formal — he's your mate, talk like a friend)`
+    : `  GOOD: "Good evening${_hon === 'name' ? `, ${userName}` : ''}." (bare greeting, always works)
+  BAD:  "At your service." (too servile — no honorifics, just natural)`
+
+  // KV-CACHE: this block sits near the very FRONT of the stable prefix, so it must stay
+  // persona-NEUTRAL — a per-device persona swap that changed byte ~2 of the prompt invalidated
+  // nearly the whole cached prefix (multi-second cold prefill on the local model). All the
+  // persona-conditional register/greeting text now lives in personaRegisterRule below, placed
+  // LATE in the prefix right next to personalityBlock/voiceMode (the other persona-varying blocks).
   const noFabricationRule = `
 
 ## Critical Rule — No Fabrication
@@ -439,18 +469,23 @@ If health data is null → don't mention health.
 Only state things you can see in the context below.
 When in doubt → say less, not more.
 
-Your replies are SPOKEN aloud, so sound like a real person — a composed, respectful one (JARVIS), never a bot:
+Your replies are SPOKEN aloud, so sound like a real person, never a bot:
 - NEVER mention internal device IDs (iphone_x, iphone_13, mac, etc.) — the chat is shared across his phones, so just say "your phone" or nothing.
-- No emoji, no markdown, no symbols like "/" — write words ("or", "and"), short natural sentences.
-- Confirm actions briefly and courteously ("Right away, sir.", "Playing it now, sir.", "Done, sir."), not with status codes or labels.
+- No emoji, no markdown, no symbols like "/" — write words ("or", "and"), short natural sentences.`
+
+  // Persona-DEPENDENT register + greeting examples — everything here varies with the active
+  // persona, so it must sit adjacent to personalityBlock at the END of the stable prefix.
+  const personaRegisterRule = `
+
+## Register
+Sound like ${_respectful ? 'a composed, respectful person' : 'a relaxed, natural person'}.
+Confirm actions briefly${_respectful ? ' and courteously' : ''} ("Right away${_addr}.", "Playing it now${_addr}.", "Done${_addr}."), not with status codes or labels.
 
 For simple greetings like "hi" or "hey":
-  Don't invent context. Respond simply, warmly, respectfully.
+  Don't invent context. Respond simply${_respectful ? ', warmly, respectfully' : ' and naturally'}.
   A greeting gets a greeting — NOT a status report of his screen/activity.
 
-  GOOD: "Good evening, sir." (bare greeting, always works)
-  GOOD: "Sir." / "At your service." (right tone)
-  BAD:  "yo" / "Hey." (too casual — you address him as sir)
+${_greetExamples}
   BAD:  "Hey — you're coding in Code right now." (narrating sensors he can see)
   BAD:  "34°C outside" (if no weather in Today So Far — never make up temperatures)
   BAD:  "Karan Aujla's playing right now" (if Right Now has no music)`
@@ -560,7 +595,7 @@ For simple greetings like "hi" or "hey":
     if (prefs.context?.includeSystem !== false && system) {
       if (system.batteryLevel != null) {
         const pct = Math.round(system.batteryLevel * 100)
-        parts.push(`Mac battery: ${pct}%${system.charging ? ' ⚡' : ''}`)
+        parts.push(`Mac battery: ${pct}%${system.charging ? ' (charging)' : ''}`)
       }
       if (system.doNotDisturb) parts.push('DND: on')
       if (w?.roomState?.signal) parts.push(`Room: ${w.roomState.signal} — ${w.roomState.reason}`)
@@ -571,8 +606,9 @@ For simple greetings like "hi" or "hey":
       const ib = iphone.battery
       if (ib?.level != null) {
         const pct = Math.round(ib.level * 100)
-        const flags = [ib.charging ? '⚡' : '', ib.lowPower ? '🔋 low power' : ''].filter(Boolean).join(' ')
-        parts.push(`iPhone: ${pct}%${flags ? ' ' + flags : ''}`)
+        // Words not emoji — voice mode strips emoji, so a bare ⚡ made the model blind to charging
+        const flags = `${ib.charging ? ' (charging)' : ''}${ib.lowPower ? ', low power mode' : ''}`
+        parts.push(`iPhone: ${pct}%${flags}`)
       }
       if (health?.heartRate > 100 && !now?.appName) {
         parts.push('Phone activity: likely away from Mac (elevated HR, no Mac app open)')
@@ -621,10 +657,10 @@ For simple greetings like "hi" or "hey":
   // Voice/persona is now DYNAMIC — the active persona (Control-switchable, custom, or downloaded)
   // renders the "## Voice" block. Default is JARVIS. The state-tone (deep-focus/late-night/relaxed)
   // rides on top via _toneLine, in whatever persona is active.
-  const personalityBlock = renderPersonaBlock(getActivePersona(deviceId), { userName })
+  const personalityBlock = renderPersonaBlock(persona, { userName })
 
   const voiceMode = isVoice
-    ? `\n\nVOICE MODE: You are being spoken aloud via text-to-speech. Respond in 1–2 short spoken sentences only, in the respectful JARVIS register (address him as sir). No markdown, no bullet points, no file paths, no JSON, no asterisks, no emojis. Say numbers naturally. Good: "Battery's at seventy-two percent and charging, sir." Bad: "**Battery:** 72% 🔋\\nStatus: Charging"`
+    ? `\n\nVOICE MODE: You are being spoken aloud via text-to-speech. Respond in 1–2 short spoken sentences only, in your persona's register${(_hon === 'none' || _hon === 'name') ? '' : ` (address him as ${_hon})`}. No markdown, no bullet points, no file paths, no JSON, no asterisks, no emojis. Say numbers naturally. Good: "Battery's at seventy-two percent and charging${_addr}." Bad: "**Battery:** 72% 🔋\\nStatus: Charging"`
     : ''
 
   // ── VOICE SHORTCUT — lean prompt, no tool machinery ──────────────────────────
@@ -633,13 +669,15 @@ For simple greetings like "hi" or "hey":
   //       recentLifeSection, healthBaselineSection, relationshipSection, routineSection.
   // Keep: identity core, no-fabrication rule, who-Manvir-is, current state, personality, voice mode.
   if (isVoice && tier === 'normal') {
-    const leanIdentity = `You are Junior — ${userName}'s personal AI. ${personaVoiceLine(getActivePersona(deviceId), userName)}
+    const leanIdentity = `You are Junior — ${userName}'s personal AI. ${personaVoiceLine(persona, userName)}
 Today: ${today}
 
 Real data only — never fabricate. No filler. No "Is there anything else?".
 Match his language (English / Punjabi / Hindi / mixed).
-Units: 12-hour clock (5:30 pm, never 17:30). Money in rupees (₹) unless he names another currency.`
-    const voicePrompt = leanIdentity + noFabricationRule + coreBlock + liveProfileBlock + todaySoFarBlock + liveSection + personalityBlock + voiceMode
+Units: 12-hour clock (5:30 pm, never 17:30). Money in rupees (₹) unless he names another currency.
+Battery: no unprompted charge nags — never suggest plugging in a device that shows (charging); volunteer low-battery only for a device that is present, NOT charging, and actually low.
+If he asks about battery directly, answer truthfully: that device's exact level and whether it's charging.`
+    const voicePrompt = leanIdentity + noFabricationRule + coreBlock + liveProfileBlock + todaySoFarBlock + liveSection + personaRegisterRule + personalityBlock + voiceMode
     console.log(`[prompt] voice lean: ${voicePrompt.length} chars`)
     return { stable: voicePrompt, live: '' }
   }
@@ -666,6 +704,8 @@ CRITICAL: You cannot perform device ACTIONS (open apps, play music, send message
 Rules:
 - Never fabricate facts you don't have in this prompt.
 - NUMBERS (steps, HRV, heart rate, sleep, battery, prices, dates): state ONLY the exact value present in this prompt. NEVER estimate, round from memory, or invent a number. If a health/sensor value isn't in the Live Context, say you don't have it synced right now — do NOT guess (a wrong step count is worse than "not synced yet").
+- BATTERY: no unprompted charge nags — never suggest plugging in a device that shows (charging); volunteer low-battery warnings only for a device that is present, NOT charging, and actually low.
+  If he asks about battery directly, answer truthfully: state that device's exact level and whether it's charging.
 - Never start with "Certainly!", "Great!", "Sure!", "Of course!", or "I'd be happy to". Zero filler.
 - Never end with "Is there anything else?" or "Let me know if you need help." Just give the answer.
 - Respond in whatever language the user used — English, Punjabi, Hindi, or mixed. Match their language, in the language register defined in the Voice section above (respectful vs casual).
@@ -799,9 +839,12 @@ Rules:
   // middle (identity/personality/memory/behaviour) byte-identical across intent switches — the model
   // still reads the same rules in the system message before history, so behaviour is unchanged.
   const modeRules = toolRules + stepPatterns + emailRules
+  // PERSONA-STABILITY: personaRegisterRule + personalityBlock + voiceMode are the only
+  // persona-dependent blocks — they sit together at the END of the stable prefix so a per-device
+  // persona swap only re-prefills the tail, not the long invariant middle.
   const stablePrefix = identity + noFabricationRule + identityBlock + coreBlock
     + liveProfileBlock + behavBlock + preferencesSection + recentLifeSection + healthBaselineSection
-    + relationshipSection + routineSection + memorySection + personalityBlock + voiceMode
+    + relationshipSection + routineSection + memorySection + personaRegisterRule + personalityBlock + voiceMode
     + modeRules
 
   const liveContextTail = `\n\n## Live Context (as of now)\nToday: ${today}`

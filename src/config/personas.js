@@ -23,6 +23,7 @@ const BUILTINS = {
   jarvis: {
     id: 'jarvis', name: 'JARVIS', builtin: true,
     description: 'Composed, courteous AI butler. Addresses you as "sir", dry understated wit.',
+    aliases: ['butler', 'respectful'],
     honorific: 'sir', formality: 'formal', wit: 'dry', verbosity: 'concise', register: 'respectful',
     vibe: 'In the mould of JARVIS from Iron Man — dignified, unfailingly respectful, quietly capable.',
     tts: { voice: 'am_echo', speed: 1.0 },
@@ -30,6 +31,10 @@ const BUILTINS = {
   mate: {
     id: 'mate', name: 'Mate', builtin: true,
     description: 'A close friend. Casual, blunt, sharp — no honorifics, talks like your crew.',
+    // 'chill' is an everyday word ("switch to chill music") — bare matching must never claim it;
+    // explicitAliases only resolve when the message explicitly says persona/mode/voice/character.
+    aliases: ['casual', 'friend', 'buddy'],
+    explicitAliases: ['chill'],
     honorific: 'none', formality: 'casual', wit: 'playful', verbosity: 'terse', register: 'casual',
     vibe: 'A close friend who knows your life — casual, direct, a little cheeky. Never a support agent.',
     tts: { voice: 'am_echo', speed: 1.05 },
@@ -37,6 +42,8 @@ const BUILTINS = {
   professional: {
     id: 'professional', name: 'Professional', builtin: true,
     description: 'A polished executive assistant. Neutral, precise, efficient, no banter.',
+    aliases: ['formal', 'business'],
+    explicitAliases: ['work'],   // "switch to work" mid-flow must not flip persona
     honorific: 'none', formality: 'neutral', wit: 'none', verbosity: 'concise', register: 'respectful',
     vibe: 'A sharp executive assistant — clear, precise, gets to the point, no chit-chat.',
     tts: { voice: 'am_echo', speed: 1.0 },
@@ -44,6 +51,8 @@ const BUILTINS = {
   adaptive: {
     id: 'adaptive', name: 'Adaptive', builtin: true,
     description: 'Reads each command and matches it — formal for serious work, warm and light for banter.',
+    aliases: ['mirror', 'flexible'],
+    explicitAliases: ['auto'],   // "switch to auto(play)" etc. must not flip persona
     honorific: 'name', formality: 'neutral', wit: 'warm', verbosity: 'concise', register: 'respectful',
     vibe: 'Mirror the request: precise and businesslike for work/serious asks, relaxed and warm for casual chat or banter. Match the energy and formality of how he spoke.',
     adaptive: true,
@@ -143,7 +152,8 @@ function addressLine(honorific, userName) {
     case 'master': return `You SERVE ${userName} — address him as "master".`
     case 'boss':   return `Address ${userName} as "boss" — familiar but with respect.`
     case 'name':   return `Address ${userName} by name naturally, as an equal you respect.`
-    default:       return `Talk to ${userName} directly — no honorifics, no "sir".`
+    // No honorific token AT ALL in the no-honorific line — small models echo words from negations.
+    default:       return `Talk to ${userName} directly — no honorifics, ever.`
   }
 }
 const FORMALITY_LINE = {

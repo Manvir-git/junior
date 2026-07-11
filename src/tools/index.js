@@ -2,6 +2,25 @@ export const tools = [
   {
     type: 'function',
     function: {
+      name: 'tradebot',
+      description: "Get REAL trading data from the local tradebot engine — ALWAYS use this for portfolio, positions, P&L, momentum-tracker, or backtest questions; NEVER answer these from memory or compute the numbers yourself (they are deterministic and must come from here). Returns exact JSON to relay to the user.",
+      parameters: {
+        type: 'object',
+        properties: {
+          resource: {
+            type: 'string',
+            enum: ['status', 'positions', 'pnl', 'trades', 'backtests', 'deciding-test', 'paper-fund'],
+            description: 'status=live account cash/equity/P&L; positions=open holdings; pnl=realized+costs by day; trades=fills+rejections; backtests=saved backtest results; deciding-test=strategy-vs-index verdict; paper-fund=the live momentum-vs-Nifty paper tracker',
+          },
+          id: { type: 'number', description: 'A backtest id for full detail (use with resource="backtests")' },
+        },
+        required: ['resource'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'webSearch',
       description: 'Search the live web for current information — news, prices, products, trends, facts, anything you do not already know. Use this whenever the user asks to research, look up, find, check, or get the latest on something. Returns titles, URLs and snippets.',
       parameters: {
