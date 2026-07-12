@@ -82,24 +82,14 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
       try { return document.querySelector('button[aria-haspopup="dialog"] .text-sm, [data-cy="lang-select"] ')?.innerText || '' } catch { return '' }
     }).catch(() => '') || 'the language already selected in the editor'
 
-    // Claude writes the solution (subscription CLI — smart enough for hards; local 4B is not).
-    log('writing the solution (Claude)')
-    const { claudeCLI } = await import('../claudeCLI.js')
-    const r = await claudeCLI(
-      `Solve this LeetCode problem. Output ONLY the complete, submittable solution code — no markdown fences, no commentary.
+    const prompt = (extra = '') => `Solve this LeetCode problem. Output ONLY the complete, submittable solution code — no markdown fences, no commentary.
 Language: ${lang}
 Keep EXACTLY this signature/starter structure:
 ${starter || '(no starter visible — infer the standard one)'}
 
 Problem:
-${desc.slice(0, 6000)}`,
-      { model: 'claude-opus-4-8', timeout: 180000 })
-    let code = (r?.ok ? r.text : '').trim().replace(/^```[a-z0-9]*\s*/i, '').replace(/```\s*$/, '').trim()
-    if (!code || code.length < 20) { closeIn(); return { ok: false, status: 'no_solution', message: `Couldn't generate a solution for ${title}.` } }
-
-    // Set the editor directly via the Monaco API — reliable, instant, no keyboard simulation.
-    await page.evaluate((c) => { monaco.editor.getModels()[0].setValue(c) }, code)
-    log('code in editor — running test cases')
+${desc.slice(0, 6000)}${extra}`
+    const clean = (t) => String(t || '').trim().replace(/^```[a-z0-9]*\s*/i, '').replace(/```\s*$/, '').trim()
 
     const readVerdict = async (sel, tries, waitMs) => {
       for (let i = 0; i < tries; i++) {
@@ -109,26 +99,59 @@ ${desc.slice(0, 6000)}`,
       }
       return ''
     }
+    const runTests = async (code) => {
+      await page.evaluate((c) => { monaco.editor.getModels()[0].setValue(c) }, code)
+      await page.locator('button[data-e2e-locator="console-run-button"], button:has-text("Run")').first().click({ timeout: 8000 })
+      return readVerdict('[data-e2e-locator="console-result"]', 25, 1500)
+    }
 
-    await page.locator('button[data-e2e-locator="console-run-button"], button:has-text("Run")').first().click({ timeout: 8000 })
-    const runVerdict = await readVerdict('[data-e2e-locator="console-result"]', 25, 1500)
-    log(`run verdict: ${runVerdict || 'unclear'}`)
+    // GEMMA FIRST — local, free, ~10s. Escalate to Claude ONLY if gemma's tests fail (mediums/hards
+    // gemma can't crack). Most practice problems are easy → gemma solves them at zero cost.
+    const { callLLM } = await import('../callLLM.js')
+    const { MODELS } = await import('../../constants.js')
+    let runVerdict = '', usedModel = ''
+
+    log('solving with gemma (local)')
+    let gemmaRaw = await callLLM([{ role: 'user', content: prompt() }], null, MODELS.GEMMA, 0.2).catch(() => '')
+    let code = clean(typeof gemmaRaw === 'string' ? gemmaRaw : gemmaRaw?.content)
+    if (code && code.length >= 20) {
+      log('gemma solution in editor — running tests')
+      runVerdict = await runTests(code)
+      usedModel = 'gemma'
+      log(`gemma run verdict: ${runVerdict || 'unclear'}`)
+    }
+
+    // Escalate to Claude if gemma missing/failed.
+    if (!/accepted/i.test(runVerdict)) {
+      log(gemmaRaw ? 'gemma failed the tests — escalating to Claude' : 'gemma unavailable — using Claude')
+      const { claudeCLI } = await import('../claudeCLI.js')
+      const r = await claudeCLI(prompt(runVerdict ? `\n\n(A previous attempt got: "${runVerdict}". Fix it.)` : ''),
+        { model: 'claude-opus-4-8', timeout: 180000 })
+      const cCode = clean(r?.ok ? r.text : '')
+      if (!cCode || cCode.length < 20) { closeIn(); return { ok: false, status: 'no_solution', message: `Couldn't generate a working solution for ${title}${usedModel ? ' (gemma tried, Claude too)' : ''}.` } }
+      log('Claude solution in editor — running tests')
+      runVerdict = await runTests(cCode)
+      usedModel = usedModel ? 'gemma→claude' : 'claude'
+      log(`claude run verdict: ${runVerdict || 'unclear'}`)
+    }
+
     if (!/accepted/i.test(runVerdict)) {
       closeIn()
       return { ok: false, status: 'run_failed', title,
-        message: `${title}: wrote a solution but the test run says "${runVerdict || 'unclear'}". The window's open with my code in the editor — want me to retry with the error, or take it from here?` }
+        message: `${title}: tried a solution (${usedModel}) but the test run says "${runVerdict || 'unclear'}". The window's open with the code — want me to retry, or take it from here?` }
     }
 
-    if (!submit) { closeIn(); return { ok: true, status: 'ran', title, message: `${title}: test cases pass. Left it un-submitted (window's open).` } }
+    if (!submit) { closeIn(); return { ok: true, status: 'ran', title, message: `${title}: test cases pass (${usedModel}). Left it un-submitted (window's open).` } }
     log('tests green — submitting')
     await page.locator('button[data-e2e-locator="console-submit-button"], button:has-text("Submit")').first().click({ timeout: 8000 })
     const subVerdict = await readVerdict('[data-e2e-locator="submission-result"], span[class*="text-green"], span:has-text("Accepted")', 30, 2000)
     log(`submission: ${subVerdict || 'unclear'}`)
     closeIn()
+    const via = usedModel === 'gemma' ? ' (solved locally by gemma)' : usedModel === 'gemma→claude' ? ' (gemma tried, Claude finished)' : ' (Claude)'
     return {
       ok: /accepted/i.test(subVerdict), status: 'submitted', title,
       message: /accepted/i.test(subVerdict)
-        ? `✅ ${title} — Accepted and submitted.`
+        ? `✅ ${title} — Accepted and submitted${via}.`
         : `${title}: submitted, verdict "${subVerdict || 'unclear'}" — window's open if you want to look.`,
     }
   } catch (e) {
