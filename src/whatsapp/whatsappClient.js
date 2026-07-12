@@ -179,8 +179,69 @@ export async function searchMessages(query) {
   return client.searchMessages(query)
 }
 
+// Read a fresh one-time code that arrived over WhatsApp. Services like Uber send OTPs via WhatsApp
+// too (Uber literally says "a code by text or Whatsapp") — so this is one of Junior's senses for
+// finishing HIS login. Scans the most-recent chats' latest message for a code that landed within
+// maxAgeSec; `hint` (e.g. "uber") biases toward the matching sender. Fast: uses each chat's already
+// -loaded lastMessage, no per-chat history fetch.
+const _OTP_A = /(?:otp|code|verification|one[-\s]?time|passcode|pin|is)\D{0,12}(\d{4,8})\b/i
+const _OTP_B = /\b(\d{4,8})\D{0,20}(?:otp|code|verification|one[-\s]?time|passcode)/i
+// Services send OTPs as WhatsApp Business "authentication template" messages, where `.body` is often
+// EMPTY and the real text sits in _data. Pull text from every place it can live.
+function msgText(m) {
+  if (!m) return ''
+  const d = m._data || {}
+  return m.body || d.body || d.caption || m.caption
+    || d.hydratedTemplate?.hydratedContentText || d.hydratedContentText
+    || d.matchedText || d.description || d.title || ''
+}
+export async function getWhatsappOtp({ maxAgeSec = 240, hint = '' } = {}) {
+  const nowSec = Date.now() / 1000
+  const h = String(hint || '').toLowerCase()
+  let chats = []
+  try { chats = await client.getChats() } catch { return null }
+  // getChats() is NOT in recency order — sort by the actual last-message time, then scan the freshest
+  // inbound ones. A just-arrived OTP is always the newest message in its chat, so this catches it
+  // wherever WhatsApp filed the chat.
+  const recent = chats
+    .filter(c => c.lastMessage && !c.lastMessage.fromMe && (nowSec - (c.lastMessage.timestamp || 0) <= maxAgeSec))
+    .sort((a, b) => (b.lastMessage.timestamp || 0) - (a.lastMessage.timestamp || 0))
+    .slice(0, 25)
+  const hits = []
+  for (const chat of recent) {
+    let text = msgText(chat.lastMessage)
+    // Empty body on the freshest chats (business templates) → fetch the last few messages, which
+    // carry the decoded template text.
+    if (!text) { try { const ms = await chat.fetchMessages({ limit: 2 }); for (const m of ms.reverse()) { const t = msgText(m); if (t) { text = t; break } } } catch {} }
+    const mm = text.match(_OTP_A) || text.match(_OTP_B)
+    if (mm) hits.push({ code: mm[1], ts: chat.lastMessage.timestamp || 0, name: (chat.name || '').toLowerCase(), text: text.slice(0, 140) })
+  }
+  if (!hits.length) return null
+  hits.sort((a, b) => b.ts - a.ts)                                   // newest first
+  if (h) hits.sort((a, b) => (b.name.includes(h) ? 1 : 0) - (a.name.includes(h) ? 1 : 0))   // hinted sender wins
+  return { code: hits[0].code, source: 'whatsapp', text: hits[0].text }
+}
+
 export function getClient() {
   return client
+}
+
+// Debug: top chats + their last message (name, age, body preview) — to verify OTP reading.
+export async function getWhatsappChatsDebug(n = 15) {
+  const nowSec = Date.now() / 1000
+  let chats = []
+  try { chats = await client.getChats() } catch (e) { return { error: e.message } }
+  return {
+    total: chats.length,
+    top: chats
+      .filter(c => c.lastMessage)
+      .sort((a, b) => (b.lastMessage.timestamp || 0) - (a.lastMessage.timestamp || 0))
+      .slice(0, n)
+      .map(c => {
+        const m = c.lastMessage
+        return { name: c.name || c.id?._serialized || '', ageSec: Math.round(nowSec - (m.timestamp || 0)), fromMe: m?.fromMe ?? null, type: m?.type || '', body: (m?.body || '').slice(0, 60), text: msgText(m).slice(0, 80) }
+      }),
+  }
 }
 
 // ── Initialize ────────────────────────────────────────────────────────────────

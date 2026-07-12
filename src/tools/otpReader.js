@@ -22,6 +22,22 @@ const IMESSAGE_DB = path.join(os.homedir(), 'Library/Messages/chat.db')
 const CODE_NEAR_KEYWORD = /(?:otp|code|verification|one[-\s]?time|passcode|pin|is)\D{0,12}(\d{4,8})\b/i
 const KEYWORD_AFTER_CODE = /\b(\d{4,8})\D{0,20}(?:otp|code|verification|one[-\s]?time|passcode)/i
 
+// Email bodies are raw HTML — strip tags, decode the common entities, and remove the zero-width /
+// soft-hyphen padding senders (Uber especially) stuff into the preheader. Without this, the code
+// matcher grabbed "1999" out of `xmlns="http://www.w3.org/1999/xhtml"` — a false OTP. After
+// stripping, the real code sits right after "...verification code:" and matches cleanly.
+function htmlToText(s) {
+  if (!s) return ''
+  return String(s)
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&shy;|&zwnj;|&zwsp;|&nbsp;|&#8203;|&#847;|&#xad;/gi, '')
+    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/[­​‌‍͏⁠﻿]/g, '')   // soft hyphen + zero-width chars
+    .replace(/\s+/g, ' ').trim()
+}
+
 function extractCode(text, hint = '') {
   if (!text) return null
   // If a hint (e.g. "amazon") is given, prefer messages that mention it.
@@ -100,12 +116,14 @@ async function otpFromGmail(maxAgeSec, hint) {
       const hit = extractCode(`${mail.subject || ''} ${mail.snippet || ''}`, hint)
       if (hit) return { code: hit.code, source: 'gmail', text: (mail.subject || mail.snippet || '').slice(0, 120) }
     }
-    // 2) fetch the FULL body of the top few — GitHub/Overleaf put the code in the body, not subject
+    // 2) fetch the FULL body of the top few — GitHub/Overleaf/Uber put the code in the BODY, not the
+    // subject. Strip HTML first (raw email body is markup) so the matcher reads the visible text, not
+    // digits hiding in tag attributes.
     if (typeof email.fetchEmail === 'function') {
       for (const mail of mails.slice(0, 3)) {
         try {
           const full = await email.fetchEmail({ messageId: mail.id })
-          const hit = extractCode(`${full.subject || ''} ${full.body || full.snippet || ''}`, hint)
+          const hit = extractCode(`${full.subject || ''} ${htmlToText(full.body || full.snippet || '')}`, hint)
           if (hit) return { code: hit.code, source: 'gmail', text: (full.subject || '').slice(0, 120) }
         } catch { /* next */ }
       }
@@ -114,14 +132,33 @@ async function otpFromGmail(maxAgeSec, hint) {
   return null
 }
 
-// Poll for a fresh OTP: check SMS + Gmail, retrying for up to `waitSec` (codes take a
-// few seconds to arrive). hint (e.g. "amazon") biases toward the right message.
+// WhatsApp OTP (third sense). Uber & co. deliver codes over WhatsApp too ("a code by text or
+// Whatsapp"). Junior's WhatsApp client (its own process) exposes /otp; we just ask it. Kept behind a
+// short timeout so a slow/asleep client never stalls the login.
+async function otpFromWhatsapp(maxAgeSec, hint) {
+  try {
+    const url = `http://localhost:3850/otp?maxAge=${Math.max(60, maxAgeSec)}&hint=${encodeURIComponent(hint || '')}`
+    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 6000)
+    const r = await fetch(url, { signal: ctl.signal }).catch(() => null)
+    clearTimeout(t)
+    if (!r?.ok) return null
+    const j = await r.json().catch(() => ({}))
+    if (j?.code) return { code: String(j.code), source: 'whatsapp', text: j.text || '' }
+  } catch { /* WhatsApp process down or not connected — fall through */ }
+  return null
+}
+
+// Poll for a fresh OTP across ALL of Junior's senses — SMS/iMessage, Gmail, AND WhatsApp — retrying
+// for up to `waitSec` (codes take a few seconds to arrive). hint (e.g. "uber") biases toward the
+// right message. Whichever channel the code lands on, the login completes.
 export async function waitForOTP({ waitSec = 40, maxAgeSec = 180, hint = '' } = {}) {
   const h = String(hint || '').toLowerCase().split(/\s+/)[0] || ''
   const deadline = Date.now() + waitSec * 1000
   while (Date.now() < deadline) {
     const sms = otpFromMessages(maxAgeSec, h)
     if (sms) return sms
+    const wa = await otpFromWhatsapp(maxAgeSec, h)
+    if (wa) return wa
     const mail = await otpFromGmail(maxAgeSec, h)
     if (mail) return mail
     await new Promise(r => setTimeout(r, 3000))

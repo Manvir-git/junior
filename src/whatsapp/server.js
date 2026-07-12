@@ -11,6 +11,8 @@ import {
   getChatHistory,
   sendMessage,
   getClient,
+  getWhatsappOtp,
+  getWhatsappChatsDebug,
 } from './whatsappClient.js'
 
 import { initContactsResolver, resolveContactName } from './contactsResolver.js'
@@ -35,6 +37,27 @@ app.get('/status', (req, res) => {
     connectedAs,
     uptime: process.uptime(),
   })
+})
+
+// ── OTP over WhatsApp (Junior's third sense for hands-free login) ─────────────
+// Uber & many services send the login code via WhatsApp, not just SMS. otpReader polls this so a
+// login completes whichever channel the code lands on.
+app.get('/otp', async (req, res) => {
+  if (!isReady) return res.status(503).json({ error: 'not connected' })
+  try {
+    const maxAgeSec = parseInt(req.query.maxAge) || 240
+    const hint = req.query.hint || ''
+    const hit = await getWhatsappOtp({ maxAgeSec, hint })
+    res.json(hit || { code: null })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+app.get('/otp-debug', async (req, res) => {
+  if (!isReady) return res.status(503).json({ error: 'not connected' })
+  try { res.json(await getWhatsappChatsDebug(parseInt(req.query.n) || 15)) }
+  catch (e) { res.status(500).json({ error: e.message }) }
 })
 
 // ── Get chat history by chatId ───────────────────────────────────────────────
