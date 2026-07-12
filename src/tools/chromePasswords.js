@@ -183,6 +183,37 @@ export function findDomainSession(domain, sessionCookieName) {
   return null
 }
 
+// ── The GENERAL capability: reuse his logged-in Chrome session for ANY site ───────────────────
+// Returns a Playwright storageState object ({cookies:[...]}) built from his Chrome session for a
+// domain — the canonical Playwright way (docs: storageState covers cookie-based auth). Any rail
+// creates its context with { storageState } and is instantly logged in as him. Per-site session
+// cookie names live here so "signed in?" detection is reliable.
+const SESSION_COOKIE = {
+  'leetcode.com': 'LEETCODE_SESSION', 'github.com': 'user_session',
+  'reddit.com': 'reddit_session', 'stackoverflow.com': 'acct',
+  'youtube.com': 'SAPISID', 'x.com': 'auth_token', 'twitter.com': 'auth_token',
+}
+
+// Build storageState for a domain from whichever Chrome profile is signed in. Returns
+// { storageState, profileDir, hasSession } or null if no session cookie is found anywhere.
+export function chromeStorageStateFor(domain) {
+  const d = String(domain).replace(/^www\./, '')
+  const sessionName = SESSION_COOKIE[d] || null
+  const found = findDomainSession(d, sessionName)
+  if (!found) return null
+  const cookies = found.cookies
+    .filter(c => c.name && c.value != null)
+    .map(c => {
+      const host = String(c.domain || '').replace(/^\./, '')
+      const ck = { name: String(c.name), value: String(c.value), domain: c.domain, path: c.path || '/',
+        httpOnly: !!c.httpOnly, secure: !!c.secure, sameSite: 'Lax' }
+      ck.expires = (Number.isFinite(c.expires) && c.expires > 0 && c.expires < 2e10) ? Math.floor(c.expires) : -1
+      return ck
+    })
+  const hasSession = sessionName ? cookies.some(c => c.name === sessionName) : cookies.length > 0
+  return { storageState: { cookies, origins: [] }, profileDir: found.profileDir, hasSession }
+}
+
 // Structural self-check: proves the pipeline works WITHOUT surfacing any secret — reports only
 // whether a domain's password decrypted to a plausible length. Used by the setup verifier.
 export function chromeSelfTest(domain) {

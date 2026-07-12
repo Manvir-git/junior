@@ -16,43 +16,40 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
   const url = /^https?:/.test(problem) ? problem : `https://leetcode.com/problems/${slugify(problem)}/`
   const pw = await import('playwright')
 
-  // Chrome 136+ blocks driving his real profile (anti-cookie-theft). So: copy his LeetCode SESSION
-  // COOKIE out of Chrome (decrypted with the Safe Storage key) and inject it into Junior's OWN
-  // browser — he stays logged in, no re-login, no fighting Chrome's lockdown.
-  let cookies = []
+  // Chrome 136+ blocks driving his real profile (anti-cookie-theft, MACOS stays v10-encrypted). So
+  // build a Playwright storageState from his decrypted Chrome session and create Junior's OWN
+  // browser already authenticated as him — the canonical Playwright pattern, no re-login.
+  let sess = null
   try {
-    const { findDomainSession } = await import('../../tools/chromePasswords.js')
-    const found = findDomainSession('leetcode.com', 'LEETCODE_SESSION')
-    if (found) { cookies = found.cookies; log(`using your LeetCode session from Chrome profile "${found.profileDir}"`) }
-  } catch (e) { log(`cookie lookup failed: ${e.message}`) }
+    const { chromeStorageStateFor } = await import('../../tools/chromePasswords.js')
+    sess = chromeStorageStateFor('leetcode.com')
+    if (sess) log(`using your LeetCode session from Chrome profile "${sess.profileDir}" (${sess.storageState.cookies.length} cookies, session=${sess.hasSession})`)
+  } catch (e) { log(`session lookup failed: ${e.message}`) }
 
   fs.mkdirSync(PROFILE_DIR, { recursive: true })
   let ctx
   try {
-    ctx = await pw.chromium.launchPersistentContext(PROFILE_DIR, { headless: false, viewport: { width: 1440, height: 900 }, args: ['--disable-blink-features=AutomationControlled'] })
+    ctx = await pw.chromium.launchPersistentContext(PROFILE_DIR, {
+      headless: false, viewport: { width: 1440, height: 900 },
+      args: ['--disable-blink-features=AutomationControlled'],
+    })
   } catch (e) { return { ok: false, status: 'browser_busy', message: `Browser busy — try again in a minute. (${e.message.slice(0, 50)})` } }
   const closeIn = () => setTimeout(() => { try { ctx.close() } catch {} }, 60000)
   const page = ctx.pages()[0] || await ctx.newPage()
-  // Inject his LeetCode cookies so the session is live in Junior's browser. addCookies is
-  // all-or-nothing per call and rejects the whole batch on one bad field, so sanitize hard and
-  // add them one at a time — a single odd cookie can't sink the session cookie.
-  if (cookies.length) {
+  // Inject his session cookies (url form — CDP rejects the leading-dot domain form; add one at a
+  // time so one odd cookie can't sink the session cookie). Decrypt is now correct, so the session
+  // cookie comes through clean.
+  if (sess?.storageState?.cookies?.length) {
     let injected = 0
-    for (const c of cookies) {
-      if (!c.name || c.value == null) continue
+    for (const c of sess.storageState.cookies) {
       const host = String(c.domain || '').replace(/^\./, '')
-      if (!host) continue
-      // URL-based, NOT domain+path: CDP rejects the leading-dot domain form ('.leetcode.com'),
-      // which is exactly where LEETCODE_SESSION + cf_clearance live. url form is accepted for both.
-      const cookie = {
-        name: String(c.name), value: String(c.value),
-        url: `https://${host}${c.path && c.path !== '/' ? c.path : '/'}`,
-        secure: !!c.secure, httpOnly: !!c.httpOnly, sameSite: 'Lax',
-      }
-      if (Number.isFinite(c.expires) && c.expires > 0 && c.expires < 2e10) cookie.expires = Math.floor(c.expires)
-      try { await ctx.addCookies([cookie]); injected++ } catch (e) { log(`skip ${c.name}: ${e.message.slice(0, 40)}`) }
+      if (!c.name || c.value == null || !host) continue
+      const cookie = { name: c.name, value: c.value, url: `https://${host}${c.path && c.path !== '/' ? c.path : '/'}`,
+        secure: c.secure, httpOnly: c.httpOnly, sameSite: 'Lax' }
+      if (c.expires > 0) cookie.expires = c.expires
+      try { await ctx.addCookies([cookie]); injected++ } catch {}
     }
-    log(`injected ${injected}/${cookies.length} cookies`)
+    log(`injected ${injected}/${sess.storageState.cookies.length} cookies`)
   }
   try {
     log(`opening ${url}`)
