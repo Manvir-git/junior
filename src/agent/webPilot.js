@@ -269,6 +269,17 @@ async function enumerate(page) {
           if (words.length >= 3 && /[a-z]/i.test(words)) label = words.slice(0, 60)
         }
       }
+      // Unlabeled FIELDS were "(text field)" — useless for picking WHICH input to fill on real
+      // forms. Resolve the associated <label for>, wrapping label, nearest preceding text, or
+      // the name/autocomplete attribute.
+      if (isField && !label) {
+        try {
+          if (el.id) { const lf = document.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (lf && lf.innerText) label = lf.innerText.trim().replace(/\s+/g, ' ').slice(0, 60) }
+          if (!label) { const wrap = el.closest('label'); if (wrap && wrap.innerText) label = wrap.innerText.trim().replace(/\s+/g, ' ').slice(0, 60) }
+          if (!label) { const prev = el.previousElementSibling; if (prev && prev.innerText && prev.innerText.trim().length > 1 && prev.innerText.length < 50) label = prev.innerText.trim().replace(/\s+/g, ' ').slice(0, 60) }
+          if (!label) label = (el.getAttribute('name') || el.getAttribute('autocomplete') || '').replace(/[-_]+/g, ' ').trim().slice(0, 60)
+        } catch {}
+      }
       if (!label && !isField) continue
       const s = sel(el)
       if (seen.has(s)) continue
