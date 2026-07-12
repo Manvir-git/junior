@@ -33,9 +33,41 @@ export async function runSelfHeal({ notify = deliver, force = false } = {}) {
   // 2. Active tool probe (catches dead/empty/auth failures passive scanning misses).
   const probe = await probeTools()
 
+  // 2.5 BEHAVIOR checks — the layer liveness can't see: "ran fine but said nothing all day",
+  // "repeated itself", "memory stopped moving", "same exception 20× in a log". Findings are
+  // (a) told to Manvir honestly and (b) criticals escalated to Claude fix-mode — behavior bugs
+  // self-heal through the same budgeted, git-backed path as pipeline failures.
+  let behavior = []
+  try {
+    const { runBehaviorChecks } = await import('./behaviorMonitor.js')
+    behavior = runBehaviorChecks()
+  } catch (e) { console.warn('[selfheal] behavior checks error:', e.message) }
+
   // 3. Notify the user ONLY about what they must act on — and only once per cooldown.
   const state = loadState(); const now = Date.now()
   const fresh = (k) => { const t = state[k]; return !t || (now - t) > NAG_COOLDOWN_H * 3600e3 }
+
+  for (const issue of behavior.filter(i => fresh(`behavior:${i.key}`))) {
+    state[`behavior:${issue.key}`] = now
+    console.log(`[selfheal] behavior issue [${issue.severity}] ${issue.key}: ${issue.summary}`)
+    await notify(
+      `Found a problem with my own behavior: ${issue.summary}. ` +
+      (issue.severity === 'critical' ? `I'm getting it fixed and will confirm.` : `Keeping an eye on it — say "heal yourself" to force a fix now.`),
+      { topic: 'system health', title: 'Junior · self-check' }
+    ).catch(() => {})
+    if (issue.severity === 'critical') {
+      try {
+        const { escalateToClaude } = await import('./repairAgent.js')
+        const r = await escalateToClaude(`Behavior monitor: ${issue.summary}`, issue.detail, force)
+        if (r.ok) {
+          await notify(`Fixed it — ${issue.key.split(':')[0]} resolved (${r.filesChanged?.length || 0} file(s) changed, backup ${r.backup}).`,
+            { topic: 'system health', title: 'Junior · self-heal' }).catch(() => {})
+        } else if (!r.budgetSkipped) {
+          console.warn(`[selfheal] behavior escalation failed: ${r.reason}`)
+        }
+      } catch (e) { console.warn('[selfheal] behavior escalation error:', e.message) }
+    }
+  }
 
   const authNeeds   = probe.needsAuth.filter(r => fresh(`auth:${r.name}`))
   const brokenNeeds = probe.broken.filter(r => fresh(`broken:${r.name}`))
@@ -58,6 +90,6 @@ export async function runSelfHeal({ notify = deliver, force = false } = {}) {
   saveState(state)
 
   const okCount = probe.results.filter(r => r.ok).length
-  console.log(`[selfheal] tools ${okCount}/${probe.results.length} ok | auth-needs=${probe.needsAuth.length} broken=${probe.broken.length} | pipelines healed=${repair.repaired.length} escalated=${repair.escalated.length}`)
-  return { probe, stale, repair, healthy: probe.allOk && stale.length === 0 }
+  console.log(`[selfheal] tools ${okCount}/${probe.results.length} ok | auth-needs=${probe.needsAuth.length} broken=${probe.broken.length} | pipelines healed=${repair.repaired.length} escalated=${repair.escalated.length} | behavior issues=${behavior.length}`)
+  return { probe, stale, repair, behavior, healthy: probe.allOk && stale.length === 0 && behavior.length === 0 }
 }

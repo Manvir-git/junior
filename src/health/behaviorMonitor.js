@@ -1,0 +1,204 @@
+// Behavior monitor — the layer the self-healer was missing.
+//
+// Everything else in src/health/ measures LIVENESS: is the process online, is the file fresh,
+// did the tool's last call succeed. That catches crashes — it is structurally blind to the
+// failure class Manvir actually hit in July 2026: the system runs perfectly and ACTS wrong.
+// Proactive gates silently eating every message for days, the same news delivered every
+// morning, the memory ledger frozen while its pipeline shows green — all invisible to
+// liveness checks, because nothing died.
+//
+// This module measures OUTCOMES — what Manvir experiences:
+//   1. proactive-silence     Junior said nothing for a whole day (gates ate it / no candidates)
+//   2. repeat-escape         near-identical messages delivered on multiple days (dedup leak)
+//   3. category-starvation   one category owns every delivery while others are all held
+//   4. memory-frozen         memory changelog stopped moving while source data is fresh
+//   5. error-bursts          a repeated new exception signature in ANY pm2 process log
+//
+// Data source for 1–3: ~/.junior/delivery_outcomes.jsonl, written by deliver() on EVERY verdict.
+// All checks are deterministic (no LLM, no latency). runSelfHeal() runs this every 45 min and
+// escalates findings to the Claude repair agent — behavior bugs become fixable, not just crashes.
+
+import { readFileSync, writeFileSync, statSync, readdirSync, openSync, readSync, closeSync } from 'fs'
+import { join } from 'path'
+import { homedir } from 'os'
+import { JUNIOR_DIR, FILES } from '../constants.js'
+import { categoryOf, factsOf, wordOverlap } from '../recommendations/proactiveDedup.js'
+
+const OUTCOMES = join(JUNIOR_DIR, 'delivery_outcomes.jsonl')
+const STATE    = join(JUNIOR_DIR, 'behavior_monitor_state.json')
+const PM2_LOGS = join(homedir(), '.pm2', 'logs')
+const H = 3_600_000
+
+function loadState() { try { return JSON.parse(readFileSync(STATE, 'utf8')) } catch { return { logOffsets: {} } } }
+function saveState(s) { try { writeFileSync(STATE, JSON.stringify(s)) } catch {} }
+
+function readOutcomes(sinceMs) {
+  try {
+    const cutoff = Date.now() - sinceMs
+    return readFileSync(OUTCOMES, 'utf8').trim().split('\n').map(l => { try { return JSON.parse(l) } catch { return null } })
+      .filter(o => o && new Date(o.ts).getTime() > cutoff)
+  } catch { return [] }
+}
+
+const ageH = (file) => { try { return (Date.now() - statSync(file).mtimeMs) / H } catch { return Infinity } }
+
+// ── 1. Proactive silence ──────────────────────────────────────────────────────
+// Zero non-transactional deliveries in 24h is a symptom either way: gates holding everything
+// (a threshold/logic bug — say WHICH gate, the histogram is the diagnosis) or no candidates at
+// all (the generating pipelines went quiet). Waking-hours nuance is ignored on purpose: 24h
+// spans a full day, so "he slept" can't explain it.
+function checkProactiveSilence() {
+  const day = readOutcomes(24 * H)
+  if (!day.length) {
+    const a = ageH(OUTCOMES)
+    if (!Number.isFinite(a)) return null           // ledger never written — sensor just installed
+    if (a < 26) return null                        // recently active, window merely empty — not silence
+    return { key: 'proactive-silence', severity: 'critical',
+      summary: 'no deliver() activity recorded in 24h — proactive pipelines may not be running at all',
+      detail: `delivery_outcomes.jsonl has no entries in the last 24h (file age ${Math.round(a)}h).` }
+  }
+  const sent = day.filter(o => o.outcome === 'sent')
+  if (sent.length) return null
+  const held = day.filter(o => o.outcome === 'held')
+  if (!held.length) return null                    // only transactional traffic — nothing proactive tried; pipeline-quiet is check-worthy only with more history
+  const hist = {}
+  for (const o of held) { const r = String(o.reason || 'unknown').split(':')[0].trim(); hist[r] = (hist[r] || 0) + 1 }
+  const top = Object.entries(hist).sort((a, b) => b[1] - a[1]).map(([r, n]) => `${r}×${n}`).join(', ')
+  return { key: 'proactive-silence', severity: 'critical',
+    summary: `proactive pipelines produced ${held.length} messages in 24h but the gates held ALL of them (${top})`,
+    detail: `Hold-reason histogram (24h): ${top}. Samples:\n` + held.slice(-5).map(o => `  [${o.reason}] ${o.text}`).join('\n') }
+}
+
+// ── 2. Repeat escape ──────────────────────────────────────────────────────────
+// The dedup gates exist so nothing repeats — so two DELIVERED messages on different days with
+// near-identical significant words means the gate leaked (the exact bug of July 2026: 1h window).
+function checkRepeatEscape() {
+  const sent = readOutcomes(72 * H).filter(o => o.outcome === 'sent')
+  for (let i = 0; i < sent.length; i++) {
+    for (let j = i + 1; j < sent.length; j++) {
+      const dayA = sent[i].ts.slice(0, 10), dayB = sent[j].ts.slice(0, 10)
+      if (dayA === dayB) continue                 // same-day near-dupes are the dedup module's own job
+      const a = factsOf(sent[i].text), b = factsOf(sent[j].text)
+      if (a.words.length >= 4 && b.words.length >= 4 && wordOverlap(a.words, b.words) >= 0.75) {
+        return { key: 'repeat-escape', severity: 'warn',
+          summary: 'near-identical proactive messages delivered on different days — dedup gate is leaking',
+          detail: `  ${sent[i].ts} [${sent[i].topic}] ${sent[i].text}\n  ${sent[j].ts} [${sent[j].topic}] ${sent[j].text}` }
+      }
+    }
+  }
+  return null
+}
+
+// ── 3. Category starvation ────────────────────────────────────────────────────
+// Healthy proactivity is VARIED (Manvir: "I want all kinds — news, prices, whatever"). If one
+// category gets every send for 3 days while others keep being generated-and-held, the variety
+// gates (caps / value bar / mutes) are strangling everything but one lane.
+function checkCategoryStarvation() {
+  const window = readOutcomes(72 * H).filter(o => o.outcome !== 'sent-txn')
+  const sent = window.filter(o => o.outcome === 'sent')
+  if (sent.length < 6) return null                 // too little traffic to call it a pattern
+  const cat = (o) => categoryOf(o.topic || '', o.text || '')
+  const sentCats = new Set(sent.map(cat))
+  const heldCats = new Set(window.filter(o => o.outcome === 'held').map(cat))
+  const starved = [...heldCats].filter(c => !sentCats.has(c))
+  if (sentCats.size <= 1 && starved.length >= 2) {
+    return { key: 'category-starvation', severity: 'warn',
+      summary: `3 days: every delivered message is "${[...sentCats][0]}" while ${starved.join(', ')} were generated but ALL held`,
+      detail: `Sent categories: ${[...sentCats].join(', ')} (${sent.length} messages). Categories generated but never delivered: ${starved.join(', ')}.` }
+  }
+  return null
+}
+
+// ── 4. Memory frozen ──────────────────────────────────────────────────────────
+// The changelog only advances when the memory browser endpoint diffs a load — so only judge it
+// when the endpoint HAS been called recently (snapshot mtime) AND source data demonstrably moved
+// (watching/music files fresh). Then an empty 48h changelog means synthesis or the diff broke.
+function checkMemoryFrozen() {
+  const snap = join(JUNIOR_DIR, 'memory_browser_snapshot.json')
+  const log  = join(JUNIOR_DIR, 'memory_changelog.jsonl')
+  if (ageH(snap) > 48) return null                 // app's memory tab not opened — can't judge
+  const sourcesFresh = ageH(FILES.WATCH_HISTORY) < 24 || ageH(join(JUNIOR_DIR, 'nowplaying_events.jsonl')) < 24
+  if (!sourcesFresh) return null                   // nothing happened → nothing SHOULD change
+  let lastEntry = 0
+  try {
+    const lines = readFileSync(log, 'utf8').trim().split('\n')
+    lastEntry = new Date(JSON.parse(lines[lines.length - 1]).ts).getTime()
+  } catch { lastEntry = 0 }
+  // Never-written changelog ≠ frozen if the ledger system itself is young: anchor on the
+  // snapshot's BIRTH (when memory diffing first existed), else day-one false-alarms.
+  if (!lastEntry) { try { lastEntry = statSync(snap).birthtimeMs || 0 } catch {} }
+  if (Date.now() - lastEntry > 48 * H) {
+    return { key: 'memory-frozen', severity: 'warn',
+      summary: 'memory changelog has recorded no learning in 48h while watching/music data kept flowing',
+      detail: `memory_changelog.jsonl last entry: ${lastEntry ? new Date(lastEntry).toISOString() : 'never'}; snapshot age ${Math.round(ageH(snap))}h; watch_history age ${Math.round(ageH(FILES.WATCH_HISTORY))}h.` }
+  }
+  return null
+}
+
+// ── 5. Error bursts ───────────────────────────────────────────────────────────
+// "Any kind of error — Junior should heal itself." Errors that don't kill the process just
+// accumulate in pm2 logs where nobody looks. Scan only the NEW bytes of every *-error.log since
+// the last run (offsets persisted), normalize stack lines into signatures (strip digits/paths/hex
+// so the same bug at different values groups), and flag any signature repeating ≥5 times.
+const SIG_LINE = /(Error|Exception|ECONN|ETIMEDOUT|ENOENT|EPIPE|Unhandled|Cannot read|is not a function|is not defined)/
+function signatureOf(line) {
+  return line.replace(/\/[^\s:]+/g, '<path>').replace(/0x[0-9a-f]+/gi, '<hex>').replace(/\d+/g, '<n>')
+    .replace(/\s+/g, ' ').trim().slice(0, 160)
+}
+function checkErrorBursts(state) {
+  const issues = []
+  let files = []
+  try { files = readdirSync(PM2_LOGS).filter(f => f.endsWith('-error.log')) } catch { return issues }
+  for (const f of files) {
+    const p = join(PM2_LOGS, f)
+    let size = 0
+    try { size = statSync(p).size } catch { continue }
+    let offset = state.logOffsets[f] ?? size       // first ever run: start from NOW, don't dredge history
+    if (offset > size) offset = 0                  // log rotated/truncated
+    const newBytes = size - offset
+    state.logOffsets[f] = size
+    if (newBytes <= 0) continue
+    let chunk = ''
+    try {
+      const start = Math.max(offset, size - 512 * 1024)   // new window only, capped at 512KB
+      const buf = Buffer.alloc(size - start)
+      const fd = openSync(p, 'r')
+      readSync(fd, buf, 0, buf.length, start)
+      closeSync(fd)
+      chunk = buf.toString('utf8')
+    } catch { continue }
+    const counts = {}
+    for (const line of chunk.split('\n')) {
+      if (!SIG_LINE.test(line) || /DeprecationWarning|ExperimentalWarning/.test(line)) continue
+      const sig = signatureOf(line)
+      counts[sig] = (counts[sig] || 0) + 1
+    }
+    for (const [sig, n] of Object.entries(counts)) {
+      if (n >= 5) issues.push({ key: `error-burst:${f}:${sig.slice(0, 40)}`, severity: 'critical',
+        summary: `${f.replace('-error.log', '')} logged the same error ${n}× since last check: ${sig.slice(0, 90)}`,
+        detail: `Process: ${f.replace('-error.log', '')}\nSignature (${n}×): ${sig}\nLog: ${p}` })
+    }
+  }
+  return issues
+}
+
+// ── Main ─────────────────────────────────────────────────────────────────────
+export function runBehaviorChecks() {
+  const state = loadState()
+  if (!state.logOffsets) state.logOffsets = {}
+  const issues = []
+  for (const check of [checkProactiveSilence, checkRepeatEscape, checkCategoryStarvation, checkMemoryFrozen]) {
+    try { const r = check(); if (r) issues.push(r) } catch (e) { console.warn(`[behavior] ${check.name} error:`, e.message) }
+  }
+  try { issues.push(...checkErrorBursts(state)) } catch (e) { console.warn('[behavior] checkErrorBursts error:', e.message) }
+  saveState(state)
+  return issues
+}
+
+// CLI: node src/health/behaviorMonitor.js
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const issues = runBehaviorChecks()
+  if (!issues.length) console.log('✅ behavior: all clear (proactive flow, variety, memory motion, error logs)')
+  for (const i of issues) console.log(`${i.severity === 'critical' ? '❌' : '⚠️'} [${i.key}] ${i.summary}\n${i.detail}\n`)
+  process.exit(issues.some(i => i.severity === 'critical') ? 1 : 0)
+}

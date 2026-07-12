@@ -72,7 +72,8 @@ export function factsOf(text) {
 }
 
 // Overlap of significant words between two fact sets (0..1 vs the smaller set).
-function wordOverlap(a, b) {
+// Exported: behaviorMonitor.js reuses it to detect repeats that ESCAPED these gates.
+export function wordOverlap(a, b) {
   const A = new Set(a), B = new Set(b)
   if (!A.size || !B.size) return 0
   let hit = 0

@@ -168,7 +168,9 @@ function verifyOrRevert(backupHash) {
   } catch (e) { return { ok: true, changed: [] } }   // verification itself failing must not revert good work
 }
 
-async function escalateToClaude(issue, context, force = false) {
+// Exported: selfHeal.js escalates BEHAVIOR findings (silent proactivity, dedup leaks, error
+// bursts) through this same fix-mode path — git backup, syntax verify, auto-revert, budget caps.
+export async function escalateToClaude(issue, context, force = false) {
   if (!existsSync(CLAUDE_BIN)) {
     log({ layer: 2, issue, result: 'claude_unavailable' })
     return { ok: false, reason: 'claude binary not found' }

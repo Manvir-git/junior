@@ -23,6 +23,22 @@ function bumpWellbeingToday() {
   try { fs.writeFileSync(WB_FILE, JSON.stringify({ date: today, count: wellbeingCountToday() + 1 })) } catch {}
 }
 
+// Outcome ledger — the sensor for src/health/behaviorMonitor.js. Liveness checks (process up,
+// file fresh) can't see "ran fine but said nothing for a day" or "said the same thing daily";
+// recording every deliver() verdict (sent, or held + which gate ate it) makes those failure
+// modes measurable, so the self-healer can detect BEHAVIOR bugs, not just dead processes.
+const OUTCOMES_FILE = join(homedir(), '.junior', 'delivery_outcomes.jsonl')
+function logOutcome(outcome, topic, text, reason = null) {
+  try {
+    fs.appendFileSync(OUTCOMES_FILE, JSON.stringify({ ts: new Date().toISOString(), outcome, topic, reason, text: String(text).slice(0, 120) }) + '\n')
+    // Occasional trim so the ledger never grows unbounded (~1MB → keep the recent tail).
+    if (Math.random() < 0.02 && fs.statSync(OUTCOMES_FILE).size > 1024 * 1024) {
+      const tail = fs.readFileSync(OUTCOMES_FILE, 'utf8').trim().split('\n').slice(-3000)
+      fs.writeFileSync(OUTCOMES_FILE, tail.join('\n') + '\n')
+    }
+  } catch {}
+}
+
 async function notifyApp(text, topic, title) {
   try {
     await fetch(`${DASHBOARD_URL}/api/notify`, {
@@ -65,12 +81,12 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
   if (!isTxn) {
     try {
       const { isDuplicateDelivery, deliveryFatigue, alreadyToldInChat, recordDelivery } = await import('../recommendations/proactiveDedup.js')
-      if (await isDuplicateDelivery(clean)) { console.log(`[deliver] suppressed duplicate: "${clean.slice(0, 50)}…"`); return 'duplicate' }
+      if (await isDuplicateDelivery(clean)) { console.log(`[deliver] suppressed duplicate: "${clean.slice(0, 50)}…"`); logOutcome('held', topic, clean, 'duplicate'); return 'duplicate' }
       const fatigued = deliveryFatigue(topic, clean)
-      if (fatigued) { console.log(`[deliver] fatigue gate: ${fatigued} — "${clean.slice(0, 50)}…"`); return 'fatigued' }
+      if (fatigued) { console.log(`[deliver] fatigue gate: ${fatigued} — "${clean.slice(0, 50)}…"`); logOutcome('held', topic, clean, `fatigue: ${fatigued}`); return 'fatigued' }
       // He just discussed this in chat → proactively repeating it minutes later is noise.
       const chatHit = alreadyToldInChat(clean)
-      if (chatHit) { console.log(`[deliver] held — ${chatHit}: "${clean.slice(0, 50)}…"`); return 'said-in-chat' }
+      if (chatHit) { console.log(`[deliver] held — ${chatHit}: "${clean.slice(0, 50)}…"`); logOutcome('held', topic, clean, 'said-in-chat'); return 'said-in-chat' }
       await recordDelivery(clean, topic)
     } catch {}
   }
@@ -89,21 +105,24 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
     try {
       const { passesValueBar, themeOf } = await import('../recommendations/proactiveScore.js')
       // 1) Value bar — no bare observations / "take a break" nags, from ANY source.
-      if (!passesValueBar(clean)) { console.log(`[deliver] value-bar dropped: "${clean.slice(0, 55)}…"`); return 'low-value' }
+      if (!passesValueBar(clean)) { console.log(`[deliver] value-bar dropped: "${clean.slice(0, 55)}…"`); logOutcome('held', topic, clean, 'value-bar'); return 'low-value' }
       // 2) Wellbeing: Manvir is DONE with HRV/recovery nagging — especially the catastrophizing kind
       //    ("hard stop", "sabotaging", "recovery debt", "system overload", "pushing through"), even when
       //    it's wrapped around an owed-reply offer. Those are DROPPED outright. A rare, genuinely gentle
       //    health note (no catastrophizing) is allowed at most ONCE a day. This is enforced at the one
       //    chokepoint so no pipeline or gemma rewording can get a nag through.
       if (themeOf(clean) === 'wellbeing') {
-        try { const { getControl } = await import('../config/controls.js'); if (!getControl('proactive.wellbeing')) { console.log('[deliver] wellbeing OFF by control — dropped'); return 'wellbeing-off' } } catch {}
+        try { const { getControl } = await import('../config/controls.js'); if (!getControl('proactive.wellbeing')) { console.log('[deliver] wellbeing OFF by control — dropped'); logOutcome('held', topic, clean, 'wellbeing-off'); return 'wellbeing-off' } } catch {}
         const CATASTROPHIZE = /\b(hard stop|sabotag|recovery debt|system overload|pushing through|burn ?out|running on|fumes|screaming|critical|dangerous|serious setback|hrv (is |this )?low|low hrv|reserves|shut ?down|crash)\b/i
-        if (CATASTROPHIZE.test(clean)) { console.log(`[deliver] wellbeing nag DROPPED (catastrophizing HRV/recovery): "${clean.slice(0, 55)}…"`); return 'wellbeing-nag' }
-        if (wellbeingCountToday() >= 1) { console.log(`[deliver] wellbeing cap — already surfaced once today, dropping`); return 'wellbeing-capped' }
+        if (CATASTROPHIZE.test(clean)) { console.log(`[deliver] wellbeing nag DROPPED (catastrophizing HRV/recovery): "${clean.slice(0, 55)}…"`); logOutcome('held', topic, clean, 'wellbeing-nag'); return 'wellbeing-nag' }
+        if (wellbeingCountToday() >= 1) { console.log(`[deliver] wellbeing cap — already surfaced once today, dropping`); logOutcome('held', topic, clean, 'wellbeing-capped'); return 'wellbeing-capped' }
         bumpWellbeingToday()
       }
     } catch {}
   }
+
+  // All gates passed → this WILL reach Manvir by some route below. Record the send.
+  logOutcome(isTxn ? 'sent-txn' : 'sent', topic, clean)
 
   // Record to the app chat feed → shows in the feed AND syncChatContext() injects it into the
   // conversation as a "[Junior said proactively]" turn, so follow-ups have context. Previously only
