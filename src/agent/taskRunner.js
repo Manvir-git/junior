@@ -392,6 +392,33 @@ function buildPurchaseVerdict(cardOut, { saleSoon = false } = {}) {
   return lines.join(' ')
 }
 
+// The intelligence layer on top of ANY purchase result (fast product path OR the generic DAG
+// fallback — both must carry it, or a fallback run silently loses the personal angle + watch):
+//   • the JUNIOR ANGLE — what this does for HIM personally + how it plugs into Junior + skip-if
+//   • deterministic sale-calendar timing + the auto price-watch ("auto-create, tell me it did")
+async function purchaseEnrichment(goal, topCard, answers, selfContext, onProgress = () => {}) {
+  let angle = '', watchLine = '', saleSoon = false
+  try {
+    onProgress('personal_fit', {})
+    const raw = await callGemma(
+      `Junior is Manvir's personal AI assistant (voice on phone + Mac, tracks his health/activity/music, sends him proactive help).
+What Junior knows about Manvir:\n${selfContext || '(little)'}
+${answers ? `His answers about this purchase: ${answers}\n` : ''}Purchase being researched: "${goal}" — recommended: ${topCard.title}${topCard.price ? ` (${topCard.price})` : ''}.
+Write 2-3 SHORT sentences, direct address ("For you…"): (1) what this specifically gives HIM given his actual life/devices/patterns, (2) how it could plug into Junior itself, (3) one honest "skip it if…" condition. No marketing fluff, no generic benefits.`,
+      { temperature: 0.4 })
+    angle = String(raw || '').trim().split('\n').filter(Boolean).join(' ').slice(0, 420)
+  } catch {}
+  try {
+    const { addWatch, saleTimingLine, nextSaleWindow } = await import('../intelligence/priceWatch.js')
+    const priceNum = parseInt(String(topCard.price || '').replace(/[^\d]/g, ''), 10) || null
+    const w = addWatch({ product: topCard.title || goal, price: priceNum, url: topCard.url || null })
+    const win = nextSaleWindow()
+    saleSoon = !!win && !win.active && win.daysAway <= 21   // calendar answers buy-vs-wait
+    watchLine = [saleTimingLine(), w ? `I'm watching the price — I'll ping you when it drops or a sale window opens (say "stop watching" to drop it).` : ''].filter(Boolean).join(' ')
+  } catch {}
+  return { angle, watchLine, saleSoon }
+}
+
 // Did product research come back with NON-products (magazines, guides, listicles)? Happens on
 // generic category queries ("mountain bike") where DDG surfaces editorial content. The engine
 // admits it in its own words — catch that and retry with a sharper commerce query.
@@ -521,37 +548,12 @@ export async function runTask(goal, { id: providedId, context = '', answers = ''
       if (retry?.cards?.length && !looksLikeJunkResearch(retry)) cardOut = retry
     }
     if (cardOut && cardOut.cards.length) {
-      // The JUNIOR ANGLE — what this product does for HIM personally, and how it plugs into
-      // Junior itself (a watch = wrist interface + closes the health-sensor gap). This is the
-      // part a generic web search can never produce.
-      let angle = ''
-      try {
-        onProgress('personal_fit', {})
-        const top = cardOut.cards[0]
-        const raw = await callGemma(
-          `Junior is Manvir's personal AI assistant (voice on phone + Mac, tracks his health/activity/music, sends him proactive help).
-What Junior knows about Manvir:\n${selfContext || '(little)'}
-${answers ? `His answers about this purchase: ${answers}\n` : ''}Purchase being researched: "${goal}" — recommended: ${top.title}${top.price ? ` (${top.price})` : ''}.
-Write 2-3 SHORT sentences, direct address ("For you…"): (1) what this specifically gives HIM given his actual life/devices/patterns, (2) how it could plug into Junior itself, (3) one honest "skip it if…" condition. No marketing fluff, no generic benefits.`,
-          { temperature: 0.4 })
-        angle = String(raw || '').trim().split('\n').filter(Boolean).join(' ').slice(0, 420)
-      } catch {}
-      // Deterministic timing advice + auto price-watch ("auto-create, tell me it did").
-      let watchLine = '', saleSoon = false
-      try {
-        const { addWatch, saleTimingLine, nextSaleWindow } = await import('../intelligence/priceWatch.js')
-        const top = cardOut.cards[0]
-        const priceNum = parseInt(String(top.price || '').replace(/[^\d]/g, ''), 10) || null
-        const w = addWatch({ product: top.title || goal, price: priceNum, url: top.url || null })
-        const win = nextSaleWindow()
-        saleSoon = !!win && !win.active && win.daysAway <= 21   // calendar answers buy-vs-wait
-        watchLine = [saleTimingLine(), w ? `I'm watching the price — I'll ping you when it drops or a sale window opens (say "stop watching" to drop it).` : ''].filter(Boolean).join(' ')
-      } catch {}
+      const enrich = await purchaseEnrichment(goal, cardOut.cards[0], answers, selfContext, onProgress)
       task.cards = cardOut.cards
       task.recommended = cardOut.recommended
       task.comparison = cardOut.comparison
-      task.productMeta = { ...(cardOut.productMeta || {}), personalAngle: angle || null }
-      task.deliverable = [buildPurchaseVerdict(cardOut, { saleSoon }), angle, watchLine].filter(Boolean).join('\n\n')
+      task.productMeta = { ...(cardOut.productMeta || {}), personalAngle: enrich.angle || null }
+      task.deliverable = [buildPurchaseVerdict(cardOut, { saleSoon: enrich.saleSoon }), enrich.angle, enrich.watchLine].filter(Boolean).join('\n\n')
       task.status = 'done'
       writeTask(task)
       onProgress('cards', { count: cardOut.cards.length, recommended: cardOut.recommended })
@@ -588,9 +590,22 @@ Write 2-3 SHORT sentences, direct address ("For you…"): (1) what this specific
   task.comparison = cardOut.comparison
   task.productMeta = cardOut.productMeta || null
   task.kind = kind
+  // A purchase that reached here came through the DAG fallback — it still gets the full
+  // intelligence layer (personal angle + sale timing + auto price-watch), same as the fast path.
+  // Cards may be empty even when the verdict names a pick (search variance), so fall back to the
+  // recommendation named in the deliverable text (the **bold** pick) for the angle + watch.
+  if (kind === 'purchase' && !decisions && task.deliverable) {
+    const topCard = cardOut.cards?.[0] || {
+      title: (String(task.deliverable).match(/\*\*([^*]{3,60})\*\*/) || [])[1] || cardOut.recommended || goal,
+      price: null, url: null,
+    }
+    const enrich = await purchaseEnrichment(goal, topCard, answers, selfContext || gatherSelfContext(), onProgress)
+    task.productMeta = { ...(task.productMeta || {}), personalAngle: enrich.angle || null }
+    task.deliverable = [task.deliverable, enrich.angle, enrich.watchLine].filter(Boolean).join('\n\n')
+  }
   writeTask(task)
   onProgress('cards', { count: cardOut.cards.length, recommended: cardOut.recommended })
-  return { ok: true, id, deliverable, decisions, cards: cardOut.cards, recommended: cardOut.recommended, comparison: cardOut.comparison, productMeta: cardOut.productMeta || null, kind: task.kind, steps: steps.map(s => s.goal) }
+  return { ok: true, id, deliverable: task.deliverable, decisions, cards: cardOut.cards, recommended: cardOut.recommended, comparison: cardOut.comparison, productMeta: task.productMeta || null, kind: task.kind, steps: steps.map(s => s.goal) }
 }
 
 // Continue a task after the user answers the decisions — SAME loop, reads the SAME files,
