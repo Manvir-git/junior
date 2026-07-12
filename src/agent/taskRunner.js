@@ -478,6 +478,13 @@ Write 2-3 SHORT sentences, direct address ("For you…"): (1) what this specific
     saleSoon = !!win && !win.active && win.daysAway <= 21   // calendar answers buy-vs-wait
     watchLine = [saleTimingLine(), w ? `I'm watching the price — I'll ping you when it drops or a sale window opens (say "stop watching" to drop it).` : ''].filter(Boolean).join(' ')
   } catch {}
+  // AUTO-SHOW: he's at the Mac right now → open the pick so he can SEE it, not just read about it.
+  try {
+    if (topCard.url) {
+      const { autoShowIfAtMac } = await import('../tools/macActions.js')
+      if (await autoShowIfAtMac(topCard.url)) watchLine = `${watchLine} Opened the pick on your Mac.`.trim()
+    }
+  } catch {}
   return { angle, watchLine, saleSoon }
 }
 

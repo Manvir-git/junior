@@ -2634,6 +2634,24 @@ async function agentLoop(userMessage, userId, opts = {}) {
     }
   } catch (e) { console.error('[wc] weather-gate error:', e.message) }
 
+  // ── PRE: MAC APP — "open xcode / open finder [on mac]" → real `open -a`, instant. Apps only;
+  // sites keep flowing to the open-site gate below (which needs URL resolution).
+  try {
+    const am = userMessage.trim().replace(/^\s*(?:hey\s+)?junior[,: ]+/i, '')
+      .match(/^open\s+(?:the\s+)?([a-z][a-z .]{1,24}?)(?:\s+app)?(?:\s+on\s+(?:the\s+|my\s+)?mac(?:book)?)?\s*$/i)
+    if (am) {
+      const { openApp, knownApp } = await import('../tools/macActions.js')
+      const spoken = am[1].trim()
+      // Known app → open decisively. Unknown single word → try as app ONLY when "app"/"on mac"
+      // was said (else it's probably a website and the site gate should handle it).
+      const explicit = /\b(app|mac)\b/i.test(userMessage)
+      if (knownApp(spoken) || explicit) {
+        const opened = await openApp(spoken)
+        if (opened) { setFocus(wc, `opened ${opened}`); saveWC(wc); return `${opened} is open on your Mac.` }
+      }
+    }
+  } catch (e) { console.error('[wc] mac-app gate error:', e.message) }
+
   // ── PRE: web actions — open a site / play a movie on a streaming site (FAST, deterministic) ──
   // Fixes three things at once: (1) blind "<name>.com" guessing (z5 → z5.com instead of ZEE5),
   // (2) 100s+ latency from routing this through the LLM + research pipeline, (3) "play movie on
