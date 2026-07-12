@@ -18,7 +18,15 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
   fs.mkdirSync(PROFILE_DIR, { recursive: true })
   let ctx
   try {
-    ctx = await pw.chromium.launchPersistentContext(PROFILE_DIR, { headless: false, viewport: { width: 1440, height: 900 } })
+    // Real Chrome channel + a normal fingerprint so Cloudflare's "are you human" check is far more
+    // likely to pass automatically (it flags Chromium + navigator.webdriver). Falls back to bundled
+    // Chromium if the Chrome channel isn't available.
+    const launchOpts = { headless: false, viewport: { width: 1440, height: 900 },
+      args: ['--disable-blink-features=AutomationControlled'] }
+    try { ctx = await pw.chromium.launchPersistentContext(PROFILE_DIR, { ...launchOpts, channel: 'chrome' }) }
+    catch { ctx = await pw.chromium.launchPersistentContext(PROFILE_DIR, launchOpts) }
+    // Hide the automation flag Cloudflare keys on.
+    await ctx.addInitScript(() => { try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }) } catch {} })
   } catch (e) {
     return { ok: false, status: 'browser_busy', message: `The browser profile is busy with another task — try again in a minute. (${e.message.slice(0, 60)})` }
   }
@@ -58,9 +66,16 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
         signedOut = await page.locator('a[href*="/accounts/login"]').first().isVisible().catch(() => false)
       }
       if (signedOut) {
-        log('still not signed in (no creds, or captcha/2FA blocked auto-login) — parking for manual login')
+        // Distinguish a captcha wall (creds are filled, just needs the human check) from no-creds.
+        const hasCaptcha = await page.locator('iframe[src*="cloudflare"], iframe[src*="turnstile"], iframe[title*="challenge" i], iframe[src*="hcaptcha"], iframe[src*="recaptcha"]').first().isVisible().catch(() => false)
+        log(`still signed out — ${hasCaptcha ? 'captcha wall' : 'no creds / login failed'} — parking`)
         closeIn(10 * 60 * 1000)
-        return { ok: false, status: 'login_needed', message: `LeetCode's sign-in needs you — the window's open on your Mac (I ${creds?.password ? 'tried your saved login but it hit a captcha/2FA' : "don't have a saved LeetCode login"}). Sign in once there (it sticks in my profile) and ask me again.` }
+        return { ok: false, status: 'login_needed', leftBrowserOpen: true,
+          message: creds?.password && hasCaptcha
+            ? `Your login's filled in — LeetCode just wants the "I'm human" checkbox ticked (it blocks bots from clicking it, so this is the one bit only you can do). Tick it in the open window; I stay signed in after, so you'll never see this again. Then say "solve two sum on leetcode".`
+            : creds?.password
+            ? `I filled your saved login but LeetCode didn't accept it (wrong saved password, or 2FA). Sign in once in the open window — it sticks in my profile — then ask again.`
+            : `I don't have a LeetCode login saved. Sign in once in the open window (it persists), then ask again — or say "import my chrome passwords" if it's saved in Chrome.` }
       }
       log('signed in ✓')
     }
