@@ -73,7 +73,7 @@ Rules:
 // not a fixed path that breaks"). Claude looks at the real screenshot AND the numbered element list
 // (with coordinates), so it picks the RIGHT element by number for a precise click — or gives pixel
 // coordinates for something the accessibility tree missed (map pins, canvas). Grounded every step.
-async function decideFromVision(goal, history, elements = []) {
+async function decideFromVision(goal, history, elements = [], model = 'claude-haiku-4-5-20251001') {
   const done = history.length ? `\nAlready did: ${history.slice(-6).join(' → ')}` : ''
   const list = elements.map(e => `${e.i}: [${e.role}${e.field ? '/field' : ''}] "${e.label}" @(${e.x},${e.y})`).join('\n')
   const r = await screenRead(
@@ -86,7 +86,8 @@ async function decideFromVision(goal, history, elements = []) {
     `{"action":"click","x":<px>,"y":<px>,"why":"..."} — click something not in the list\n` +
     `{"action":"type","i":<number>,"text":"..."} — type into a listed field\n` +
     `{"action":"key","combo":"return"} · {"action":"done"} · {"action":"stuck","why":"nothing relevant is visible"}\n` +
-    `Only act on something you can SEE that clearly moves toward the goal. Never guess.`)
+    `Only act on something you can SEE that clearly moves toward the goal. Never guess.`,
+    { model, timeout: 90000 })
   if (!r.ok) return { action: 'stuck', why: 'vision failed' }
   try {
     const t = r.text; const j = JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1))
@@ -128,12 +129,14 @@ async function fillSensitive(el, wantText, goal) {
 }
 
 // ── The loop ────────────────────────────────────────────────────────────────────
-export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_STEPS, focusApp = null, visionFirst = false } = {}) {
+export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_STEPS, focusApp = null, visionFirst = false, brain = 'gemma' } = {}) {
   const log = (s) => { onLog(s); console.log(`[computerUse] ${s}`) }
   const history = []
   const sigCount = {}
-  // The task's target app. Junior's own HUD ("Junior") stealing focus mid-task was killing runs —
-  // lock onto the working app and re-activate it if focus drifts to the HUD or a notification.
+  // brain: 'gemma' (local, cheap) or a Claude model id (capable computer-use driver, like Cowork).
+  const visionModel = brain !== 'gemma' ? brain : 'claude-haiku-4-5-20251001'
+  // The task's target app. ANY app that isn't the target stealing focus (HUD, VS Code, a
+  // notification) was killing runs — lock on and re-activate it whenever focus drifts away.
   let targetApp = focusApp
   const HUD = /^(junior|notification ?cent|control cent)/i
   const typed = new Set()   // texts already entered — don't re-type (the "creen now" garble)
@@ -156,11 +159,12 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
   for (let step = 0; step < maxSteps; step++) {
     let fa = await mac.frontApp()
     let app = fa.app || 'unknown'
-    // Focus guard: if Junior's HUD (or a transient) grabbed focus but we have a real target, raise
-    // the target back and re-read. This is what killed the Uber run (front app flipped to "Junior").
-    if (targetApp && HUD.test(app) && !HUD.test(targetApp)) {
+    // Focus guard: if ANYTHING other than the target app grabbed focus (HUD, VS Code, a
+    // notification), raise the target back and re-read. Front app flipping to Junior/VS Code
+    // mid-task is what wrecked the Uber runs.
+    if (targetApp && !sameApp(app, targetApp)) {
       log(`focus drifted to "${app}" — re-activating "${targetApp}"`)
-      await mac.activate(targetApp); await sleep(500)
+      await mac.activate(targetApp); await sleep(600)
       fa = await mac.frontApp(); app = fa.app || app
     }
     // Lock the target on the first NON-HUD app we land in (so drift is detectable thereafter).
@@ -175,11 +179,13 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
     // tasks (visionFirst=false) gemma+AX is the fast path, with vision as the safety net.
     let decision
     if (visionFirst) {
-      log('SEEING the screen (vision-first)')
-      decision = await decideFromVision(goal, history, elements)
-      // Only if vision is unavailable, fall back to gemma+AX.
-      if (decision.action === 'stuck' && /vision (failed|unparseable)/.test(decision.why || '') && elements.length >= 2) {
-        decision = await decideFromElements(goal, app, elements, history)
+      log(`SEEING the screen (vision-first, ${brain === 'gemma' ? 'haiku' : brain.replace(/-\d.*/, '')})`)
+      decision = await decideFromVision(goal, history, elements, visionModel)
+      // A transient vision failure → RETRY vision once (do NOT fall back to gemma — that's what
+      // re-created the wrong action; a blind model must never override what vision would have seen).
+      if (decision.action === 'stuck' && /vision (failed|unparseable)/.test(decision.why || '')) {
+        await sleep(800)
+        decision = await decideFromVision(goal, history, elements, visionModel)
       }
     } else {
       decision = elements.length >= 2 ? await decideFromElements(goal, app, elements, history) : { action: 'stuck', why: 'thin' }
@@ -282,6 +288,12 @@ async function runEnum() {
   } catch { return { ok: false, elements: [] } }
 }
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
+// Loose app-name match (Playwright/Chrome variants, "Google Chrome" vs "Chrome").
+function sameApp(a, b) {
+  const n = (s) => String(s || '').toLowerCase().replace(/google |the /g, '').trim()
+  const x = n(a), y = n(b)
+  return x === y || x.includes(y) || y.includes(x)
+}
 function sensitive(goal, step) {
   return { ok: false, status: 'sensitive', message: `"${goal}" needs a password/OTP/card field I won't fill for safety — take that one field over, then tell me to continue.`, steps: step + 1 }
 }

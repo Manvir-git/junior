@@ -197,6 +197,13 @@ case "findclick":
     guard let el = findByLabel(app, args[1]) else { out(["ok": false, "error": "no control matching \"\(args[1])\" in \(name)"]) }
     let r = AXUIElementPerformAction(el, kAXPressAction as CFString)
     out(["ok": r == .success, "app": name, "action": "press"])
+case "screeninfo":
+    // Logical point size of the main screen + backing scale. Vision reads a Retina screenshot
+    // (native pixels), but clicks use points — so coordinates must be divided by (pixels/points).
+    if let scr = NSScreen.main {
+        out(["ok": true, "pointsW": Int(scr.frame.width), "pointsH": Int(scr.frame.height),
+             "scale": scr.backingScaleFactor])
+    } else { out(["ok": false, "error": "no main screen"]) }
 case "activate":
     // Raise an app to the front (by name) — used to re-focus the task's target app when the HUD or a
     // notification steals focus mid-task.
