@@ -42,28 +42,44 @@ function callGemma(prompt, json = true) {
 }
 function parseJSON(raw, fb) { try { const m = raw.match(/\{[\s\S]*\}/); return m ? JSON.parse(m[0]) : fb } catch { return fb } }
 
-// Gather + cross-validate info on a topic. Returns a confidence-graded verdict.
+// A homepage / section root is headline soup — 1600 chars of nav fragments is what produced the
+// "credible sources report various developments" mush. Real articles live on deeper paths.
+function isArticleUrl(u) {
+  try {
+    const p = new URL(u).pathname.replace(/\/+$/, '')
+    const segs = p.split('/').filter(Boolean)
+    return segs.length >= 2 || p.length > 30
+  } catch { return false }
+}
+
+// Gather + cross-validate info on a topic. Returns STORIES — specific, dated, corroborated events —
+// not a topic essay. The old prompt asked "what is reliably true about this topic in 2-4 sentences",
+// and for lane queries like "top international news today" the honest answer to that question IS
+// vague mush ("sources report various developments"). Asking for concrete stories with names,
+// numbers and dates is what makes the feed worth delivering.
 export async function getValidatedInfo(topic) {
   const hits = await webSearch(topic, 12)
-  if (!Array.isArray(hits) || !hits.length) return { topic, confidence: 'none', summary: 'No sources found.', sources: [] }
+  if (!Array.isArray(hits) || !hits.length) return { topic, confidence: 'none', summary: 'No sources found.', stories: [], sources: [] }
 
   // Tag each hit by credibility; prefer trusted for the deep read.
   const tagged = hits.map(h => ({ ...h, tier: sourceTier(h.url) }))
   const order = tagged.sort((a, b) => ({ trusted: 0, unknown: 1, sensational: 2 }[a.tier] - { trusted: 0, unknown: 1, sensational: 2 }[b.tier]))
 
-  // Read up to 4 pages, preferring trusted/unknown over sensational.
-  const toRead = order.filter(h => h.tier !== 'sensational').slice(0, 4)
+  // Read up to 4 pages: never sensational, ARTICLES before homepages within each tier.
+  const readable = order.filter(h => h.tier !== 'sensational')
+  const toRead = [...readable.filter(h => isArticleUrl(h.url)), ...readable.filter(h => !isArticleUrl(h.url))].slice(0, 4)
   const pages = await Promise.all(toRead.map(async h => {
     const p = await fetchPage(h.url, 2500).catch(() => null)
-    return p && p.text && !p.error ? { url: h.url, tier: h.tier, title: h.title, text: p.text.slice(0, 1600) } : null
+    return p && p.text && !p.error ? { url: h.url, tier: h.tier, title: h.title, text: p.text.slice(0, 2200) } : null
   }))
   const evidence = pages.filter(Boolean)
 
   const trustedCount = evidence.filter(e => e.tier === 'trusted').length
   const sourceList = tagged.map(h => `[${h.tier}] ${h.title} — ${h.url}`).join('\n')
   const body = evidence.map(e => `── (${e.tier}) ${e.title}\n${e.text}`).join('\n\n')
+  const today = new Date().toDateString()
 
-  const prompt = `You are Junior, verifying information carefully. NEVER trust a single source. Indian sensationalist TV news (Times Now, Republic, Zee, Aaj Tak, News18, ABP, etc.) is UNRELIABLE — discount it heavily; it can never be the sole basis for a claim.
+  const prompt = `You are Junior, a careful news analyst. Today is ${today}. NEVER trust a single source. Indian sensationalist TV news (Times Now, Republic, Zee, Aaj Tak, News18, ABP, etc.) is UNRELIABLE — discount it heavily; it can never be the sole basis for a claim.
 Topic: "${topic}"
 
 Sources found (with credibility tier):
@@ -72,18 +88,34 @@ ${sourceList}
 Content from the credible sources read:
 ${body || '(none readable)'}
 
-Assess ONLY what is actually corroborated. Output JSON:
+Extract the SPECIFIC news stories in this content. Output JSON:
 {
- "summary": "what is reliably true about this topic, in 2-4 sentences — stick to what credible sources actually support",
+ "stories": [
+   {"headline": "≤12 words, the actual event",
+    "what": "1-2 sentences with the SPECIFIC facts: who, what, numbers, places",
+    "when": "the story's date if stated, else 'recent'"}
+ ],
  "confidence": "high | medium | low | unverified",   // high only if multiple CREDIBLE independent sources agree
- "corroborated": true/false,                          // confirmed by 2+ credible sources?
- "caution": "any caveat — e.g. 'only sensationalist sources claim X, treat as unverified' — or empty"
-}`
-  const out = parseJSON(await callGemma(prompt), { summary: '', confidence: 'unverified', corroborated: false, caution: '' })
+ "corroborated": true/false,                          // core story confirmed by 2+ credible sources?
+ "caution": "any caveat — or empty"
+}
+HARD RULES:
+- Up to 3 stories, most important first. A story = a concrete EVENT (something happened), never a theme.
+- DROP anything older than ~7 days or clearly undated evergreen content.
+- DROP generic meta-statements ("sources report developments", "various updates") — every story must name WHO and WHAT.
+- Nothing recent and specific in the content → "stories": [].`
+  const out = parseJSON(await callGemma(prompt), { stories: [], confidence: 'unverified', corroborated: false, caution: '' })
+  const stories = (Array.isArray(out.stories) ? out.stories : [])
+    .filter(s => s && s.headline && s.what)
+    .filter(s => !/^(the |various |multiple )?(provided|available|sources?|reports?)\b/i.test(String(s.headline)))
+    .slice(0, 3)
+  // summary stays for existing consumers — now built FROM the stories, headline-led.
+  const summary = stories.map(s => `${s.headline} — ${s.what}`).join(' ▪ ')
   return {
     topic,
-    summary: out.summary || '',
-    confidence: out.confidence || 'unverified',
+    stories,
+    summary,
+    confidence: stories.length ? (out.confidence || 'unverified') : 'none',
     corroborated: !!out.corroborated && trustedCount >= 1,
     caution: out.caution || '',
     trustedSources: evidence.filter(e => e.tier === 'trusted').map(e => e.url),

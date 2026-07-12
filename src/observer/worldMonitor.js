@@ -151,13 +151,12 @@ export async function scanWorld({ force = false } = {}) {
     // mark scanned regardless, so a flaky topic doesn't monopolise every tick
     const wlTopic = wl.topics.find(t => t.key === topic.key); if (wlTopic) wlTopic.lastScan = now
 
-    if (!info || !info.summary) continue
+    // STORY gate: getValidatedInfo now returns concrete stories (headline + facts). A scan with
+    // no stories is a failed scan — storing topic-essay mush is what filled the feed with
+    // "credible sources report various developments" for weeks. Nothing vague gets stored.
+    if (!info || !info.summary || !info.stories?.length) continue
     // Validation gate: never store/surface unverified or sensational-only claims.
     if (info.confidence === 'unverified' || info.confidence === 'none') continue
-    // Failed-extraction guard: when the sources were junk the validator returns meta-text
-    // ("The provided content does not contain...") — that's a failed scan, not news. Storing it
-    // poisoned the topic snapshot and wasted fresh slots.
-    if (/^the (provided|available|search|selected)\b/i.test(info.summary.trim())) continue
 
     const prev = feed.topics[topic.key]
     const material = isMaterballyNew(prev?.summary, info.summary)
@@ -165,6 +164,7 @@ export async function scanWorld({ force = false } = {}) {
       cat: topic.cat,
       query: topic.query,
       summary: info.summary,
+      stories: info.stories,
       confidence: info.confidence,
       corroborated: !!info.corroborated,
       caution: info.caution || '',
@@ -178,7 +178,9 @@ export async function scanWorld({ force = false } = {}) {
       feed.fresh.unshift({
         key: topic.key,
         cat: topic.cat,
+        headline: info.stories[0]?.headline || '',
         summary: info.summary,
+        stories: info.stories,
         confidence: info.confidence,
         corroborated: !!info.corroborated,
         caution: info.caution || '',

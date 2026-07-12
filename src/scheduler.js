@@ -604,23 +604,28 @@ schedule('40 * * * *', async () => {
     // silent returns made that invisible. Every skip now says why.
     if (items.length < 2) { console.log(`[world] brief skipped — only ${items.length} rankable item(s)`); return }
     const openers = { 9: 'While you were starting your day', 14: 'Afternoon check on the world', 20: 'Evening world check' }
-    // Summaries are LLM-COMPRESSED to the shortest line that keeps every hard fact — never char-cut
-    // mid-sentence (the old slice(0,220) chopped info). Depth on demand: he can ask a follow-up.
+    // Items now carry STORIES (headline + specific facts) from the validated extractor, so the
+    // brief is deterministic: headline-led lines, every hard fact intact, zero LLM rewording.
+    // Legacy items without stories fall back to the LLM compressor.
     let compressed = null
-    try {
-      const { callLLM } = await import('./agent/callLLM.js')
-      const raw = items.map((w, i) => `${i + 1}. ${String(w.summary)}`).join('\n')
-      const out = await callLLM([
-        { role: 'system', content: 'Compress each numbered news item into ONE tight line (max ~22 words) that keeps every hard fact — numbers, names, places, outcomes. No fluff, no truncation, no editorializing. Reply with the same numbered list, nothing else.' },
-        { role: 'user', content: raw },
-      ])
-      const text = typeof out === 'string' ? out : (out?.content || out?.message?.content || '')
-      const got = text.split('\n').map(l => l.replace(/^\s*\d+[.)]\s*/, '').trim()).filter(Boolean)
-      if (got.length >= items.length) compressed = got.slice(0, items.length)
-    } catch {}
+    const needCompress = items.some(w => !w.stories?.length)
+    if (needCompress) {
+      try {
+        const { callLLM } = await import('./agent/callLLM.js')
+        const raw = items.map((w, i) => `${i + 1}. ${String(w.summary)}`).join('\n')
+        const out = await callLLM([
+          { role: 'system', content: 'Compress each numbered news item into ONE tight line (max ~22 words) that keeps every hard fact — numbers, names, places, outcomes. No fluff, no truncation, no editorializing. Reply with the same numbered list, nothing else.' },
+          { role: 'user', content: raw },
+        ])
+        const text = typeof out === 'string' ? out : (out?.content || out?.message?.content || '')
+        const got = text.split('\n').map(l => l.replace(/^\s*\d+[.)]\s*/, '').trim()).filter(Boolean)
+        if (got.length >= items.length) compressed = got.slice(0, items.length)
+      } catch {}
+    }
     const lines = items.map((w, i) => {
       const src = w.sources?.[0] ? ` (${String(w.sources[0]).replace(/^https?:\/\/(www\.)?/, '').split('/')[0]})` : ''
-      const body = compressed?.[i] || String(w.summary).slice(0, 220)   // fallback only if the LLM failed
+      const top = w.stories?.[0]
+      const body = top ? `${top.headline} — ${top.what}` : (compressed?.[i] || String(w.summary).slice(0, 220))
       return `• ${body}${w.corroborated ? '' : ' — single source, lightly held'}${src}`
     })
     const msg = `${openers[h]} — ${items.length} things worth knowing:\n${lines.join('\n')}`
