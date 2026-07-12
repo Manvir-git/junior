@@ -61,9 +61,9 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
       log('session cookie missing/expired — parking for one manual login in Junior\'s window')
       closeIn()
       return { ok: false, status: 'login_needed',
-        message: cookies.length
+        message: sess?.hasSession
           ? `I copied your LeetCode session from Chrome but it didn't take (expired, or LeetCode re-checked). Sign in once in THIS open window (it's my browser — the login sticks here), then ask again.`
-          : `You're not signed into LeetCode in Chrome (or it's a different profile). Sign in once in THIS open window, then ask again — that login persists.` }
+          : `You're not signed into LeetCode in Chrome (or I couldn't read the session key). Sign in once in THIS open window, then ask again — that login persists.` }
     }
     log('signed in ✓')
 
