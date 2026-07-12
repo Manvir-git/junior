@@ -99,7 +99,7 @@ function gatherPersonContext(goal) {
 // The clarify gate could never ask the smart question ("you live in a plain area — moving,
 // or is the mountain bike for a trip?") because scoping only saw people NAMED in the goal,
 // never Manvir's own life. This pulls the compact facts that make questions and picks personal.
-function gatherSelfContext() {
+function gatherSelfContext(kind = '') {
   try {
     const mem = JSON.parse(fs.readFileSync(join(JUNIOR_DIR, 'junior_memory.json'), 'utf8'))
     const id = mem.identity || {}
@@ -113,8 +113,31 @@ function gatherSelfContext() {
     if (goals.length) bits.push(`goals: ${goals.join('; ')}`)
     try {
       const routine = JSON.parse(fs.readFileSync(join(JUNIOR_DIR, 'routine.json'), 'utf8'))
-      if (routine?.typical?.daily_coding_mins) bits.push(`daily pattern: ~${Math.round(routine.typical.daily_coding_mins / 60)}h coding at the Mac, wakes ~${routine.typical.wake || '?'}`)
+      if (routine?.typical?.daily_coding_mins) bits.push(`daily pattern: ~${Math.round(routine.typical.daily_coding_mins / 60)}h coding at the Mac, wakes ~${routine.typical.wake || '?'}, often sleeps ~${routine.typical.sleep || '?'}`)
     } catch {}
+    // HEALTH asks get his LIVE tracked numbers — questions/advice must build on real data,
+    // never ask what Junior already measures.
+    if (kind === 'health') {
+      try {
+        const h = JSON.parse(fs.readFileSync(join(JUNIOR_DIR, 'health_snapshot.json'), 'utf8'))
+        const parts = [
+          h.sleep?.asleepMinutes ? `slept ${(h.sleep.asleepMinutes / 60).toFixed(1)}h last night` : null,
+          h.restingHR ? `resting HR ${h.restingHR}` : null,
+          h.hrv ? `HRV ${Math.round(h.hrv)}ms` : null,
+          h.steps != null ? `${Math.round(h.steps)} steps today so far` : null,
+          h.bloodOxygen ? `SpO2 ${h.bloodOxygen}%` : null,
+        ].filter(Boolean)
+        if (parts.length) bits.push(`LIVE health data Junior already tracks daily: ${parts.join(', ')}`)
+      } catch {}
+      try {
+        const p = mem.patterns || {}
+        if (p.typicalWorkEnd) bits.push(`work pattern: often codes until ~${p.typicalWorkEnd} (late nights are his norm, not an anomaly)`)
+      } catch {}
+    }
+    // LEARNING asks get his real technical background so plans start at the right level.
+    if (kind === 'learn') {
+      bits.push(`background: CSE undergrad who SHIPS — built Junior end-to-end (Node.js services, Swift/iOS apps, LLM systems, CoreML wake-word models); learns fastest by building, not by watching courses`)
+    }
     return bits.filter(Boolean).join('\n')
   } catch { return '' }
 }
@@ -123,7 +146,34 @@ function gatherSelfContext() {
 // critical unknowns to ask the user. This fixes the "gemma plans from stale training
 // knowledge" problem (e.g. picking Kasol — a backpacker spot — for a family-activity trip,
 // when live research surfaces Kufri/Manali as the right call).
-async function scopeTask(goal, personContext, selfContext = '', isPurchase = false) {
+// Per-type question discipline: each info type has its own "what's worth asking" (Manvir's
+// design). Common law for all: max 2, context-aware, NEVER ask what the profile already answers.
+const KIND_RULES = {
+  purchase: `
+QUESTION RULES for this purchase:
+- Max 2 questions, and ONLY what his profile can't answer. NEVER ask something the profile above already tells you.
+- Make each question CONTEXT-AWARE — show you know his life. Example: he lives in flat plains, so "I want a mountain bike for daily use" gets: "You're in plain terrain — are you moving somewhere, or is this for trips? For daily flat roads a hybrid usually beats an MTB." NOT a generic "what terrain?"
+- Budget is worth asking only if the price range in the research is genuinely wide.
+- If use-case + fit are already clear from his profile, ask NOTHING (empty array).`,
+  health: `
+QUESTION RULES for this health topic:
+- Max 2. NEVER ask what the LIVE health data above already shows (sleep hours, heart rate, HRV, steps are tracked daily — USE them, don't ask about them).
+- Ask only true unknowns that change the advice: symptoms, injuries, dietary constraints, what he's already tried.
+- Reference his real numbers/patterns when asking (e.g. "you slept 7.6h but code till 4am — is the goal more sleep, or better quality in the hours you keep?").`,
+  learn: `
+QUESTION RULES for this learning goal:
+- Max 2. NEVER ask his background or current level — it's in the profile (he builds production systems; start plans at intermediate+, not "what is a variable").
+- Ask only: target depth/outcome or deadline, and ONLY if it genuinely changes the plan. Often ZERO questions is right.`,
+  compare: `
+QUESTION RULES for this comparison:
+- Max 2, usually ZERO — his profile + the research should answer most criteria. Ask only if ONE unknowable criterion decides it (e.g. a hard budget line).
+- Then take a SIDE in bestDirection. A comparison that ends in "it depends" is a failure.`,
+  plan: `
+QUESTION RULES for this plan:
+- Max 2, context-aware (his location, schedule patterns, late-night coding norm). Dates/companions/budget only when they change the whole shape.`,
+}
+
+async function scopeTask(goal, personContext, selfContext = '', kind = 'info') {
   // 1. Ask gemma for a single broad discovery query for this task.
   const qPrompt = `Task: "${goal}". Give ONE web search query that discovers the BEST current options/approaches for this task (not a narrow detail). Output only the query text.`
   const scopeQuery = (await callGemma(qPrompt, { temperature: 0.2 })).split('\n')[0].slice(0, 120)
@@ -135,14 +185,10 @@ async function scopeTask(goal, personContext, selfContext = '', isPurchase = fal
     : ''
 
   // 3. From the real landscape, identify the BEST direction + the critical questions to ask.
-  // PURCHASE tasks get the personal treatment: questions must be CONTEXT-AWARE (grounded in
-  // what Junior already knows about Manvir's life), max 2, and never ask what memory answers.
-  const purchaseRules = isPurchase ? `
-QUESTION RULES for this purchase:
-- Max 2 questions, and ONLY what his profile can't answer. NEVER ask something the profile above already tells you.
-- Make each question CONTEXT-AWARE — show you know his life. Example: he lives in flat plains, so "I want a mountain bike for daily use" gets: "You're in plain terrain — are you moving somewhere, or is this for trips? For daily flat roads a hybrid usually beats an MTB." NOT a generic "what terrain?"
-- Budget is worth asking only if the price range in the research is genuinely wide.
-- If use-case + fit are already clear from his profile, ask NOTHING (empty array).` : ''
+  // Typed tasks get the personal treatment: questions must be CONTEXT-AWARE (grounded in what
+  // Junior already knows about Manvir's life/data), max 2, and never ask what memory answers.
+  const rules = KIND_RULES[kind] || ''
+  const maxQ = rules ? 2 : 3
   const sPrompt = `You are Junior scoping a task before doing it.
 Task: "${goal}"
 ${selfContext ? `What Junior knows about Manvir (the user):\n${selfContext}\n` : ''}${personContext ? `What Junior knows about people involved:\n${personContext}\n` : ''}
@@ -152,10 +198,10 @@ ${landscape || '(no results)'}
 Based on the REAL research (not assumptions), output JSON:
 {
  "bestDirection": "1-2 sentences on the best approach/option to pursue, grounded in the research (e.g. which destination is actually best for THIS goal and why)",
- "questions": ["up to ${isPurchase ? 2 : 3} SHORT critical questions to ask the user before proceeding — only things that genuinely change the result. Empty array if the task is clear enough."]
-}${purchaseRules}`
+ "questions": ["up to ${maxQ} SHORT critical questions to ask the user before proceeding — only things that genuinely change the result. Empty array if the task is clear enough."]
+}${rules}`
   const obj = parseJSON(await callGemma(sPrompt, { json: true }), { bestDirection: '', questions: [] })
-  return { scopeQuery, bestDirection: obj.bestDirection || '', questions: (obj.questions || []).slice(0, isPurchase ? 2 : 3) }
+  return { scopeQuery, bestDirection: obj.bestDirection || '', questions: (obj.questions || []).slice(0, maxQ) }
 }
 
 // ── AUTOPILOT phase 1: MAP THE TASK SPACE ────────────────────────────────────
@@ -494,11 +540,17 @@ async function purchaseCards(task, onProgress = () => {}) {
 
 // Classify a task so the UI knows whether an "Order" action makes sense. News/info/learning tasks
 // should NEVER show a buy button — that was the "latest news shows purchase button" bug.
+// Each info type gets its OWN playbook (Manvir 2026-07-12: "every info has its own type of
+// varieties"). Order matters: news → purchase → health → learn → compare → plan → info.
+// Only 'purchase' may ever show an Order button in the UI; new kinds are non-purchasable.
 function classifyKind(goal) {
   const g = (goal || '').toLowerCase()
   if (/\b(news|latest|happening|update on|headlines|current (events|affairs|situation)|weather|forecast|score|results?)\b/.test(g)) return 'info'
   if (/\b(buy|order|purchase|shop|deal|price|cheapest|best (deal|price)|under ₹|under rs|book (a|an|the)?\s*(flight|hotel|cab|ticket))\b/.test(g)) return 'purchase'
-  if (/\b(plan|itinerary|trip|schedule|routine|learn|teach|how (do|to)|advice|guide|prepare|roadmap)\b/.test(g)) return 'plan'
+  if (/\b(sleep|diet|nutrition|workout|exercise|protein|creatine|vitamin|supplement|weight (loss|gain)|fitness|hrv|recovery|injur\w+|pain|stress|anxiety|hydration|posture|stamina|energy levels?)\b/.test(g)) return 'health'
+  if (/\b(learn|study plan|roadmap|master(ing)?|course|tutorial|teach me|prepare (for|me)|interview prep|get better at|improve my (coding|dsa|english|skills))\b/.test(g)) return 'learn'
+  if (/\bvs\.?\b|\bcompare\b|\bwhich (is|one is|would be)\b.*\b(better|best)\b|\bshould i (choose|pick|go with|switch|use)\b/.test(g)) return 'compare'
+  if (/\b(plan|itinerary|trip|schedule|routine|how (do|to)|advice|guide|prepare|roadmap)\b/.test(g)) return 'plan'
   return 'info'   // default to non-purchasable so we never wrongly offer to buy
 }
 
@@ -517,12 +569,13 @@ export async function runTask(goal, { id: providedId, context = '', answers = ''
   // (location/terrain, devices, patterns), which is what makes purchase questions smart.
   const personContext = gatherPersonContext(goal)
   if (personContext) onProgress('personalized', { people: personContext.split('\n').length })
-  const isPurchase = classifyKind(goal) === 'purchase'
-  const selfContext = isPurchase ? gatherSelfContext() : ''
+  const kind = classifyKind(goal)
+  const isPurchase = kind === 'purchase'
+  const selfContext = kind !== 'info' ? gatherSelfContext(kind) : ''
 
   // Scope: research the landscape + identify critical questions.
   onProgress('scoping', { goal })
-  const scope = await scopeTask(goal, personContext, selfContext, isPurchase)
+  const scope = await scopeTask(goal, personContext, selfContext, kind)
 
   // Clarification gate — ask before doing, unless answered or in autopilot.
   if (scope.questions.length && !answers && !skipClarify) {
@@ -554,10 +607,21 @@ export async function runTask(goal, { id: providedId, context = '', answers = ''
       onProgress('validated', { confidence: validated.confidence, corroborated: validated.corroborated })
     } catch {}
   }
+  // HEALTH claims get the same credible-source treatment as travel safety — advice must stand on
+  // evidence/guidelines, never on one blog's opinion.
+  else if (kind === 'health') {
+    onProgress('validating', { goal })
+    try {
+      const { getValidatedInfo } = await import('../tools/validatedWeb.js')
+      validated = await getValidatedInfo(`${goal} medical evidence guidelines recommendations`)
+      onProgress('validated', { confidence: validated.confidence, corroborated: validated.corroborated })
+    } catch {}
+  }
 
   // Assemble the real context the planner/steps will use.
   const fullContext = [
     context,
+    selfContext && `What Junior knows about Manvir:\n${selfContext}`,
     personContext && `People involved:\n${personContext}`,
     scope.bestDirection && `Best direction from live research: ${scope.bestDirection}`,
     answers && `User's answers to clarifying questions: ${answers}`,
@@ -615,8 +679,6 @@ export async function runTask(goal, { id: providedId, context = '', answers = ''
 
   await runSteps(task, onProgress)
 
-  const kind = classifyKind(goal)   // purchase | info | plan — drives whether the app shows "Order"
-
   onProgress('synthesizing', {})
   // Purchase tasks already returned via the fast product path above; anything reaching here is a
   // plan/info task (or a purchase whose product path found nothing) → generic prose cards.
@@ -641,9 +703,43 @@ export async function runTask(goal, { id: providedId, context = '', answers = ''
       title: (String(task.deliverable).match(/\*\*([^*]{3,60})\*\*/) || [])[1] || cardOut.recommended || goal,
       price: null, url: null,
     }
-    const enrich = await purchaseEnrichment(goal, topCard, answers, selfContext || gatherSelfContext(), onProgress)
+    const enrich = await purchaseEnrichment(goal, topCard, answers, selfContext || gatherSelfContext('purchase'), onProgress)
     task.productMeta = { ...(task.productMeta || {}), personalAngle: enrich.angle || null }
     task.deliverable = [task.deliverable, enrich.angle, enrich.watchLine].filter(Boolean).join('\n\n')
+  }
+  // Typed enrichment for the other playbooks — the personal layer no generic search produces.
+  // Health additionally gets his LIVE baseline (real numbers, zero LLM) + an honest footer.
+  else if (['health', 'learn', 'plan', 'compare'].includes(kind) && !decisions && task.deliverable) {
+    const ANGLE = {
+      health: `(1) tie the advice to HIS live numbers/patterns quoted above — reference them explicitly, never invent numbers, (2) how Junior will actively help (I track his sleep/HR/steps daily and can remind/check in), (3) one honest caution.`,
+      learn:  `(1) fit the plan to his REAL background (he ships production systems — start at his level, cut beginner filler), (2) how Junior can support daily (reminders, practice check-ins, progress tracking), (3) one honest "the hardest part will be…".`,
+      plan:   `(1) fit it to his actual life (location, late-night schedule, budget reality), (2) what Junior will watch for him (timing, weather, bookings), (3) one honest risk.`,
+      compare: `(1) which side fits HIM specifically and why in one line — take a side, (2) what single fact would flip the verdict, (3) one honest caveat.`,
+    }
+    try {
+      onProgress('personal_fit', {})
+      const raw = await callGemma(
+        `Junior is Manvir's personal AI assistant (voice on phone + Mac, tracks his health/activity/music daily, sends proactive help).
+What Junior knows about Manvir:\n${selfContext || gatherSelfContext(kind) || '(little)'}
+${answers ? `His answers on this task: ${answers}\n` : ''}Task: "${goal}". The research brief he'll read is above this note.
+Write 2-3 SHORT sentences, direct address ("For you…"): ${ANGLE[kind]} No fluff, no generic advice.`,
+        { temperature: 0.4 })
+      const angle = String(raw || '').trim().split('\n').filter(Boolean).join(' ').slice(0, 420)
+      if (angle) task.deliverable = `${task.deliverable}\n\n${angle}`
+    } catch {}
+    if (kind === 'health') {
+      try {
+        const h = JSON.parse(fs.readFileSync(join(JUNIOR_DIR, 'health_snapshot.json'), 'utf8'))
+        const base = [
+          h.sleep?.asleepMinutes ? `sleep ${(h.sleep.asleepMinutes / 60).toFixed(1)}h` : null,
+          h.restingHR ? `resting HR ${h.restingHR}` : null,
+          h.hrv ? `HRV ${Math.round(h.hrv)}ms` : null,
+          h.steps != null ? `${Math.round(h.steps)} steps today` : null,
+        ].filter(Boolean).join(' · ')
+        if (base) task.deliverable += `\n\nYour live baseline right now: ${base}. I'll keep tracking these daily.`
+      } catch {}
+      task.deliverable += `\n\n(Research, not medical advice — anything persistent or painful, see a doctor.)`
+    }
   }
   writeTask(task)
   onProgress('cards', { count: cardOut.cards.length, recommended: cardOut.recommended })
