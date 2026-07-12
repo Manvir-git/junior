@@ -2229,19 +2229,48 @@ app.get('/memory-browser', auth, async (req, res) => {
       // Live-ticker values (today's activity timeline etc.) change every call — they're status,
       // not learning, and would drown the ledger.
       const VOLATILE = new Set(['lifestyle.today', 'working.now', 'schedule.today', 'watching.watch_time'])
+      // Bookkeeping keys inside values (last_updated, expires_at, confidence…) refresh without
+      // the CONTENT changing — raw-JSON compare logged the same "change" on every call (the
+      // schedule.routine phantom). Strip them before diffing; humanize objects for the card.
+      const TS_KEY = /^(last_updated|updated_at|expires_at|asof|ts|timestamp|checked_at|computed_at|source|confidence|ttl_days)$/i
+      const stripTs = (o) => {
+        if (Array.isArray(o)) return o.map(stripTs)
+        if (o && typeof o === 'object') {
+          const r = {}
+          for (const [k2, x] of Object.entries(o)) { if (!TS_KEY.test(k2)) r[k2] = stripTs(x) }
+          return r
+        }
+        return o
+      }
+      const humanize = (v) => {
+        if (v === null || typeof v !== 'object') return String(v)
+        if (v.value !== undefined) return String(v.value)
+        const parts = []
+        const walk = (o, pre) => {
+          for (const [k2, x] of Object.entries(o)) {
+            if (TS_KEY.test(k2) || parts.length >= 6) continue
+            if (x && typeof x === 'object' && !Array.isArray(x)) walk(x, k2)
+            else parts.push(`${pre ? pre + ' ' : ''}${k2}: ${Array.isArray(x) ? x.join(', ') : x}`)
+          }
+        }
+        walk(v, '')
+        return parts.join(' · ') || JSON.stringify(stripTs(v))
+      }
       for (const [cat, entries] of Object.entries(memories)) {
         if (!entries || typeof entries !== 'object') continue
         for (const [k, v] of Object.entries(entries)) {
           const id = `${cat}.${k}`
           if (VOLATILE.has(id)) continue
-          const val = typeof v === 'object' ? String(v?.value ?? JSON.stringify(v)) : String(v)
+          const val = typeof v === 'object'
+            ? (v?.value !== undefined ? String(v.value) : JSON.stringify(stripTs(v)))
+            : String(v)
           cur[id] = val
           if (prev[id] !== undefined && prev[id] !== val) {
             changes.push({ ts: new Date().toISOString(), category: cat, key: k,
-                           summary: val.slice(0, 140) })
+                           summary: humanize(v).slice(0, 140) })
           } else if (prev[id] === undefined && Object.keys(prev).length) {
             changes.push({ ts: new Date().toISOString(), category: cat, key: k,
-                           summary: `new: ${val.slice(0, 130)}` })
+                           summary: `new: ${humanize(v).slice(0, 130)}` })
           }
         }
       }
