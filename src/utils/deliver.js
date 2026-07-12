@@ -52,7 +52,7 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
   // dedup+fatigue: "pre-validated" was never a license to repeat yesterday's story ("job market
   // update" starts with jobs → skipped dedup entirely → same news every day).
   const TRANSACTIONAL = /^(network|battery|action|task|web|login|otp|credential|setup|order|reminder|email|calendar|music|media|wifi|bluetooth|system)/i
-  const VALIDATED_LANE = /^(morning|world|week trends|jobs?|news)/i
+  const VALIDATED_LANE = /^(morning|world|week trends|jobs?|news|weather|hydration|ambient)/i
   const isTxn = transactional || TRANSACTIONAL.test(topic)
   const isValidatedLane = !isTxn && VALIDATED_LANE.test(topic)
 

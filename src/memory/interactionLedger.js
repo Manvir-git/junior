@@ -57,11 +57,15 @@ export function recordFeedback(topicKey, feedback) {
 // or no positive feedback (acted_on/edited) within 24h. Returns 0 if fewer than 3 deliveries.
 export function ignoreRate(triggerType) {
   loadCache()
-  // Only count deliveries old enough that feedback window has closed
+  // Only count deliveries old enough that the feedback window has closed AND recent enough to
+  // still describe him (14-day horizon). Without the horizon a bad week muted a theme forever:
+  // nothing delivered → nothing to engage with → rate frozen high → permanent silence.
+  const HORIZON_MS = 14 * DAY_MS
   const deliveries = _cache.filter(e =>
     e.type === 'proactive' &&
     e.triggerType === triggerType &&
-    (Date.now() - new Date(e.ts).getTime()) > DAY_MS
+    (Date.now() - new Date(e.ts).getTime()) > DAY_MS &&
+    (Date.now() - new Date(e.ts).getTime()) < HORIZON_MS
   )
   if (deliveries.length < 3) return 0
 

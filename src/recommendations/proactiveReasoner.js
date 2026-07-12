@@ -111,6 +111,14 @@ function themeCountRecent(theme, sinceMin) {
   return recentlySpoken().filter(s => now - new Date(s.at).getTime() < sinceMin * 60000 && themeOf(s.message) === theme).length
 }
 
+// When was this theme last actually spoken (ms epoch, null = never in the recent log).
+// Drives the probe cadence for high-ignoreRate themes.
+function themeLastDeliveredAt(theme) {
+  const hits = recentlySpoken().filter(s => themeOf(s.message) === theme)
+  if (!hits.length) return null
+  return Math.max(...hits.map(s => new Date(s.at).getTime()))
+}
+
 // ── Semantic anti-repeat. The prompt-based dedup only TELLS gemma not to repeat — it still reworded
 // the same point ("same message, lil diff wording"). Embedding catches the reworded repeats.
 async function embed(text) {
@@ -442,12 +450,20 @@ Output ONLY JSON:
     return { spoke: false, reason: `theme fatigue — "${theme}" already raised twice recently, nothing new` }
   }
 
-  // LEARNING (Phase 4). Junior watches how Manvir responds. If he consistently ignores a theme (never
-  // acts on / replies to it across enough deliveries), stop pushing it unless it's urgent — Junior
-  // learns his actual priorities instead of guessing. ignoreRate needs ≥3 aged deliveries before it
-  // means anything, so this only kicks in once there's real signal, and never silences urgent items.
+  // LEARNING (Phase 4). Junior watches how Manvir responds. If he consistently ignores a theme,
+  // push it LESS — but never fully mute it. The old absolute gate collapsed into total mutism
+  // ("the assistant sleeps all day"): wellbeing 0.875 / other 1.0 / world 0.75 meant almost every
+  // thought died here, with no path to recovery (nothing delivered → nothing to engage with →
+  // rate stays high forever). Now: high ignoreRate throttles the theme to ONE probe per 48h —
+  // enough to stay quiet if he truly doesn't care, enough signal for the rate to recover if he
+  // starts engaging. Urgent/forced items were never gated.
   if (!force && !urgent && ignoreRate(theme) >= 0.75) {
-    return { spoke: false, reason: `learned — he consistently ignores "${theme}" (ignoreRate high)` }
+    const lastThemeDelivery = themeLastDeliveredAt(theme)
+    const PROBE_MS = 48 * 60 * 60 * 1000
+    if (lastThemeDelivery && Date.now() - lastThemeDelivery < PROBE_MS) {
+      return { spoke: false, reason: `learned — he mostly ignores "${theme}"; next probe in ${Math.round((PROBE_MS - (Date.now() - lastThemeDelivery)) / 3600000)}h` }
+    }
+    console.log(`[proactive] "${theme}" ignoreRate high — letting one PROBE through (48h cadence)`)
   }
 
   // NOTE: no per-message embed loop here anymore — it re-embedded up to 40 past messages every run

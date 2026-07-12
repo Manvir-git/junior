@@ -27,8 +27,11 @@ export function themeOf(message) {
   return 'other'
 }
 
-// Junior is DOING or OFFERING something (not just telling HIM to do a chore).
-const ACTION_RE = /\b(i(?:'ve| have| ?'?ll| am)?\s*(drafted|found|ordered|booked|set up|scheduled|prepared|pulled up|lined up|dug up|checked|queued|got a|have a)|want me to|should i|i can (get|order|draft|book|find|set|pull|check|handle|sort|grab)|here'?s (what|the|how)|say (send it|the word)|i(?:'ve| have) (a|the) (draft|reply|order|option))\b/i
+// Junior is DOING or OFFERING something (not just telling HIM to do a chore). Widened 2026-07-12:
+// the old list missed common offer phrasings — "I pulled the key points… want the rundown?" and
+// "Found an issue I'm working on" are Junior WORKING, and the bar was eating them ("the assistant
+// sleeps all day"). Leading-verb clause starts (Found/Pulled/Drafted…) count as action too.
+const ACTION_RE = /\b(i(?:'ve| have| ?'?ll| am)?\s*(drafted|found|ordered|booked|set up|scheduled|prepared|pulled( up)?|lined up|dug up|checked|queued|got a|have a)|i pulled|i'?m working on|working on:|want me to|want (the|a) (rundown|summary|details?|breakdown|list)|shall i|should i|i can (get|order|draft|book|find|set|pull|check|handle|sort|grab)|here'?s (what|the|how)|say (send it|the word)|i(?:'ve| have) (a|the) (draft|reply|order|option))\b|(?:^|[.!?—]\s*)(found|pulled|drafted|queued|checked|prepared|lined up)\b/i
 // Concrete substance — numbers / currency / % / url / time / comparison / novelty markers = real info.
 const DATA_RE = /(₹|rs\.?\s?\d|\$\d|\d+\s?%|https?:\/\/|\b\d{1,2}:\d{2}\b|\b\d+\s?(mins?|hours?|hrs?|days?|km|kg|lpa)\b|\bversus\b|\bvs\.?\b|\bcheaper\b|\bannounced\b|\breleased\b|\bdropped\b|\bturns out\b)/i
 // The valueless-nag pattern: an imperative/advice aimed at HIM with no action from Junior.

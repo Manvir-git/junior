@@ -236,6 +236,31 @@ export async function onLocationEvent(event) {
       }
     } catch (e) { console.warn('[proactiveHooks] going-out-pending error:', e.message) }
   }
+
+  // Leaving home: weather heads-up — the data always sat in world_state (temp/desc/UV) but was
+  // never connected to the door. Umbrella for rain, water for heat, sun note for high UV.
+  // One line, 2h cooldown (canFire), topic 'weather heads-up' rides the validated lane: no
+  // value-bar lottery, but dedup/fatigue still stop it repeating.
+  if (goingOutOn && wasHome && !isHome && canFire(state, 'going_out_weather')) {
+    try {
+      const ws = JSON.parse(fs.readFileSync(path.join(JUNIOR_DIR, 'world_state.json'), 'utf8'))
+      const w = ws.weather || {}
+      const ageMin = w.asOf ? (Date.now() - new Date(w.asOf).getTime()) / 60000 : Infinity
+      if (ageMin < 120) {   // only speak from fresh weather — never guess
+        const tips = []
+        const desc = String(w.weatherDesc || '').toLowerCase()
+        if (/rain|drizzle|shower|thunder|storm/.test(desc)) tips.push('take an umbrella')
+        if (w.temp_C != null && w.temp_C >= 32) tips.push(`it's ${Math.round(w.temp_C)}°C — carry water`)
+        if (w.uvIndex != null && w.uvIndex >= 8 && !tips.length) tips.push(`UV is ${Math.round(w.uvIndex)} — harsh sun out there`)
+        if (tips.length) {
+          await deliver(`Heading out — ${tips.join(', ')}.${w.weatherDesc ? ` (${w.weatherDesc})` : ''}`,
+            { topic: 'weather heads-up', title: 'Junior · weather' })
+          markFired(state, 'going_out_weather')
+          writeState(state)
+        }
+      }
+    } catch (e) { console.warn('[proactiveHooks] going-out-weather error:', e.message) }
+  }
 }
 
 // Called by events.js when a coding session STARTS after a real break (>45 min without
