@@ -26,31 +26,25 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
     if (sess) log(`using your LeetCode session from Chrome profile "${sess.profileDir}" (${sess.storageState.cookies.length} cookies, session=${sess.hasSession})`)
   } catch (e) { log(`session lookup failed: ${e.message}`) }
 
-  fs.mkdirSync(PROFILE_DIR, { recursive: true })
-  let ctx
+  // CLEAN context created WITH his session (canonical Playwright storageState) — NOT a persistent
+  // profile: a persistent profile accumulates leftover/expired LeetCode cookies from prior runs that
+  // conflict with the fresh injection (the "worked once then signed-out" bug). A fresh context with
+  // exactly his cookies has no such conflict. We inject fresh every run, so persistence isn't needed.
+  let browser, ctx
   try {
-    ctx = await pw.chromium.launchPersistentContext(PROFILE_DIR, {
-      headless: false, viewport: { width: 1440, height: 900 },
-      args: ['--disable-blink-features=AutomationControlled'],
-    })
-  } catch (e) { return { ok: false, status: 'browser_busy', message: `Browser busy — try again in a minute. (${e.message.slice(0, 50)})` } }
-  const closeIn = (ms = 60000) => setTimeout(() => { try { ctx.close() } catch {} }, ms)
-  const page = ctx.pages()[0] || await ctx.newPage()
-  // Inject his session cookies (url form — CDP rejects the leading-dot domain form; add one at a
-  // time so one odd cookie can't sink the session cookie). Decrypt is now correct, so the session
-  // cookie comes through clean.
-  if (sess?.storageState?.cookies?.length) {
-    let injected = 0
-    for (const c of sess.storageState.cookies) {
+    browser = await pw.chromium.launch({ headless: false, args: ['--disable-blink-features=AutomationControlled'] })
+    const cookies = (sess?.storageState?.cookies || []).map(c => {
       const host = String(c.domain || '').replace(/^\./, '')
-      if (!c.name || c.value == null || !host) continue
-      const cookie = { name: c.name, value: c.value, url: `https://${host}${c.path && c.path !== '/' ? c.path : '/'}`,
-        secure: c.secure, httpOnly: c.httpOnly, sameSite: 'Lax' }
-      if (c.expires > 0) cookie.expires = c.expires
-      try { await ctx.addCookies([cookie]); injected++ } catch {}
-    }
-    log(`injected ${injected}/${sess.storageState.cookies.length} cookies`)
-  }
+      const ck = { name: c.name, value: String(c.value), url: `https://${host}${c.path && c.path !== '/' ? c.path : '/'}`,
+        secure: !!c.secure, httpOnly: !!c.httpOnly, sameSite: 'Lax' }
+      if (c.expires > 0) ck.expires = c.expires
+      return ck
+    }).filter(c => c.name && c.value != null && /^https:\/\/[^/]+/.test(c.url))
+    ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, storageState: { cookies, origins: [] } })
+    log(`session context: ${cookies.length} cookies`)
+  } catch (e) { return { ok: false, status: 'browser_busy', message: `Browser busy — try again in a minute. (${e.message.slice(0, 50)})` } }
+  const closeIn = (ms = 60000) => setTimeout(() => { try { browser.close() } catch {} }, ms)
+  const page = await ctx.newPage()
   try {
     log(`opening ${url}`)
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })
