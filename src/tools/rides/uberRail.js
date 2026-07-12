@@ -63,17 +63,31 @@ export async function bookUber(destination, { passengers = 1, onLog = () => {} }
       message: `Uber wants you to sign in — the window's open. Log into Uber once there (it sticks in my browser), then say "book me an uber to ${destination}" again and I'll run the whole booking.` }
   }
 
-  // The known steps, each a tight sub-goal. runComputerTask now stops rather than guess, so a step
-  // that can't be found returns stuck instead of clicking junk.
+  // DESTINATION step — special-cased because dropdown suggestions don't expose clean clickable
+  // labels. The reliable pattern for search-with-suggestions: click field → type → Down → Enter to
+  // lock the FIRST suggestion via keyboard (no fragile dropdown-item click).
+  log('step: destination (type + keyboard-select)')
+  const dest = await runComputerTask(
+    `On this Uber page, click the "Where to?" / destination search box and type "${destination}". Just get the text into the field — do NOT try to click a dropdown suggestion.`,
+    { onLog, maxSteps: 5, focusApp: browser })
+  if (!dest.ok) {
+    return { ok: false, status: 'stopped_at', step: 'destination', done: [],
+      message: `I opened Uber but couldn't find the "Where to?" box to type ${destination}. The window's open — click it and type, or tell me what to click.` }
+  }
+  await sleep(1600)                 // let the address suggestions load
+  await mac.key('down'); await sleep(400); await mac.key('return')   // select the first suggestion
+  await sleep(2000)
+  log('destination locked via keyboard')
+
+  // The remaining known steps, each a tight sub-goal that stops rather than guess.
   const steps = [
-    { name: 'destination', goal: `On this Uber page, click the "Where to?" / destination search box, type "${destination}", wait for the dropdown, and click the FIRST matching address suggestion. Do nothing else.`, cap: 8 },
     { name: 'pickup', goal: `On Uber, make sure the PICKUP is my current location. If there's a pickup field not set to my location, click it and choose "Current location" / the GPS option. If pickup is already my current location, do nothing and say done.`, cap: 6 },
     { name: 'prices', goal: `On Uber, click the button that proceeds to see ride prices/options (e.g. "Search", "See prices", "Done", or the confirm-destination button). Stop once the ride options list appears.`, cap: 6 },
     { name: 'ride', goal: `On Uber, ${passengers > 4 ? 'pick an option that fits ' + passengers + ' people (UberXL / Premier)' : 'select the standard cheapest ride (e.g. UberGo / Go / Auto)'} by clicking it. Do nothing else.`, cap: 6 },
     { name: 'confirm', goal: `On Uber, locate the final "Request"/"Confirm"/"Book" button so the ride is ready to book — but DO NOT click it. Just make sure it's visible, then say done.`, cap: 5 },
   ]
 
-  const doneSteps = []
+  const doneSteps = ['destination']
   for (const s of steps) {
     log(`step: ${s.name}`)
     const r = await runComputerTask(s.goal, { onLog, maxSteps: s.cap, focusApp: browser })
