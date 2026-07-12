@@ -16,59 +16,44 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
   const url = /^https?:/.test(problem) ? problem : `https://leetcode.com/problems/${slugify(problem)}/`
   const pw = await import('playwright')
 
-  // Chrome 136+ blocks driving his real profile (anti-cookie-theft, MACOS stays v10-encrypted). So
-  // build a Playwright storageState from his decrypted Chrome session and create Junior's OWN
-  // browser already authenticated as him — the canonical Playwright pattern, no re-login.
-  let sess = null
+  // PERSISTENT PROFILE + one real login. Copied cookies do NOT authenticate for LeetCode (verified:
+  // the session is device-bound, LeetCode's API returns signed-out for a transplanted session). What
+  // WORKS is a genuine login in Junior's OWN persistent browser — it sticks in ~/.junior/browser
+  // forever, so it's a one-time sign-in, then every run is automatic.
+  fs.mkdirSync(PROFILE_DIR, { recursive: true })
+  let ctx
   try {
-    const { chromeStorageStateFor } = await import('../../tools/chromePasswords.js')
-    sess = chromeStorageStateFor('leetcode.com')
-    if (sess) log(`using your LeetCode session from Chrome profile "${sess.profileDir}" (${sess.storageState.cookies.length} cookies, session=${sess.hasSession})`)
-  } catch (e) { log(`session lookup failed: ${e.message}`) }
-
-  // CLEAN context created WITH his session (canonical Playwright storageState) — NOT a persistent
-  // profile: a persistent profile accumulates leftover/expired LeetCode cookies from prior runs that
-  // conflict with the fresh injection (the "worked once then signed-out" bug). A fresh context with
-  // exactly his cookies has no such conflict. We inject fresh every run, so persistence isn't needed.
-  let browser, ctx
-  try {
-    browser = await pw.chromium.launch({ headless: false, args: ['--disable-blink-features=AutomationControlled'] })
-    const cookies = (sess?.storageState?.cookies || []).map(c => {
-      const host = String(c.domain || '').replace(/^\./, '')
-      const ck = { name: c.name, value: String(c.value), url: `https://${host}${c.path && c.path !== '/' ? c.path : '/'}`,
-        secure: !!c.secure, httpOnly: !!c.httpOnly, sameSite: 'Lax' }
-      if (c.expires > 0) ck.expires = c.expires
-      return ck
-    }).filter(c => c.name && c.value != null && /^https:\/\/[^/]+/.test(c.url))
-    ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, storageState: { cookies, origins: [] } })
-    log(`session context: ${cookies.length} cookies`)
+    ctx = await pw.chromium.launchPersistentContext(PROFILE_DIR, {
+      headless: false, viewport: { width: 1440, height: 900 },
+      args: ['--disable-blink-features=AutomationControlled'],
+    })
   } catch (e) { return { ok: false, status: 'browser_busy', message: `Browser busy — try again in a minute. (${e.message.slice(0, 50)})` } }
-  const closeIn = (ms = 60000) => setTimeout(() => { try { browser.close() } catch {} }, ms)
-  const page = await ctx.newPage()
+  const closeIn = (ms = 60000) => setTimeout(() => { try { ctx.close() } catch {} }, ms)
+  const page = ctx.pages()[0] || await ctx.newPage()
   try {
     log(`opening ${url}`)
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })
     await page.waitForTimeout(5000)   // editor + question hydrate
 
-    // Signed-in check: injected cookies take effect on the NEXT request, so if it looks signed out,
-    // reload once (cookies now sent) and re-check before giving up.
-    const isSignedOut = async () => await page.locator('a[href*="/accounts/login"]').first().isVisible().catch(() => false)
-    let signedOut = await isSignedOut()
-    if (signedOut && sess?.hasSession) {
-      log('signed-out on first paint — reloading with the injected session')
-      await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {})
-      await page.waitForTimeout(4000)
-      signedOut = await isSignedOut()
+    // Reliable auth check: LeetCode's own API says whether THIS browser is signed in (the DOM
+    // selector was ambiguous — a hidden login link read as signed-out even when authenticated).
+    const authedUser = async () => {
+      try {
+        const r = await page.evaluate(async () => {
+          const res = await fetch('/api/problems/all/', { credentials: 'include' })
+          const j = await res.json(); return j.user_name || ''
+        })
+        return r
+      } catch { return '' }
     }
-    if (signedOut) {
-      log('not signed in — parking for one manual login in Junior\'s own window (persists)')
-      closeIn(5 * 60 * 1000)   // give him time to complete a Google OAuth login
+    let user = await authedUser()
+    if (!user) {
+      log('not signed in — parking for one manual login in Junior\'s own window (persists forever)')
+      closeIn(6 * 60 * 1000)
       return { ok: false, status: 'login_needed',
-        message: sess?.hasSession
-          ? `I copied your LeetCode session from Chrome but it didn't take. Sign in once in THIS open window (it's my own browser — the login sticks here forever), then ask again.`
-          : `Sign in to LeetCode once in THIS open window — it's my own browser, so the login persists and every future "solve X on leetcode" runs fully automatic. (Or, for zero re-login, say "grant chrome cookies" and click Always Allow once — then I reuse your existing Chrome session.)` }
+        message: `Sign in to LeetCode once in THIS window that just opened — it's my own browser, so the login sticks and every future "solve X on leetcode" runs fully automatic (no login, no captcha). I'll wait ~6 min; take your time.` }
     }
-    log('signed in ✓')
+    log(`signed in ✓ as ${user}`)
 
     // Read the problem.
     const title = (await page.locator('div[data-cy="question-title"], .text-title-large').first().innerText().catch(() => '')) || (await page.title()).replace(/ - LeetCode.*/i, '')
