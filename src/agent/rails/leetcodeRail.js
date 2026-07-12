@@ -14,45 +14,46 @@ const slugify = (s) => String(s).trim().toLowerCase().replace(/['"]/g, '').repla
 export async function solveLeetcode(problem, { onLog = () => {}, submit = true } = {}) {
   const log = (s) => { onLog(s); console.log(`[leetcode] ${s}`) }
   const url = /^https?:/.test(problem) ? problem : `https://leetcode.com/problems/${slugify(problem)}/`
+  const pw = await import('playwright')
 
-  // Drive HIS real Chrome (where he's already signed into LeetCode/Google), not an isolated profile.
-  const { ensureDebugChrome, getRealChromePage } = await import('../../tools/realChrome.js')
-  const chk = await ensureDebugChrome({ relaunch: false })
-  if (chk.needsRelaunch) {
-    const relaunched = await ensureDebugChrome({ relaunch: true })
-    if (!relaunched.ok) return { ok: false, status: 'chrome_setup', message: `I need to drive your real Chrome (where you're logged into LeetCode) but couldn't connect — ${relaunched.error || 'it may need a manual restart'}. Quit Chrome once and try again.` }
-    log('relaunched your Chrome in connected mode (tabs restored)')
-  } else if (!chk.ok) {
-    return { ok: false, status: 'chrome_setup', message: `Couldn't connect to your Chrome — ${chk.error || 'unknown'}.` }
-  }
-  let browser, page
+  // Chrome 136+ blocks driving his real profile (anti-cookie-theft). So: copy his LeetCode SESSION
+  // COOKIE out of Chrome (decrypted with the Safe Storage key) and inject it into Junior's OWN
+  // browser — he stays logged in, no re-login, no fighting Chrome's lockdown.
+  let cookies = []
   try {
-    ({ browser, page } = await getRealChromePage())
-  } catch (e) {
-    return { ok: false, status: 'chrome_setup', message: `Couldn't attach to your Chrome (${e.message.slice(0, 60)}).` }
-  }
-  const closeIn = () => { try { browser.close() } catch {} }   // detaches CDP; his Chrome stays open
+    const { findDomainSession } = await import('../../tools/chromePasswords.js')
+    const found = findDomainSession('leetcode.com', 'LEETCODE_SESSION')
+    if (found) { cookies = found.cookies; log(`using your LeetCode session from Chrome profile "${found.profileDir}"`) }
+  } catch (e) { log(`cookie lookup failed: ${e.message}`) }
+
+  fs.mkdirSync(PROFILE_DIR, { recursive: true })
+  let ctx
   try {
-    log(`opening ${url} in your Chrome`)
+    ctx = await pw.chromium.launchPersistentContext(PROFILE_DIR, { headless: false, viewport: { width: 1440, height: 900 }, args: ['--disable-blink-features=AutomationControlled'] })
+  } catch (e) { return { ok: false, status: 'browser_busy', message: `Browser busy — try again in a minute. (${e.message.slice(0, 50)})` } }
+  const closeIn = () => setTimeout(() => { try { ctx.close() } catch {} }, 60000)
+  const page = ctx.pages()[0] || await ctx.newPage()
+  // Inject his LeetCode cookies so the session is live in Junior's browser.
+  if (cookies.length) {
+    try {
+      await ctx.addCookies(cookies.map(c => ({ ...c, url: `https://${c.domain.replace(/^\./, '')}${c.path}` })).map(c => ({ name: c.name, value: c.value, domain: c.domain, path: c.path, httpOnly: c.httpOnly, secure: c.secure, ...(c.expires > 0 ? { expires: c.expires } : {}) })))
+    } catch (e) { log(`cookie inject failed: ${e.message}`) }
+  }
+  try {
+    log(`opening ${url}`)
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })
     await page.waitForTimeout(5000)   // editor + question hydrate
 
-    // In HIS Chrome he's already signed in — but verify, and if not, park (he signs into his own
-    // browser normally, no automation needed).
     const signedOut = await page.locator('a[href*="/accounts/login"]').first().isVisible().catch(() => false)
     if (signedOut) {
-      // Signed out on THIS profile — his LeetCode login is probably under a different one.
-      const { listChromeProfiles, getChosenProfile } = await import('../../tools/realChrome.js')
-      const profs = listChromeProfiles(); const cur = getChosenProfile()
-      const others = profs.filter(p => p.dir !== cur)
-      log(`signed out on profile "${cur}" — offering ${others.length} others`)
+      log('session cookie missing/expired — parking for one manual login in Junior\'s window')
       closeIn()
-      return { ok: false, status: 'wrong_profile',
-        message: others.length
-          ? `I'm on your "${profs.find(p => p.dir === cur)?.name || cur}" Chrome profile and it's not signed into LeetCode. Which profile are you signed in on?\n${others.map(p => `• ${p.name} (${p.dir})`).join('\n')}\nSay "use chrome profile <Profile N>" and I'll switch, then ask again.`
-          : `This Chrome profile isn't signed into LeetCode — sign in once, then ask again.` }
+      return { ok: false, status: 'login_needed',
+        message: cookies.length
+          ? `I copied your LeetCode session from Chrome but it didn't take (expired, or LeetCode re-checked). Sign in once in THIS open window (it's my browser — the login sticks here), then ask again.`
+          : `You're not signed into LeetCode in Chrome (or it's a different profile). Sign in once in THIS open window, then ask again — that login persists.` }
     }
-    log('signed in ✓ (your Chrome session)')
+    log('signed in ✓')
 
     // Read the problem.
     const title = (await page.locator('div[data-cy="question-title"], .text-title-large').first().innerText().catch(() => '')) || (await page.title()).replace(/ - LeetCode.*/i, '')

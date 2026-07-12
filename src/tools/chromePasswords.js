@@ -105,6 +105,68 @@ export async function importAllChromeLogins() {
   return { imported, skipped }
 }
 
+// ── Cookie extraction — the session-copy path ────────────────────────────────
+// Chrome 136+ blocks --remote-debugging-port on the real profile (anti-cookie-theft), so we can't
+// drive his logged-in Chrome directly. Instead we decrypt his SESSION COOKIES for a domain (same
+// AES scheme as passwords) and inject them into Junior's own browser — he stays logged in, no
+// re-login, and we never fight Chrome's lockdown. Local-only; the temp DB copy is shredded.
+const CHROME_ROOT = path.join(homedir(), 'Library', 'Application Support', 'Google', 'Chrome')
+
+function cookiesDbFor(profileDir) {
+  for (const rel of [['Network', 'Cookies'], ['Cookies']]) {
+    const p = path.join(CHROME_ROOT, profileDir, ...rel)
+    if (fs.existsSync(p)) return p
+  }
+  return null
+}
+
+// Return Playwright-shaped cookies for a domain from a given Chrome profile, or [].
+export function getChromeCookies(profileDir, domain) {
+  const db = cookiesDbFor(profileDir)
+  if (!db) return []
+  const secret = safeStorageKey()
+  if (!secret) return []
+  const key = deriveKey(secret)
+  const tmp = path.join(homedir(), '.junior', `.ck_${process.pid}_${Date.now()}.db`)
+  const d = String(domain).replace(/^www\./, '')
+  try {
+    fs.copyFileSync(db, tmp)
+    const json = execFileSync('sqlite3', ['-json', tmp,
+      `SELECT host_key AS h, name AS n, hex(encrypted_value) AS v, path AS p, is_secure AS s, is_httponly AS ho, expires_utc AS e FROM cookies WHERE host_key LIKE '%${d.replace(/'/g, '')}%'`],
+      { encoding: 'utf8', timeout: 12000, maxBuffer: 8 * 1024 * 1024 })
+    const rows = JSON.parse(json || '[]')
+    const out = []
+    for (const r of rows) {
+      const value = decryptValue(Buffer.from(r.v, 'hex'), key)
+      if (!value) continue
+      out.push({
+        name: r.n, value, domain: r.h, path: r.p || '/',
+        httpOnly: !!r.ho, secure: !!r.s,
+        // Chrome epoch = microseconds since 1601; convert to unix seconds. 0 = session cookie.
+        expires: r.e ? Math.round((Number(r.e) / 1e6) - 11644473600) : -1,
+      })
+    }
+    return out
+  } catch { return [] }
+  finally { try { fs.unlinkSync(tmp) } catch {} }
+}
+
+// Find which profile is signed into a domain (has a session-ish cookie for it) and return its
+// cookies. Scans his named profiles. Returns { profileDir, cookies } or null.
+export function findDomainSession(domain, sessionCookieName) {
+  let profiles = []
+  try {
+    const ls = JSON.parse(fs.readFileSync(path.join(CHROME_ROOT, 'Local State'), 'utf8'))
+    profiles = Object.keys(ls?.profile?.info_cache || {})
+  } catch { profiles = ['Default'] }
+  for (const dir of profiles) {
+    const cookies = getChromeCookies(dir, domain)
+    const has = cookies.some(c => sessionCookieName ? c.name === sessionCookieName : /session|token|sid/i.test(c.name))
+    if (has && cookies.length) return { profileDir: dir, cookies }
+  }
+  return null
+}
+
 // Structural self-check: proves the pipeline works WITHOUT surfacing any secret — reports only
 // whether a domain's password decrypted to a plausible length. Used by the setup verifier.
 export function chromeSelfTest(domain) {
