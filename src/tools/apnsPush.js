@@ -54,7 +54,7 @@ function getProvider(cfg, production) {
 export function isApnsConfigured() { return !!loadConfig() && loadTokens().length > 0 }
 
 // Send a push to ALL registered devices. Returns { ok, sent, error? }. Same shape as Pushover sendPush.
-export async function sendApnsPush({ title, body, data = {}, badge, sound = 'default' }) {
+export async function sendApnsPush({ title, body, data = {}, badge, sound = 'default', category = null }) {
   try { const { getControl } = await import('../config/controls.js'); if (!getControl('delivery.push')) return { ok: false, reason: 'push disabled' } } catch {}
   const cfg = loadConfig()
   if (!cfg) return { ok: false, error: 'APNs not configured — add ~/.junior/apns_config.json + ~/.junior/apns_key.p8' }
@@ -68,6 +68,9 @@ export async function sendApnsPush({ title, body, data = {}, badge, sound = 'def
       note.sound = sound
       if (badge != null) note.badge = badge
       note.pushType = 'alert'
+      // category maps to the phone-side registered actions (e.g. SCREEN_APPROVAL → Approve/Deny
+      // buttons on the notification). mutableContent lets the app tweak it before display.
+      if (category) { note.category = category; note.mutableContent = 1 }
       note.payload = data || {}
       return note
     }

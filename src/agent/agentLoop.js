@@ -2634,6 +2634,20 @@ async function agentLoop(userMessage, userId, opts = {}) {
     }
   } catch (e) { console.error('[wc] weather-gate error:', e.message) }
 
+  // ── PRE: APPROVAL — "approve" / "deny" / "approve <otp>" resolves a pending sensitive-action
+  // request (password/OTP/captcha) from an autonomous screen task.
+  try {
+    const ap = userMessage.match(/^\s*(approve|allow|yes do it|deny|reject|no don'?t)\s*(\d{4,8})?\s*$/i)
+    if (ap) {
+      const { pendingApprovals, resolveApproval } = await import('../tools/screen/approvalGate.js')
+      if (pendingApprovals().length) {
+        const deny = /deny|reject|no/i.test(ap[1])
+        const r = resolveApproval({ decision: deny ? 'deny' : 'approve', value: ap[2] || null })
+        return r.ok ? (deny ? `Okay — cancelled that step.` : `Approved — continuing.`) : `Nothing's waiting for approval right now.`
+      }
+    }
+  } catch (e) { console.error('[wc] approval gate error:', e.message) }
+
   // ── PRE: SCREEN CONTROL — Junior's hands+eyes on the REAL screen (any app). "what's on my
   // screen" → vision; "click <label>" / "type <text>" / "press <combo>" → real actions.
   try {

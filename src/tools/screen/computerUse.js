@@ -62,7 +62,33 @@ async function decideFromVision(goal, history) {
   catch { return { action: 'stuck', why: 'vision unparseable' } }
 }
 
-const NEVER_FILL = /password|passcode|otp|one.?time|cvv|cvc|pin\b|card number|secure/i
+const SENSITIVE = /password|passcode|otp|one.?time|cvv|cvc|pin\b|card number|secure/i
+
+// Handle a sensitive field WITH permission (Manvir's rule: do it, but ask first). Fetches the value
+// Junior can (OTP from Messages, password from the vault), asks him to approve, and on yes fills it.
+async function fillSensitive(el, wantText, goal) {
+  const { requestApproval } = await import('./approvalGate.js')
+  const label = (el?.label || '') + ' ' + (wantText || '')
+  let kind = 'action', value = wantText || null, prompt = ''
+  if (/otp|one.?time|code/i.test(label)) {
+    kind = 'otp'
+    try { const { waitForOTP } = await import('../otpReader.js'); const o = await waitForOTP({ waitSec: 25 }); if (o?.code) value = o.code } catch {}
+    prompt = value ? `Enter the OTP ${value} for "${goal}"?` : `Waiting for an OTP to enter for "${goal}" — approve when it arrives?`
+  } else if (/password|passcode/i.test(label)) {
+    kind = 'password'
+    prompt = `Sign in (enter your saved password) for "${goal}"?`
+    // password value comes from the vault by domain/app at fill time — not shown to him
+  } else if (/cvv|cvc|card/i.test(label)) {
+    kind = 'card'; prompt = `Enter your card details for "${goal}"?`
+  } else { prompt = `Enter sensitive info for "${goal}"?` }
+
+  const { approved, value: approvedVal } = await requestApproval({ kind, prompt, value })
+  if (!approved) return { filled: false }
+  const toType = approvedVal || value
+  if (!toType) return { filled: false, reason: 'no value available' }
+  await mac.click(el.x, el.y); await new Promise(r => setTimeout(r, 120)); await mac.type(String(toType))
+  return { filled: true }
+}
 
 // ── The loop ────────────────────────────────────────────────────────────────────
 export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_STEPS } = {}) {
@@ -134,13 +160,20 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
       } else if (decision._vision && decision.action === 'click') {
         await mac.click(decision.x, decision.y); history.push(`clicked ${decision.x},${decision.y}`)
       } else if (decision._vision && decision.action === 'type') {
-        if (NEVER_FILL.test(decision.text || '')) return sensitive(goal, step)
+        if (SENSITIVE.test(decision.text || '')) { history.push('(sensitive — asked permission)'); continue }
         await mac.type(decision.text); typed.add(norm(decision.text)); history.push(`typed "${String(decision.text).slice(0, 20)}"`)
       } else {
         const el = elements[decision.i]
         if (!el) { history.push('(bad index)'); continue }
         if (decision.action === 'type') {
-          if (NEVER_FILL.test(el.label) || NEVER_FILL.test(decision.text || '')) return sensitive(goal, step)
+          if (SENSITIVE.test(el.label) || SENSITIVE.test(decision.text || '')) {
+            log('sensitive field — asking your permission (push + chat)')
+            const r = await fillSensitive(el, decision.text, goal)
+            history.push(r.filled ? '(filled sensitive field with your OK)' : '(sensitive field — you declined or no value)')
+            if (!r.filled) return { ok: false, status: 'awaiting_you', message: `"${goal}" is paused at a ${el.label.slice(0, 24)} field — approve it (push or say "approve") or fill that one field yourself, then say continue.`, steps: step + 1 }
+            typed.add(norm(decision.text || ''))
+            await sleep(400); lastFingerprint = ''; continue
+          }
           await mac.click(el.x, el.y); await sleep(120); await mac.type(decision.text)
           typed.add(norm(decision.text))
           history.push(`typed "${String(decision.text).slice(0, 20)}" in ${el.label}`)

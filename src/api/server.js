@@ -560,6 +560,20 @@ function runTaskBackground(goal, id, opts) {
   })
 }
 
+// Screen-task approval — the phone's notification Approve/Deny buttons (and the app) POST here to
+// unblock a paused sensitive action (password/OTP/captcha). {decision:'approve'|'deny', value?}.
+app.post('/screen/approve', auth, async (req, res) => {
+  try {
+    const { id = null, decision = 'approve', value = null } = req.body || {}
+    const { resolveApproval } = await import('../tools/screen/approvalGate.js')
+    res.json(resolveApproval({ id, decision, value }))
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.get('/screen/approvals', auth, async (_req, res) => {
+  try { const { pendingApprovals } = await import('../tools/screen/approvalGate.js'); res.json({ pending: pendingApprovals() }) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 app.post('/task', auth, (req, res) => {
   const { goal, autopilot = false } = req.body || {}
   if (!goal?.trim()) return res.status(400).json({ error: 'goal required' })
