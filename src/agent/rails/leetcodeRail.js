@@ -48,10 +48,20 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
     }
     let user = await authedUser()
     if (!user) {
-      log('not signed in — parking for one manual login in Junior\'s own window (persists forever)')
-      closeIn(6 * 60 * 1000)
-      return { ok: false, status: 'login_needed',
-        message: `Sign in to LeetCode once in THIS window that just opened — it's my own browser, so the login sticks and every future "solve X on leetcode" runs fully automatic (no login, no captcha). I'll wait ~6 min; take your time.` }
+      // WAIT (window stays open) and poll for his login — up to 5 min. This is what keeps the
+      // window alive: the function awaits here instead of returning, so the browser can't be
+      // killed by the caller. The moment he signs in, we detect it and continue to solve.
+      log('not signed in — the window is open; sign in and I\'ll continue automatically (waiting up to 5 min)')
+      for (let i = 0; i < 60 && !user; i++) {
+        await page.waitForTimeout(5000)
+        user = await authedUser()
+        if (i % 4 === 3 && !user) log(`still waiting for you to sign in… (${Math.round((60 - i) * 5 / 60)} min left)`)
+      }
+      if (!user) {
+        closeIn(1000)
+        return { ok: false, status: 'login_needed',
+          message: `I waited 5 min but didn't see a LeetCode login. Say "solve valid parentheses on leetcode" again when you're ready to sign in — the window stays open while I wait.` }
+      }
     }
     log(`signed in ✓ as ${user}`)
 
