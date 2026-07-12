@@ -2660,6 +2660,24 @@ async function agentLoop(userMessage, userId, opts = {}) {
     }
   } catch (e) { console.error('[wc] pw-import gate error:', e.message) }
 
+  // ── PRE: CHROME PROFILES — list / choose which Chrome profile Junior drives (his LeetCode/
+  // Google logins live under a specific profile, not the "Person 1" default).
+  try {
+    if (/\b(list|show|which)\b.*\bchrome profiles?\b/i.test(userMessage)) {
+      const { listChromeProfiles, getChosenProfile } = await import('../tools/realChrome.js')
+      const profs = listChromeProfiles(); const cur = getChosenProfile()
+      if (!profs.length) return `I don't see any Chrome profiles.`
+      return `Your Chrome profiles:\n${profs.map(p => `• ${p.name} (${p.dir})${p.dir === cur ? '  ← currently using' : ''}`).join('\n')}\nSay "use chrome profile <name or Profile N>" to switch — pick the one you're signed into LeetCode on.`
+    }
+    const up = userMessage.match(/use chrome profile\s+(.+?)\s*$/i)
+    if (up) {
+      const { setChosenProfile } = await import('../tools/realChrome.js')
+      const hit = setChosenProfile(up[1].trim())
+      return hit ? `Done — I'll drive your "${hit.name}" profile (${hit.dir}) now. Try "solve two sum on leetcode".`
+                 : `No profile matches "${up[1].trim()}". Say "list chrome profiles" to see the exact names.`
+    }
+  } catch (e) { console.error('[wc] chrome-profile gate error:', e.message) }
+
   // ── PRE: LEETCODE — "solve two sum on leetcode" → the deterministic rail: open → read →
   // Claude writes the solution → Run → Submit. Backgrounded; verdict arrives in chat.
   try {

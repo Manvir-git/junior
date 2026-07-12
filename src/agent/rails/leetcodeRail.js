@@ -41,10 +41,16 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
     // browser normally, no automation needed).
     const signedOut = await page.locator('a[href*="/accounts/login"]').first().isVisible().catch(() => false)
     if (signedOut) {
-      log('his Chrome is signed out of LeetCode — parking')
+      // Signed out on THIS profile — his LeetCode login is probably under a different one.
+      const { listChromeProfiles, getChosenProfile } = await import('../../tools/realChrome.js')
+      const profs = listChromeProfiles(); const cur = getChosenProfile()
+      const others = profs.filter(p => p.dir !== cur)
+      log(`signed out on profile "${cur}" — offering ${others.length} others`)
       closeIn()
-      return { ok: false, status: 'login_needed',
-        message: `Your Chrome isn't signed into LeetCode right now — sign in there once (however you normally do), then say "solve two sum on leetcode". I'm using your real Chrome now, so your session just works.` }
+      return { ok: false, status: 'wrong_profile',
+        message: others.length
+          ? `I'm on your "${profs.find(p => p.dir === cur)?.name || cur}" Chrome profile and it's not signed into LeetCode. Which profile are you signed in on?\n${others.map(p => `• ${p.name} (${p.dir})`).join('\n')}\nSay "use chrome profile <Profile N>" and I'll switch, then ask again.`
+          : `This Chrome profile isn't signed into LeetCode — sign in once, then ask again.` }
     }
     log('signed in ✓ (your Chrome session)')
 
