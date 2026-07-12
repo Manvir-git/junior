@@ -2603,6 +2603,14 @@ async function agentLoop(userMessage, userId, opts = {}) {
     }
   } catch (e) { console.error('[wc] teach-gate error:', e.message) }
 
+  // ── PRE: purchase-clarify binding — Junior asked shopping questions in chat; this message is
+  // the answers. Escape hatch inside (a clear new command NEVER gets swallowed — draft-loop lesson).
+  try {
+    const { maybeBindAnswer } = await import('../intelligence/imagePurchase.js')
+    const ack = await maybeBindAnswer(userMessage)
+    if (ack) { setFocus(wc, 'purchase research'); saveWC(wc); return ack }
+  } catch (e) { console.error('[wc] purchase-bind error:', e.message) }
+
   // ── PRE: WEATHER — always tool-backed, never a fabricated context answer ──
   // Weather used to rely on the LLM choosing webSearch; it often answered from the injected GPS
   // location ("Pathlawa") without calling anything, then failed to place the hamlet. Deterministic

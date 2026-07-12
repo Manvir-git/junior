@@ -783,6 +783,38 @@ app.post('/chat/image', auth, imageUpload.single('image'), async (req, res) => {
       }
     } catch (e) { console.error('[chat/image] card path error:', e.message) }
 
+    // PURCHASE PHOTO → "I want to buy this / a skin for this laptop": vision identifies the EXACT
+    // product (brand/model/color) first, then purchase research runs with that identity baked in.
+    // Smart follow-ups (printed or plain? budget?) arrive in chat; his next reply binds as answers.
+    try {
+      const { isImagePurchase, identifyPrompt, parseIdentity, buildGoal, startImagePurchase } = await import('../intelligence/imagePurchase.js')
+      if (isImagePurchase(userText)) {
+        const ext2 = mimeType.includes('png') ? '.png' : mimeType.includes('webp') ? '.webp'
+                   : mimeType.includes('heic') ? '.heic' : mimeType.includes('gif') ? '.gif' : '.jpg'
+        const idCopy = `${req.file.path}_id${ext2}`
+        await fs.copyFile(req.file.path, idCopy)
+        let ident = null
+        try {
+          const { claudeCLI } = await import('../agent/claudeCLI.js')
+          const r = await claudeCLI(identifyPrompt(idCopy, userText), { model: 'claude-haiku-4-5-20251001', timeout: 60000, cwd: UPLOADS_DIR })
+          ident = parseIdentity(r?.ok ? r.text : '')
+        } catch (e) { console.warn('[chat/image] product identify failed:', e.message) }
+        finally { try { await fs.unlink(idCopy) } catch {} }
+        const goal = buildGoal(userText, ident)
+        const product = ident?.product
+          ? `${ident.product}${ident.color && !/unknown|n\/a/i.test(ident.color) ? ` (${ident.color})` : ''}`
+          : 'item in the photo'
+        await startImagePurchase({ goal, product })
+        const reply2 = ident?.product
+          ? `That's a ${product}. On it — finding the right options; I'll ask you a couple of quick things here if I need them.`
+          : `Couldn't pin the exact model from the photo, but I'm on it — researching from what I can see, and I'll check the details with you here.`
+        try { await fs.unlink(req.file.path) } catch {}
+        appendChat('user', userText, { imageRef: true })
+        appendChat('assistant', reply2)
+        return res.json({ reply: reply2 })
+      }
+    } catch (e) { console.error('[chat/image] purchase path error:', e.message) }
+
     let reply = ''
     // 1) Claude Code CLI on the Max subscription — the CLI's Read tool handles images natively,
     //    $0 API cost, and it's the path that actually works (the API key here is stale and the
