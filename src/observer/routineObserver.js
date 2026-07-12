@@ -93,9 +93,57 @@ export async function getCurrentState() {
 export function learnRoutine() {
   const schedule = loadSchedule()
   const now = Date.now()
-  const cutoff = now - 60 * 86400000 // 60 days of history
+  // 21 days, not 60: a two-month average is why "Junior never changed my wake time" — real
+  // habit shifts were drowned by stale history.
+  const cutoff = now - 21 * 86400000
 
-  // ── 1. Wake time = first Mac activity after 5am each day ──────────────────
+  // ── 0. REAL sleep first: HealthKit records (health_history daily entries + live snapshot).
+  // Mac activity is a PROXY for wake/sleep; the phone measures the actual thing. Prefer it
+  // whenever we have ≥3 real records in the window.
+  const hkWake = [], hkBed = []
+  try {
+    const seen = new Set()
+    const pushRec = (endT, startT, mins) => {
+      if (!endT) return
+      const end = new Date(endT)
+      if (isNaN(end) || end.getTime() < cutoff) return
+      const dayKey = end.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+      if (seen.has(dayKey)) return
+      seen.add(dayKey)
+      hkWake.push(end.getHours() * 60 + end.getMinutes())
+      const bed = startT ? new Date(startT) : (mins ? new Date(end.getTime() - mins * 60000) : null)
+      if (bed && !isNaN(bed)) hkBed.push(bed.getHours() * 60 + bed.getMinutes())
+    }
+    try {
+      const hist = JSON.parse(fs.readFileSync(path.join(JUNIOR_DIR, 'health_history.json'), 'utf8'))
+      for (const d of Object.values(hist)) pushRec(d.sleepEnd, d.sleepStart, d.sleepMinutes)
+    } catch {}
+    try {
+      const snap = JSON.parse(fs.readFileSync(path.join(JUNIOR_DIR, 'health_snapshot.json'), 'utf8'))
+      if (snap.sleep) {
+        pushRec(snap.sleep.endTime, snap.sleep.startTime, snap.sleep.asleepMinutes)
+        // Self-healing backfill: the server's history upsert misses sleep on some ingestion
+        // paths (today's entry had HR/steps but no sleep) — without this, real records never
+        // accumulate and the learner stays on the Mac proxy forever.
+        if (snap.sleep.endTime) {
+          const hp = path.join(JUNIOR_DIR, 'health_history.json')
+          let hist2 = {}
+          try { hist2 = JSON.parse(fs.readFileSync(hp, 'utf8')) } catch {}
+          const dk = new Date(snap.sleep.endTime).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+          const e = hist2[dk] ?? {}
+          if (e.sleepEnd !== snap.sleep.endTime) {
+            e.sleepEnd = snap.sleep.endTime
+            if (snap.sleep.startTime) e.sleepStart = snap.sleep.startTime
+            if (snap.sleep.asleepMinutes != null) e.sleepMinutes = snap.sleep.asleepMinutes
+            hist2[dk] = e
+            fs.writeFileSync(hp, JSON.stringify(hist2, null, 2))
+          }
+        }
+      }
+    } catch {}
+  } catch {}
+
+  // ── 1. Wake time = first Mac activity after 5am each day (FALLBACK proxy) ──
   const wakeTimes = []
   const sleepTimes = []
   const macByDay = groupMacByDay(cutoff)
@@ -138,10 +186,12 @@ export function learnRoutine() {
   const pings = loadPings(cutoff)
   const placePatterns = buildPlacePatterns(pings)
 
-  // ── 4. Persist ────────────────────────────────────────────────────────────
+  // ── 4. Persist — REAL sleep data wins over the Mac-activity proxy ──────────
   const typical = {}
-  if (wakeTimes.length >= 5)  typical.wake  = minutesToTime(circularAvg(wakeTimes))
-  if (sleepTimes.length >= 5) typical.sleep = minutesToTime(circularAvg(sleepTimes))
+  if (hkWake.length >= 3)         { typical.wake = minutesToTime(circularAvg(hkWake)); typical.wake_source = 'healthkit' }
+  else if (wakeTimes.length >= 5) { typical.wake = minutesToTime(circularAvg(wakeTimes)); typical.wake_source = 'mac-proxy' }
+  if (hkBed.length >= 3)           { typical.sleep = minutesToTime(circularAvg(hkBed)); typical.sleep_source = 'healthkit' }
+  else if (sleepTimes.length >= 5) { typical.sleep = minutesToTime(circularAvg(sleepTimes)); typical.sleep_source = 'mac-proxy' }
   if (avgDailyCoding > 0)     typical.daily_coding_mins = avgDailyCoding
 
   schedule.routine = {
