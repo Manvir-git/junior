@@ -90,17 +90,23 @@ export async function onSystemStateUpdate(prev, curr) {
   const charging = curr.charging
 
   if (pct != null && !charging) {
+    // Cooldown is persisted BEFORE delivering: deliver() used to kill this whole process
+    // (server.js import → security-gate exit(1)) before markFired ever ran, so every pm2
+    // restart re-fired the same alert — 82 "battery at 18%" messages. Marking first means a
+    // crash mid-delivery costs one missed alert, never a spam loop.
     // Crossed below 10% → critical
     if (pct <= 10 && (prev?.batteryLevel == null || Math.round(prev.batteryLevel * 100) > 10) && canFire(state, 'mac_critical')) {
+      markFired(state, 'mac_critical')
+      writeState(state)
       const raw = execSync('pmset -g batt', { encoding: 'utf8', timeout: 2000 })
       const timeLeft = raw.match(/(\d+:\d+) remaining/)
       const note = timeLeft ? ` (${timeLeft[1]} left)` : ''
       await deliver(`Mac battery critical: ${pct}%${note}. Plug in now.`, { topic: 'battery', title: 'Battery' })
-      markFired(state, 'mac_critical')
-      writeState(state)
     }
     // Crossed below 25% → low (check calendar context)
     else if (pct <= 25 && (prev?.batteryLevel == null || Math.round(prev.batteryLevel * 100) > 25) && canFire(state, 'mac_low')) {
+      markFired(state, 'mac_low')
+      writeState(state)
       const events = getUpcomingEvents(2)
       if (events.length) {
         const ev = events[0]
@@ -111,8 +117,6 @@ export async function onSystemStateUpdate(prev, curr) {
       } else {
         await deliver(`Mac battery at ${pct}%. Consider plugging in.`, { topic: 'battery', title: 'Battery' })
       }
-      markFired(state, 'mac_low')
-      writeState(state)
     }
   }
 

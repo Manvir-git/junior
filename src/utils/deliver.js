@@ -72,6 +72,24 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
   const isTxn = transactional || TRANSACTIONAL.test(topic)
   const isValidatedLane = !isTxn && VALIDATED_LANE.test(topic)
 
+  // Machine-gun guard: even transactional messages must not repeat VERBATIM within 10 minutes.
+  // Asking for the same login twice is legitimate — but the identical byte-for-byte alert seconds
+  // apart is always a bug upstream (a crash-looping process boot-firing), never a real ask. This
+  // is the floor that holds no matter which pipeline breaks next.
+  if (isTxn) {
+    try {
+      const guardFile = join(homedir(), '.junior', 'txn_recent.json')
+      let g = {}
+      try { g = JSON.parse(fs.readFileSync(guardFile, 'utf8')) } catch {}
+      const now = Date.now()
+      for (const k of Object.keys(g)) if (now - g[k] > 10 * 60 * 1000) delete g[k]
+      const key = clean.toLowerCase().slice(0, 160)
+      if (g[key]) { console.log(`[deliver] txn exact-repeat within 10min suppressed: "${clean.slice(0, 50)}…"`); logOutcome('held', topic, clean, 'txn-exact-repeat'); return 'txn-repeat' }
+      g[key] = now
+      fs.writeFileSync(guardFile, JSON.stringify(g))
+    } catch {}
+  }
+
   // Single dedup chokepoint (proactive only): Junior's two proactive systems double-spoke. Drop
   // anything semantically equal to what was said in the last 72h (same-day rewordings AND the
   // next-morning re-run of yesterday's story), then apply the fatigue gate: one nudge per
@@ -151,8 +169,14 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
 
   // Route to the device Manvir is actually ON. Phone foreground (app open) → talk in-app; at the
   // Mac (recent input) → speak here; away/locked → APNs push to the lock screen.
+  // ONLY the api process may touch server.js: importing it anywhere else BOOTS the whole API at
+  // module load — and its security gate process.exit(1)s when JWT secrets aren't in that process's
+  // env. That killed junior-events mid-delivery, its cooldown never persisted, and pm2's restart
+  // loop re-fired the same battery alert every ~25s (82 messages). try/catch can't catch exit().
   let phoneForeground = false, sendToPhone = null
-  try { const m = await import('../api/server.js'); phoneForeground = m.isPhoneConnected?.() || false; sendToPhone = m.sendToPhone } catch {}
+  if (process.env.name === 'junior-api') {
+    try { const m = await import('../api/server.js'); phoneForeground = m.isPhoneConnected?.() || false; sendToPhone = m.sendToPhone } catch {}
+  }
 
   let target = 'phone-push'
   try {
