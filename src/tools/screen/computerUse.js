@@ -1,0 +1,158 @@
+// computerUse — the autonomous screen agent. Give it a goal ("post this photo on Instagram",
+// "reply to mom", "open Notes and write X") and it drives the REAL screen to do it: perceive
+// (accessibility elements + coordinates, screenshot for vision) → decide the next action → act via
+// mac_control → verify → repeat until done or stuck.
+//
+// GEMMA-FIRST: the AX element list is a numbered, labelled, coordinate-tagged menu, so the local
+// model picks by number for ordinary UIs (free, fast). Escalates to Claude VISION only when the
+// screen is canvas-heavy (few AX elements) or gemma stalls — same free-then-smart pattern as the
+// LeetCode rail.
+
+import { mac, screenRead } from './macControl.js'
+
+const MAX_STEPS = 24
+const stripThought = (s) => String(s || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
+
+// ── App launching ──────────────────────────────────────────────────────────────
+async function launchApp(name) {
+  try { const { openApp } = await import('../macActions.js'); return await openApp(name) } catch { return null }
+}
+
+// ── Decide the next action from the element list (gemma) ────────────────────────
+async function decideFromElements(goal, app, elements, history) {
+  const { callLLM } = await import('../../agent/callLLM.js')
+  const { MODELS } = await import('../../constants.js')
+  const list = elements.map(e => `${e.i}: [${e.role}${e.field ? '/field' : ''}] "${e.label}"`).join('\n')
+  const done = history.length ? `\nAlready did: ${history.slice(-6).join(' → ')}` : ''
+  const prompt = `You are operating a Mac to accomplish a goal by controlling the real screen. Pick the SINGLE best next action.
+
+GOAL: ${goal}
+FRONT APP: ${app}${done}
+
+INTERACTIVE ELEMENTS on screen (pick by number):
+${list || '(none detected — the screen may be canvas/image-based)'}
+
+Reply with ONLY one JSON object:
+- click an element:   {"action":"click","i":<number>}
+- type into a field:  {"action":"type","i":<number>,"text":"..."}   (click/focus it first if needed)
+- press keys:         {"action":"key","combo":"cmd+c"}   (return, tab, esc, cmd+v, cmd+f …)
+- open an app:        {"action":"open","app":"Instagram"}
+- scroll:             {"action":"scroll","dy":-400}
+- the goal is done:   {"action":"done"}
+- genuinely stuck:    {"action":"stuck","why":"..."}
+
+Rules: NEVER type into a field labelled password/OTP/CVV/PIN. Do NOT repeat an action under "Already did" that changed nothing — pick differently. One step only.`
+  try {
+    let r = await callLLM([{ role: 'user', content: prompt }], null, MODELS.GEMMA, 0)
+    r = stripThought(typeof r === 'string' ? r : r?.content ?? '')
+    const j = JSON.parse(r.slice(r.indexOf('{'), r.lastIndexOf('}') + 1))
+    return j.action ? j : { action: 'stuck', why: 'no decision' }
+  } catch { return { action: 'stuck', why: 'could not decide' } }
+}
+
+// ── Vision decide (Claude) — when the AX tree is thin (canvas apps) or gemma stalls ────
+async function decideFromVision(goal, history) {
+  const done = history.length ? ` Already did: ${history.slice(-5).join(', ')}.` : ''
+  const r = await screenRead(
+    `I'm controlling this Mac to: "${goal}".${done} Look at the screen and tell me the SINGLE next action as JSON only: ` +
+    `{"action":"click","x":<px>,"y":<px>} or {"action":"type","text":"..."} or {"action":"key","combo":"return"} or {"action":"done"} or {"action":"stuck","why":"..."}. ` +
+    `Give real pixel coordinates for clicks.`)
+  if (!r.ok) return { action: 'stuck', why: 'vision failed' }
+  try { const t = r.text; return JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1)) }
+  catch { return { action: 'stuck', why: 'vision unparseable' } }
+}
+
+const NEVER_FILL = /password|passcode|otp|one.?time|cvv|cvc|pin\b|card number|secure/i
+
+// ── The loop ────────────────────────────────────────────────────────────────────
+export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_STEPS } = {}) {
+  const log = (s) => { onLog(s); console.log(`[computerUse] ${s}`) }
+  const history = []
+  const sigCount = {}
+  const typed = new Set()   // texts already entered — don't re-type (the "creen now" garble)
+  const norm = (t) => String(t || '').toLowerCase().replace(/\s+/g, ' ').trim()
+
+  for (let step = 0; step < maxSteps; step++) {
+    const fa = await mac.frontApp()
+    const app = fa.app || 'unknown'
+    const enumRes = await runEnum()
+    const elements = enumRes.elements || []
+    log(`step ${step + 1}: ${app}, ${elements.length} elements`)
+
+    // Decide — gemma from the element list; vision fallback when the list is thin.
+    let decision = elements.length >= 2 ? await decideFromElements(goal, app, elements, history) : { action: 'stuck', why: 'thin' }
+    if (decision.action === 'stuck' && elements.length < 6) {
+      log('AX list thin/stuck — looking at the screen (vision)')
+      const vd = await decideFromVision(goal, history)
+      if (vd.action && vd.action !== 'stuck') decision = { ...vd, _vision: true }
+    }
+    log(`decision: ${JSON.stringify(decision).slice(0, 120)}`)
+
+    if (decision.action === 'done') return { ok: true, status: 'done', message: `Done: ${goal}`, steps: step + 1 }
+    if (decision.action === 'stuck') return { ok: false, status: 'stuck', message: `Got partway through "${goal}" but stuck — ${decision.why || 'unclear next step'}. Want to take over, or tell me the next step?`, steps: step + 1 }
+
+    // Redundant-type guard: if we already entered this text (or a fragment of it), it's on screen —
+    // don't re-type garbled remainders. If the field already shows it, we're effectively done typing.
+    if (decision.action === 'type' && decision.text) {
+      const n = norm(decision.text)
+      const already = [...typed].some(t => t.includes(n) || n.includes(t) || (n.length > 4 && t.endsWith(n)))
+      const onScreen = elements.some(e => e.field && norm(e.label).includes(n) && n.length > 3)
+      if (already || onScreen) {
+        history.push('(text already entered — skipping re-type)')
+        log('text already present — not re-typing')
+        continue
+      }
+    }
+
+    // Loop guard: same action 3× in a row → bail.
+    const sig = JSON.stringify(decision)
+    sigCount[sig] = (sigCount[sig] || 0) + 1
+    if (sigCount[sig] >= 3) return { ok: false, status: 'stuck', message: `I kept repeating the same action on "${goal}" without progress. Taking a break — tell me what to do differently.`, steps: step + 1 }
+
+    // Act.
+    try {
+      if (decision.action === 'open') {
+        const opened = await launchApp(decision.app)
+        history.push(`opened ${decision.app}`); log(`opened ${opened || decision.app}`)
+        await sleep(2500)
+      } else if (decision.action === 'key') {
+        await mac.key(decision.combo); history.push(`key ${decision.combo}`)
+      } else if (decision.action === 'scroll') {
+        await mac.scroll(decision.dx || 0, decision.dy || -300); history.push('scrolled')
+      } else if (decision._vision && decision.action === 'click') {
+        await mac.click(decision.x, decision.y); history.push(`clicked ${decision.x},${decision.y}`)
+      } else if (decision._vision && decision.action === 'type') {
+        if (NEVER_FILL.test(decision.text || '')) return sensitive(goal, step)
+        await mac.type(decision.text); typed.add(norm(decision.text)); history.push(`typed "${String(decision.text).slice(0, 20)}"`)
+      } else {
+        const el = elements[decision.i]
+        if (!el) { history.push('(bad index)'); continue }
+        if (decision.action === 'type') {
+          if (NEVER_FILL.test(el.label) || NEVER_FILL.test(decision.text || '')) return sensitive(goal, step)
+          await mac.click(el.x, el.y); await sleep(200); await mac.type(decision.text)
+          typed.add(norm(decision.text))
+          history.push(`typed "${String(decision.text).slice(0, 20)}" in ${el.label}`)
+        } else { // click
+          await mac.click(el.x, el.y); history.push(`clicked "${el.label}"`)
+        }
+      }
+    } catch (e) { log(`act failed: ${e.message}`); history.push('(action failed)') }
+    await sleep(900)   // let the UI settle before the next perceive
+  }
+  return { ok: false, status: 'incomplete', message: `Ran ${maxSteps} steps on "${goal}" without a clear finish. Window's where I left it — want me to keep going or take over?`, steps: maxSteps }
+}
+
+async function runEnum() {
+  const { execFile } = await import('child_process')
+  const { promisify } = await import('util')
+  const { join } = await import('path')
+  const BIN = join(process.cwd(), 'src', 'tools', 'screen', 'mac_control')
+  try {
+    const { stdout } = await promisify(execFile)(BIN, ['enumerate'], { timeout: 15000 })
+    return JSON.parse(stdout.trim().split('\n').pop())
+  } catch { return { ok: false, elements: [] } }
+}
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
+function sensitive(goal, step) {
+  return { ok: false, status: 'sensitive', message: `"${goal}" needs a password/OTP/card field I won't fill for safety — take that one field over, then tell me to continue.`, steps: step + 1 }
+}

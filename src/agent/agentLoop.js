@@ -2652,6 +2652,21 @@ async function agentLoop(userMessage, userId, opts = {}) {
         // fall through to normal handling if the control wasn't found (might be a web/other intent)
       }
     }
+    // AUTONOMOUS SCREEN TASK — "on screen, do X" / "control my screen and Y" → the computer-use loop.
+    const doM = userMessage.match(/^(?:hey\s+junior[,: ]+)?(?:on (?:my )?screen[,: ]+|use my screen (?:to|and)\s+|control (?:my )?screen (?:to|and)\s+|do this on screen[,: ]+)(.+)$/i)
+    if (doM && doM[1].trim().length > 4) {
+      const { screenControlAvailable } = await import('../tools/screen/macControl.js')
+      if (screenControlAvailable()) {
+        const goal = doM[1].trim()
+        const { runComputerTask } = await import('../tools/screen/computerUse.js')
+        ;(async () => {
+          const r = await runComputerTask(goal)
+          try { const { deliver } = await import('../utils/deliver.js'); await deliver(r.message, { topic: 'action', title: '🖥️ Junior' }) } catch {}
+        })()
+        setFocus(wc, `screen task: ${goal}`); saveWC(wc)
+        return `On it — doing "${goal}" on your screen now. Watch it happen; I'll tell you when it's done or if I get stuck.`
+      }
+    }
   } catch (e) { console.error('[wc] screen-control gate error:', e.message) }
 
   // ── PRE: GRANT CHROME COOKIES — one-time "Always Allow" so Junior can reuse his Chrome sessions.

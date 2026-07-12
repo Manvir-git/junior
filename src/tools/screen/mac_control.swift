@@ -117,8 +117,58 @@ func findByLabel(_ root: AXUIElement, _ needle: String, depth: Int = 0) -> AXUIE
     return nil
 }
 
+// ── Enumerate interactive elements of the front app WITH screen coordinates ────
+// This is what lets ANY model (even a text-only one) drive the screen: it picks an element by
+// number from a labeled list; we click its real x,y. Coordinates come from Accessibility, so no
+// vision is needed for labeled controls.
+func axFrame(_ el: AXUIElement) -> CGRect? {
+    var posV: AnyObject?, sizeV: AnyObject?
+    guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posV) == .success,
+          AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeV) == .success else { return nil }
+    var pos = CGPoint.zero, size = CGSize.zero
+    AXValueGetValue(posV as! AXValue, .cgPoint, &pos)
+    AXValueGetValue(sizeV as! AXValue, .cgSize, &size)
+    return CGRect(origin: pos, size: size)
+}
+let INTERACTIVE = ["Button", "Link", "MenuItem", "MenuBarItem", "CheckBox", "RadioButton", "TextField",
+                   "TextArea", "PopUpButton", "ComboBox", "Tab", "Slider", "SearchField", "DisclosureTriangle"]
+func enumerate(_ root: AXUIElement) -> [[String: Any]] {
+    var out: [[String: Any]] = []
+    func label(_ el: AXUIElement) -> String {
+        for a in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, "AXHelp", "AXPlaceholderValue"] {
+            if let s = attr(el, a as String) as? String, !s.trimmingCharacters(in: .whitespaces).isEmpty {
+                return String(s.prefix(60)).replacingOccurrences(of: "\n", with: " ")
+            }
+        }
+        return ""
+    }
+    func walk(_ el: AXUIElement, _ depth: Int) {
+        if depth > 16 || out.count >= 70 { return }
+        if let role = attr(el, kAXRoleAttribute as String) as? String {
+            let short = role.replacingOccurrences(of: "AX", with: "")
+            if INTERACTIVE.contains(short), let f = axFrame(el), f.width > 2, f.height > 2 {
+                let lbl = label(el)
+                let isField = short.contains("TextField") || short.contains("TextArea") || short.contains("SearchField")
+                if !lbl.isEmpty || isField {
+                    out.append(["i": out.count, "role": short, "label": lbl.isEmpty ? "(\(short))" : lbl,
+                                "x": Int(f.midX), "y": Int(f.midY), "field": isField])
+                }
+            }
+        }
+        if let kids = attr(el, kAXChildrenAttribute as String) as? [AXUIElement] {
+            for k in kids { walk(k, depth + 1) }
+        }
+    }
+    walk(root, 0)
+    return out
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 switch cmd {
+case "enumerate":
+    guard let (app, name) = frontAppElement() else { out(["ok": false, "error": "no front app"]) }
+    let els = enumerate(app)
+    out(["ok": true, "app": name, "elements": els])
 case "move":
     guard args.count >= 3, let x = Double(args[1]), let y = Double(args[2]) else { out(["ok": false, "error": "move X Y"]) }
     smoothMove(x, y); out(["ok": true])
