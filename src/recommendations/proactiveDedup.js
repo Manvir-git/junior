@@ -55,6 +55,42 @@ const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim()
 const load = () => { try { return JSON.parse(readFileSync(FILE, 'utf8')) } catch { return [] } }
 function save(list) { try { writeFileSync(FILE, JSON.stringify(list.slice(-MAX))) } catch {} }
 
+// FACT FINGERPRINT — the deterministic "what information does this carry" layer (Manvir's model:
+// whatever Junior speaks is logged; before speaking again, check if the INFO was already given,
+// and repeat only when something material changed). Facts = numbers (with units/currency) +
+// significant words. Same subject + same facts = same info; a changed number/new entity = delta.
+const FILLER = new Set(['hey', 'manvir', 'the', 'a', 'an', 'and', 'or', 'but', 'if', 'since', 'while',
+  'you', 'your', 'yours', 'just', 'now', 'right', 'about', 'want', 'me', 'to', 'for', 'of', 'in',
+  'on', 'at', 'is', 'are', 'was', 'were', 'be', 'been', 'it', 'its', 'this', 'that', 'with', 'so',
+  'dont', 'don', 'let', 'know', 'saw', 'seeing', 'noticed', 'some', 'something', 'worth', 'knowing'])
+export function factsOf(text) {
+  const t = String(text || '').toLowerCase()
+  const nums = new Set((t.match(/[₹$€]?\d[\d,.]*\s*(?:%|percent|lpa|cr|crore|lakh|k\b|gb|hours?|min(?:ute)?s?|days?)?/g) || []).map(s => s.replace(/[\s,]/g, '')))
+  const words = new Set(t.replace(/[^a-z0-9 ]/g, ' ').split(/\s+/)
+    .filter(w => w.length > 3 && !FILLER.has(w)))
+  return { nums: [...nums], words: [...words] }
+}
+
+// Overlap of significant words between two fact sets (0..1 vs the smaller set).
+function wordOverlap(a, b) {
+  const A = new Set(a), B = new Set(b)
+  if (!A.size || !B.size) return 0
+  let hit = 0
+  for (const w of A) if (B.has(w)) hit++
+  return hit / Math.min(A.size, B.size)
+}
+
+// Does candidate carry a material DELTA over a previous delivery about the same thing?
+// Deterministic: any NEW number (value moved / fresh figure), or explicit again/update markers.
+const AGAIN_RE = /\b(again|another|second time|once more|update[d]?|now at|just now|new message|re-?pinged)\b/i
+export function hasDelta(prevEntry, candText) {
+  const cand = factsOf(candText)
+  const prevNums = new Set(prevEntry.facts?.nums || [])
+  if (cand.nums.some(n => !prevNums.has(n))) return 'new number'
+  if (AGAIN_RE.test(candText)) return 'explicit again/update'
+  return null
+}
+
 async function embed(text) {
   try {
     const r = await fetch(OLLAMA_URL + '/api/embeddings', { method: 'POST', body: JSON.stringify({ model: 'nomic-embed-text', prompt: text }), signal: AbortSignal.timeout(10000) })
@@ -88,8 +124,10 @@ export async function isDuplicateDelivery(text) {
 }
 
 // Fatigue gate — returns a reason string when blocked, null when clear:
-//  · same SUBJECT (person/story key) already delivered in the last 24h → blocked
-//  · CATEGORY hit its daily cap → blocked
+//  · same SUBJECT (person/story key) already delivered in the last 24h → blocked,
+//    UNLESS the candidate carries a material DELTA (a number moved, an explicit again/update)
+//    — same info twice = shut up; changed info = worth telling. Deterministic, zero latency.
+//  · CATEGORY hit its daily cap → blocked (delta does not override caps — variety wins).
 // Transactional messages (deliver() decides) skip this entirely.
 export function deliveryFatigue(topic, text) {
   const now = Date.now()
@@ -102,16 +140,57 @@ export function deliveryFatigue(topic, text) {
   if (subs.length) {
     for (const e of day) {
       const hit = (e.subs || []).find(s => subs.includes(s))
-      if (hit) return `subject "${hit}" already nudged today`
+      if (hit) {
+        const delta = hasDelta(e, text)
+        if (delta) { console.log(`[dedup] subject "${hit}" repeat ALLOWED — ${delta}`); return null }
+        return `subject "${hit}" already nudged today, nothing new`
+      }
+    }
+  }
+  // No named subject matched — fall back to INFORMATION identity (Manvir's rule generalized):
+  // a same-category message whose significant words overlap a today-entry heavily and which
+  // carries no new number is the same info again ("battery at 40%" twice) → stay quiet.
+  const cand = factsOf(text)
+  for (const e of day) {
+    if (e.cat !== cat || !e.facts) continue
+    if (wordOverlap(cand.words, e.facts.words) >= 0.6 &&
+        !cand.nums.some(n => !(e.facts.nums || []).includes(n))) {
+      return `same ${cat} info already given today, nothing new`
     }
   }
   return null
 }
 
+// "Whatever Junior speaks gets logged" includes CHAT replies: if he just asked about something
+// in conversation, a proactive message repeating that same info minutes later is noise. Pull the
+// last few assistant turns (<4h) into the dedup corpus — read-only, file tail, no latency.
+import { FILES } from '../constants.js'
+function recentChatSaid(candText) {
+  try {
+    const raw = readFileSync(FILES.MOBILE_CHAT, 'utf8')
+    const cutoff = Date.now() - 4 * 60 * 60 * 1000
+    const turns = raw.trim().split('\n').slice(-40)
+      .map(l => { try { return JSON.parse(l) } catch { return null } })
+      .filter(m => m && m.role === 'assistant' && m.ts && new Date(m.ts).getTime() > cutoff)
+    if (!turns.length) return null
+    const cand = factsOf(candText)
+    for (const m of turns) {
+      const prev = factsOf(m.content)
+      // Same significant content AND no new numbers → he was just told this in chat.
+      if (wordOverlap(cand.words, prev.words) >= 0.6 &&
+          !cand.nums.some(n => !prev.nums.includes(n))) {
+        return `covered in chat at ${String(m.ts).slice(11, 16)}`
+      }
+    }
+  } catch {}
+  return null
+}
+export function alreadyToldInChat(text) { return recentChatSaid(text) }
+
 export async function recordDelivery(text, topic = '') {
   const now = Date.now()
   const list = load().filter(e => now - e.ts < WINDOW_MS)
   list.push({ text: norm(text), emb: await embed(norm(text)), ts: now,
-              cat: categoryOf(topic, text), subs: subjectsOf(text) })
+              cat: categoryOf(topic, text), subs: subjectsOf(text), facts: factsOf(text) })
   save(list)
 }

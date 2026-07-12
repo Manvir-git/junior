@@ -64,10 +64,13 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
   // the same login twice is legitimate, not a nag.
   if (!isTxn) {
     try {
-      const { isDuplicateDelivery, deliveryFatigue, recordDelivery } = await import('../recommendations/proactiveDedup.js')
+      const { isDuplicateDelivery, deliveryFatigue, alreadyToldInChat, recordDelivery } = await import('../recommendations/proactiveDedup.js')
       if (await isDuplicateDelivery(clean)) { console.log(`[deliver] suppressed duplicate: "${clean.slice(0, 50)}…"`); return 'duplicate' }
       const fatigued = deliveryFatigue(topic, clean)
       if (fatigued) { console.log(`[deliver] fatigue gate: ${fatigued} — "${clean.slice(0, 50)}…"`); return 'fatigued' }
+      // He just discussed this in chat → proactively repeating it minutes later is noise.
+      const chatHit = alreadyToldInChat(clean)
+      if (chatHit) { console.log(`[deliver] held — ${chatHit}: "${clean.slice(0, 50)}…"`); return 'said-in-chat' }
       await recordDelivery(clean, topic)
     } catch {}
   }
