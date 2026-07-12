@@ -784,20 +784,43 @@ app.post('/chat/image', auth, imageUpload.single('image'), async (req, res) => {
     } catch (e) { console.error('[chat/image] card path error:', e.message) }
 
     let reply = ''
-    if (process.env.ANTHROPIC_API_KEY) {
-      const { callLLM } = await import('../agent/callLLM.js')
-      const result = await callLLM([
-        {
-          role: 'user',
-          content: [
-            { type: 'image', source: { type: 'base64', media_type: mimeType, data: base64 } },
-            { type: 'text', text: userText },
-          ],
-        },
-      ], null, 'claude-haiku-4-5-20251001', 0.7)
-      reply = result?.content?.trim() ?? ''
-    } else {
-      // Fallback: Ollama llava
+    // 1) Claude Code CLI on the Max subscription — the CLI's Read tool handles images natively,
+    //    $0 API cost, and it's the path that actually works (the API key here is stale and the
+    //    old primary path returned empty replies; verified 2026-07-12 with a live test image).
+    //    multer temp files have no extension and Read detects images BY extension, so hand the
+    //    CLI a properly-suffixed copy.
+    let cliCopy = null
+    try {
+      const ext = mimeType.includes('png') ? '.png' : mimeType.includes('webp') ? '.webp'
+                : mimeType.includes('heic') ? '.heic' : mimeType.includes('gif') ? '.gif' : '.jpg'
+      cliCopy = `${req.file.path}${ext}`
+      await fs.copyFile(req.file.path, cliCopy)
+      const { claudeCLI } = await import('../agent/claudeCLI.js')
+      const r = await claudeCLI(
+        `Read the image file at ${cliCopy} and then answer this about it: ${userText}\n` +
+        `Reply with just the answer — no preamble, no mention of files or tools.`,
+        { model: 'claude-haiku-4-5-20251001', timeout: 60000, cwd: UPLOADS_DIR })
+      reply = (r?.ok ? r.text : '')?.trim() ?? ''
+    } catch (e) { console.warn('[chat/image] CLI vision failed:', e.message) }
+    finally { if (cliCopy) { try { await fs.unlink(cliCopy) } catch {} } }
+    // 2) Anthropic API (only if a key is configured AND the CLI came back empty)
+    if (!reply && process.env.ANTHROPIC_API_KEY) {
+      try {
+        const { callLLM } = await import('../agent/callLLM.js')
+        const result = await callLLM([
+          {
+            role: 'user',
+            content: [
+              { type: 'image', source: { type: 'base64', media_type: mimeType, data: base64 } },
+              { type: 'text', text: userText },
+            ],
+          },
+        ], null, 'claude-haiku-4-5-20251001', 0.7)
+        reply = result?.content?.trim() ?? ''
+      } catch (e) { console.warn('[chat/image] API vision failed:', e.message) }
+    }
+    // 3) Local fallback: Ollama llava (only if pulled)
+    if (!reply) {
       const ollamaRes = await fetch(OLLAMA_URL + '/api/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -807,10 +830,11 @@ app.post('/chat/image', auth, imageUpload.single('image'), async (req, res) => {
           images: [base64],
           stream: false,
         }),
-      })
-      const ollamaJson = await ollamaRes.json().catch(() => ({}))
+      }).catch(() => null)
+      const ollamaJson = await ollamaRes?.json().catch(() => ({})) ?? {}
       reply = ollamaJson.response?.trim() ?? ''
     }
+    if (!reply) reply = "I couldn't read that image just now — try sending it again."
 
     // Clean up temp file
     try { await fs.unlink(req.file.path) } catch {}
@@ -1574,15 +1598,22 @@ app.post('/feed/read', auth, async (req, res) => {
 })
 
 // ── Chat history ──────────────────────────────────────────────────────────────
+// Full history lives in mobile_chat.jsonl (nothing ever deletes it — the old "daily reset"
+// was just this endpoint's last-60 window). Default call unchanged for old clients; pass
+// ?before=<ts>&limit=N to page backwards through the whole log (hasMore says when to stop).
 app.get('/chat', auth, async (req, res) => {
   try {
     const chatFile = FILES.MOBILE_CHAT
     const raw = await fs.readFile(chatFile, 'utf-8').catch(() => '')
-    const messages = raw.trim().split('\n').filter(Boolean)
+    const all = raw.trim().split('\n').filter(Boolean)
       .map(l => { try { return JSON.parse(l) } catch { return null } })
       .filter(Boolean)
-      .slice(-60)
-    res.json({ messages })
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 60, 1), 500)
+    const before = String(req.query.before || '')
+    // ts strings are ISO — lexicographic compare pages correctly without Date parsing.
+    const pool = before ? all.filter(m => m.ts && m.ts < before) : all
+    const messages = pool.slice(-limit)
+    res.json({ messages, hasMore: pool.length > messages.length, total: all.length })
   } catch (e) {
     res.status(500).json({ error: e.message })
   }

@@ -15,7 +15,7 @@ function claudeBin() {
 }
 
 /** Run a one-shot Claude prompt on the subscription. Returns { ok, text } or { ok:false, error }. */
-export function claudeCLI(prompt, { model = 'claude-sonnet-5', timeout = 120000 } = {}) {
+export function claudeCLI(prompt, { model = 'claude-sonnet-5', timeout = 120000, cwd = undefined } = {}) {
   const bin = claudeBin()
   if (!bin) return Promise.resolve({ ok: false, error: 'claude CLI not found (set CLAUDE_CODE_EXECPATH)' })
   return new Promise((resolve) => {
@@ -23,7 +23,9 @@ export function claudeCLI(prompt, { model = 'claude-sonnet-5', timeout = 120000 
     const finish = (v) => { if (!done) { done = true; resolve(v) } }
     let proc
     try {
-      proc = spawn(bin, ['-p', prompt, '--model', model, '--permission-mode', 'plan'], { timeout })
+      // cwd puts the target files inside the CLI's workspace — plan mode reads freely there
+      // but prompts (and thus fails headless) for paths outside it.
+      proc = spawn(bin, ['-p', prompt, '--model', model, '--permission-mode', 'plan'], { timeout, cwd })
     } catch (e) { return finish({ ok: false, error: e.message }) }
     proc.stdout.on('data', d => { out += d })
     proc.stderr.on('data', d => { err += d })
