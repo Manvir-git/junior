@@ -58,6 +58,17 @@ export async function bookRide(text, { onLog = () => {} } = {}) {
   // Pickup: PREFER the app's "current location" / GPS (his exact spot) over a typed town name — the
   // stored label ("Banga") is coarse and can be km off his real position. Only type an address if he
   // explicitly gave a pickup.
+  // Uber gets the dedicated step-rail (known sequence, reliable). Ola/Rapido use the generic flow.
+  if (service === 'uber') {
+    const { bookUber } = await import('./uberRail.js')
+    ;(async () => {
+      const r = await bookUber(destination, { onLog })
+      try { const { deliver } = await import('../../utils/deliver.js'); await deliver(r.message, { topic: 'action', title: '🚕 Junior · Uber' }) } catch {}
+    })()
+    return { started: true, service: 'uber', destination,
+      message: `On it — booking your Uber to ${destination} from your current location. I'll set up pickup, destination and ride, then stop at the fare for your OK.` }
+  }
+
   const here = currentPlace()
   const from = pickup || 'my current location (use the GPS / "current location" option, not a typed city)'
   onLog(`booking ${svc.name}: ${pickup || 'current GPS location'} → ${destination}`)
