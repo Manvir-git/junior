@@ -65,6 +65,26 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
         await page.waitForTimeout(4000)
         signedOut = await page.locator('a[href*="/accounts/login"]').first().isVisible().catch(() => false)
       }
+      // Native login didn't take (most LeetCode accounts are "Sign in with Google"). Try the Google
+      // button — INSTANT if this profile already has a Google session from a prior sign-in.
+      if (signedOut) {
+        try {
+          await page.goto('https://leetcode.com/accounts/login/', { waitUntil: 'domcontentloaded', timeout: 30000 })
+          await page.waitForTimeout(2500)
+          const g = page.locator('a:has-text("Google"), button:has-text("Google"), a[href*="google"]').first()
+          if (await g.isVisible().catch(() => false)) {
+            log('trying Sign in with Google (instant if the profile has a Google session)')
+            await g.click({ timeout: 6000 })
+            await page.waitForTimeout(6000)
+            // If Google shows a one-tap/account chooser already authed, pick the first account.
+            const acct = page.locator('div[data-identifier], [role="link"][data-identifier]').first()
+            if (await acct.isVisible().catch(() => false)) { await acct.click({ timeout: 5000 }).catch(() => {}); await page.waitForTimeout(6000) }
+            await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })
+            await page.waitForTimeout(4000)
+            signedOut = await page.locator('a[href*="/accounts/login"]').first().isVisible().catch(() => false)
+          }
+        } catch (e) { log(`google login attempt failed: ${e.message}`) }
+      }
       if (signedOut) {
         // Distinguish a captcha wall (creds are filled, just needs the human check) from no-creds.
         const hasCaptcha = await page.locator('iframe[src*="cloudflare"], iframe[src*="turnstile"], iframe[title*="challenge" i], iframe[src*="hcaptcha"], iframe[src*="recaptcha"]').first().isVisible().catch(() => false)
@@ -74,7 +94,7 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
           message: creds?.password && hasCaptcha
             ? `Your login's filled in — LeetCode just wants the "I'm human" checkbox ticked (it blocks bots from clicking it, so this is the one bit only you can do). Tick it in the open window; I stay signed in after, so you'll never see this again. Then say "solve two sum on leetcode".`
             : creds?.password
-            ? `I filled your saved login but LeetCode didn't accept it (wrong saved password, or 2FA). Sign in once in the open window — it sticks in my profile — then ask again.`
+            ? `Your LeetCode is a "Sign in with Google" account — there's no password for me to type, and Google won't let a fresh browser in without you. Sign in ONCE in the open window (click "Continue with Google", pick your account). It sticks in my profile — after that, every "solve X on leetcode" runs fully automatic. Then ask again.`
             : `I don't have a LeetCode login saved. Sign in once in the open window (it persists), then ask again — or say "import my chrome passwords" if it's saved in Chrome.` }
       }
       log('signed in ✓')
