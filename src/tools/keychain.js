@@ -63,7 +63,12 @@ export async function getLogin(domain) {
     const pw = await run(['find-generic-password', '-s', NS + d, '-w'])
     if (pw.ok) return { account: acctM ? acctM[1] : '', password: (pw.out + '').replace(/\n$/, ''), source: 'junior' }
   }
-  return (await getSafariLogin(d)) || (await getOnePasswordLogin(d))
+  // Source order: Junior's own vault → Safari/iCloud Keychain → Chrome → 1Password. First hit wins.
+  let hit = await getSafariLogin(d)
+  if (hit) return hit
+  try { const { getChromeLogin } = await import('./chromePasswords.js'); hit = getChromeLogin(d) } catch {}
+  if (hit) return hit
+  return await getOnePasswordLogin(d)
 }
 
 // 1Password fallback — the official `op` CLI, gated by 1Password's own unlock (biometric via the
