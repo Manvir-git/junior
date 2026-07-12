@@ -68,16 +68,35 @@ Rules:
   } catch { return { action: 'stuck', why: 'could not decide' } }
 }
 
-// ── Vision decide (Claude) — when the AX tree is thin (canvas apps) or gemma stalls ────
-async function decideFromVision(goal, history) {
-  const done = history.length ? ` Already did: ${history.slice(-5).join(', ')}.` : ''
+// ── Vision-GROUNDED decide — SEE the actual page, find what's relevant to the goal, act on it.
+// This is the adaptive path (Manvir: "see what's on the page, find relevant things, work on it —
+// not a fixed path that breaks"). Claude looks at the real screenshot AND the numbered element list
+// (with coordinates), so it picks the RIGHT element by number for a precise click — or gives pixel
+// coordinates for something the accessibility tree missed (map pins, canvas). Grounded every step.
+async function decideFromVision(goal, history, elements = []) {
+  const done = history.length ? `\nAlready did: ${history.slice(-6).join(' → ')}` : ''
+  const list = elements.map(e => `${e.i}: [${e.role}${e.field ? '/field' : ''}] "${e.label}" @(${e.x},${e.y})`).join('\n')
   const r = await screenRead(
-    `I'm controlling this Mac to: "${goal}".${done} Look at the screen and tell me the SINGLE next action as JSON only: ` +
-    `{"action":"click","x":<px>,"y":<px>} or {"action":"type","text":"..."} or {"action":"key","combo":"return"} or {"action":"done"} or {"action":"stuck","why":"..."}. ` +
-    `Give real pixel coordinates for clicks.`)
+    `I'm controlling this Mac to accomplish: "${goal}".${done}\n\n` +
+    `Here are the clickable/typable elements the system detected (number: [role] "label" @(x,y)):\n${list || '(none detected)'}\n\n` +
+    `LOOK at the screenshot and decide the SINGLE best next step toward the goal. Prefer an element from the list (click by its number). ` +
+    `If the right target (e.g. a map suggestion, a button the list missed) is visible but NOT in the list, give its pixel coordinates. ` +
+    `Reply JSON only:\n` +
+    `{"action":"click","i":<number>,"why":"..."} — click a listed element\n` +
+    `{"action":"click","x":<px>,"y":<px>,"why":"..."} — click something not in the list\n` +
+    `{"action":"type","i":<number>,"text":"..."} — type into a listed field\n` +
+    `{"action":"key","combo":"return"} · {"action":"done"} · {"action":"stuck","why":"nothing relevant is visible"}\n` +
+    `Only act on something you can SEE that clearly moves toward the goal. Never guess.`)
   if (!r.ok) return { action: 'stuck', why: 'vision failed' }
-  try { const t = r.text; return JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1)) }
-  catch { return { action: 'stuck', why: 'vision unparseable' } }
+  try {
+    const t = r.text; const j = JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1))
+    // If vision picked a listed element by number, use its precise AX coordinates (more reliable than
+    // vision's own pixel estimate).
+    if (j.action && j.i != null && elements[j.i]) { j._el = elements[j.i]; j._vision = true }
+    else if (j.action === 'click' && j.x != null) { j._vision = true }
+    else j._vision = true
+    return j
+  } catch { return { action: 'stuck', why: 'vision unparseable' } }
 }
 
 const SENSITIVE = /password|passcode|otp|one.?time|cvv|cvc|pin\b|card number|secure/i
@@ -158,9 +177,9 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
     const needVision = decision.action === 'stuck' || decision._lowConfidence || noProgress >= 2 || elements.length < 6
     if (needVision) {
       log(`looking at the screen (vision) — ${decision._lowConfidence ? 'low-confidence pick' : noProgress >= 2 ? 'no progress' : 'thin/stuck'}`)
-      const vd = await decideFromVision(goal, history)
-      if (vd.action && vd.action !== 'stuck') decision = { ...vd, _vision: true }
-      else if (decision._lowConfidence) decision = { action: 'stuck', why: 'I couldn\'t find a clear next step here — I won\'t click randomly' }
+      const vd = await decideFromVision(goal, history, elements)   // sees the page AND the element list
+      if (vd.action && vd.action !== 'stuck') decision = vd
+      else if (decision._lowConfidence || decision.action === 'stuck') decision = { action: 'stuck', why: vd.why || 'nothing clearly relevant on screen — not guessing' }
     }
     log(`decision: ${JSON.stringify(decision).slice(0, 140)}`)
 
@@ -195,8 +214,14 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
         await mac.key(decision.combo); history.push(`key ${decision.combo}`)
       } else if (decision.action === 'scroll') {
         await mac.scroll(decision.dx || 0, decision.dy || -300); history.push('scrolled')
+      } else if (decision._vision && decision.action === 'click' && decision._el) {
+        // vision picked a listed element by number → use its precise AX coordinates
+        await mac.click(decision._el.x, decision._el.y); history.push(`clicked "${decision._el.label}" (saw it)`)
       } else if (decision._vision && decision.action === 'click') {
-        await mac.click(decision.x, decision.y); history.push(`clicked ${decision.x},${decision.y}`)
+        await mac.click(decision.x, decision.y); history.push(`clicked ${decision.x},${decision.y} (saw it)`)
+      } else if (decision._vision && decision.action === 'type' && decision._el) {
+        if (SENSITIVE.test(decision._el.label) || SENSITIVE.test(decision.text || '')) { const r = await fillSensitive(decision._el, decision.text, goal); history.push(r.filled ? '(filled sensitive)' : '(declined)'); if (!r.filled) return { ok: false, status: 'awaiting_you', message: `Paused at a sensitive field — approve (say "approve") or fill it yourself, then say continue.`, steps: step + 1 }; continue }
+        await mac.click(decision._el.x, decision._el.y); await sleep(120); await mac.type(decision.text); typed.add(norm(decision.text)); history.push(`typed "${String(decision.text).slice(0, 20)}" in ${decision._el.label}`)
       } else if (decision._vision && decision.action === 'type') {
         if (SENSITIVE.test(decision.text || '')) { history.push('(sensitive — asked permission)'); continue }
         await mac.type(decision.text); typed.add(norm(decision.text)); history.push(`typed "${String(decision.text).slice(0, 20)}"`)

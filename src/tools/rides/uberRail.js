@@ -79,25 +79,19 @@ export async function bookUber(destination, { passengers = 1, onLog = () => {} }
   await sleep(2000)
   log('destination locked via keyboard')
 
-  // The remaining known steps, each a tight sub-goal that stops rather than guess.
-  const steps = [
-    { name: 'pickup', goal: `On Uber, make sure the PICKUP is my current location. If there's a pickup field not set to my location, click it and choose "Current location" / the GPS option. If pickup is already my current location, do nothing and say done.`, cap: 6 },
-    { name: 'prices', goal: `On Uber, click the button that proceeds to see ride prices/options (e.g. "Search", "See prices", "Done", or the confirm-destination button). Stop once the ride options list appears.`, cap: 6 },
-    { name: 'ride', goal: `On Uber, ${passengers > 4 ? 'pick an option that fits ' + passengers + ' people (UberXL / Premier)' : 'select the standard cheapest ride (e.g. UberGo / Go / Auto)'} by clicking it. Do nothing else.`, cap: 6 },
-    { name: 'confirm', goal: `On Uber, locate the final "Request"/"Confirm"/"Book" button so the ride is ready to book — but DO NOT click it. Just make sure it's visible, then say done.`, cap: 5 },
-  ]
-
-  const doneSteps = ['destination']
-  for (const s of steps) {
-    log(`step: ${s.name}`)
-    const r = await runComputerTask(s.goal, { onLog, maxSteps: s.cap, focusApp: browser })
-    if (r.ok) { doneSteps.push(s.name); await sleep(800); continue }
-    // A step failed → stop honestly at exactly where, so he can finish that one bit.
-    return { ok: false, status: 'stopped_at', step: s.name, done: doneSteps,
-      message: `I set up the Uber this far: ${doneSteps.join(' → ') || '(just opened it)'}, then couldn't do "${s.name}" cleanly so I stopped instead of guessing. The window's open at that step — do that one bit and say "continue", or tell me exactly what to click.` }
+  // From here it's ADAPTIVE, not a fixed script (Manvir: a fixed path breaks when the page changes).
+  // One clear goal; the vision-grounded loop SEES the page each step, finds what's relevant, and acts
+  // — pickup, see-prices, ride-select all handled by looking at whatever Uber actually shows. It
+  // STOPS at the Request button (never auto-pays) and won't guess.
+  const goal = `On this Uber page, I've already set the destination to "${destination}". Now finish setting up the ride: ` +
+    `make sure PICKUP is my current location (use the GPS / "current location" option if it's wrong; do NOT type a city). ` +
+    `Proceed to see ride prices, then select the ${passengers > 4 ? 'option that fits ' + passengers + ' people (XL/Premier)' : 'cheapest standard ride (UberGo / Go / Auto)'}. ` +
+    `Get to the final Request/Confirm/Book button so the ride is READY — but STOP there, do NOT click Request (Manvir approves the fare). Say done once the Request button is on screen.`
+  const r = await runComputerTask(goal, { onLog, maxSteps: 16, focusApp: browser })
+  if (r.ok || r.status === 'done') {
+    return { ok: true, status: 'awaiting_approval',
+      message: `Uber's set up: pickup at your location, destination "${destination}", ride selected — sitting on the Request button. Check the fare and say "approve" to book (I won't charge without your OK).` }
   }
-
-  // All steps done, request button visible, NOT clicked → pause for fare approval.
-  return { ok: true, status: 'awaiting_approval',
-    message: `Uber's ready: pickup set, destination "${destination}", ride selected, sitting on the Request button. Check the fare and say "approve" to book it — I won't charge without your OK.` }
+  return { ok: false, status: r.status || 'stopped',
+    message: `I set the destination to ${destination} and got the ride part way, then ${r.message?.includes('stop') ? 'stopped rather than guess' : 'got stuck'}. The window's open — finish that bit and say "continue", or tell me what to click. (${r.message?.slice(0, 80) || ''})` }
 }
