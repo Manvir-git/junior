@@ -2634,6 +2634,21 @@ async function agentLoop(userMessage, userId, opts = {}) {
     }
   } catch (e) { console.error('[wc] weather-gate error:', e.message) }
 
+  // ── PRE: PASSWORD IMPORT — "import my passwords from ~/Downloads/Passwords.csv" → each row
+  // into the encrypted Keychain, then the plaintext CSV is deleted immediately.
+  try {
+    const pi = userMessage.match(/import (?:my )?passwords? (?:from )?["']?([^"']+\.csv)["']?/i)
+    if (pi) {
+      const fsx = await import('fs')
+      const p = pi[1].trim().replace(/^~/, process.env.HOME || '')
+      if (!fsx.existsSync(p)) return `Couldn't find ${p}. Export from Chrome (Settings → Passwords → ⋮ → Export) or Google Passwords (passwords.google.com → settings → export), then tell me the exact file path.`
+      const { importPasswordCsv } = await import('../tools/keychain.js')
+      const r = await importPasswordCsv(fsx.readFileSync(p, 'utf8'))
+      try { fsx.unlinkSync(p) } catch {}
+      return `Imported ${r.imported} logins into the encrypted Keychain (${r.skipped} skipped)${r.error ? ` — note: ${r.error}` : ''}. The CSV is deleted. I can sign in to those sites myself now.`
+    }
+  } catch (e) { console.error('[wc] pw-import gate error:', e.message) }
+
   // ── PRE: LEETCODE — "solve two sum on leetcode" → the deterministic rail: open → read →
   // Claude writes the solution → Run → Submit. Backgrounded; verdict arrives in chat.
   try {

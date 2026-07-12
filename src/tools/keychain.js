@@ -63,7 +63,29 @@ export async function getLogin(domain) {
     const pw = await run(['find-generic-password', '-s', NS + d, '-w'])
     if (pw.ok) return { account: acctM ? acctM[1] : '', password: (pw.out + '').replace(/\n$/, ''), source: 'junior' }
   }
-  return await getSafariLogin(d)
+  return (await getSafariLogin(d)) || (await getOnePasswordLogin(d))
+}
+
+// 1Password fallback — the official `op` CLI, gated by 1Password's own unlock (biometric via the
+// desktop-app integration). Secrets never touch disk or logs; if `op` isn't installed, is locked,
+// or has no matching item, this quietly returns null and the login parks in chat as before.
+export async function getOnePasswordLogin(domain) {
+  const d = domainOf(domain)
+  try {
+    const { execFileSync } = await import('child_process')
+    const list = JSON.parse(execFileSync('op', ['item', 'list', '--categories', 'Login', '--format', 'json'],
+      { encoding: 'utf8', timeout: 20000 }))
+    const base = d.split('.')[0]
+    const hit = list.find(i => (i.urls || []).some(u => (u.href || '').includes(d)))
+      || list.find(i => (i.title || '').toLowerCase().includes(base))
+    if (!hit) return null
+    const item = JSON.parse(execFileSync('op', ['item', 'get', hit.id, '--format', 'json'],
+      { encoding: 'utf8', timeout: 20000 }))
+    const field = (purpose) => (item.fields || []).find(x => x.purpose === purpose || x.id === purpose.toLowerCase())?.value
+    const account = field('USERNAME') || ''
+    const password = field('PASSWORD') || ''
+    return password ? { account, password, source: '1password' } : null
+  } catch { return null }
 }
 
 // Read an EXISTING Safari/iCloud-saved login (internet-password) for a domain. Tries the bare
