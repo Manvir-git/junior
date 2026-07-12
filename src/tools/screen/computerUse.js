@@ -91,10 +91,14 @@ async function fillSensitive(el, wantText, goal) {
 }
 
 // ── The loop ────────────────────────────────────────────────────────────────────
-export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_STEPS } = {}) {
+export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_STEPS, focusApp = null } = {}) {
   const log = (s) => { onLog(s); console.log(`[computerUse] ${s}`) }
   const history = []
   const sigCount = {}
+  // The task's target app. Junior's own HUD ("Junior") stealing focus mid-task was killing runs —
+  // lock onto the working app and re-activate it if focus drifts to the HUD or a notification.
+  let targetApp = focusApp
+  const HUD = /^(junior|notification ?cent|control cent)/i
   const typed = new Set()   // texts already entered — don't re-type (the "creen now" garble)
   const norm = (t) => String(t || '').toLowerCase().replace(/\s+/g, ' ').trim()
 
@@ -112,8 +116,18 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
 
   let lastFingerprint = ''
   for (let step = 0; step < maxSteps; step++) {
-    const [fa, enumRes] = await Promise.all([mac.frontApp(), runEnum()])   // perceive in parallel
-    const app = fa.app || 'unknown'
+    let fa = await mac.frontApp()
+    let app = fa.app || 'unknown'
+    // Focus guard: if Junior's HUD (or a transient) grabbed focus but we have a real target, raise
+    // the target back and re-read. This is what killed the Uber run (front app flipped to "Junior").
+    if (targetApp && HUD.test(app) && !HUD.test(targetApp)) {
+      log(`focus drifted to "${app}" — re-activating "${targetApp}"`)
+      await mac.activate(targetApp); await sleep(500)
+      fa = await mac.frontApp(); app = fa.app || app
+    }
+    // Lock the target on the first NON-HUD app we land in (so drift is detectable thereafter).
+    if (!targetApp && !HUD.test(app)) targetApp = app
+    const enumRes = await runEnum()
     const elements = enumRes.elements || []
     log(`step ${step + 1}: ${app}, ${elements.length} elements`)
 

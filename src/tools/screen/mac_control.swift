@@ -197,6 +197,14 @@ case "findclick":
     guard let el = findByLabel(app, args[1]) else { out(["ok": false, "error": "no control matching \"\(args[1])\" in \(name)"]) }
     let r = AXUIElementPerformAction(el, kAXPressAction as CFString)
     out(["ok": r == .success, "app": name, "action": "press"])
+case "activate":
+    // Raise an app to the front (by name) — used to re-focus the task's target app when the HUD or a
+    // notification steals focus mid-task.
+    guard args.count >= 2 else { out(["ok": false, "error": "activate \"App Name\""]) }
+    let target = args[1].lowercased()
+    let running = NSWorkspace.shared.runningApplications.first { ($0.localizedName ?? "").lowercased().contains(target) }
+    if let r = running { r.activate(options: [.activateIgnoringOtherApps]); out(["ok": true, "app": r.localizedName ?? target]) }
+    else { out(["ok": false, "error": "app not running: \(args[1])"]) }
 case "frontapp":
     guard let (app, name) = frontAppElement() else { out(["ok": false, "error": "no front app"]) }
     let focused = attr(app, kAXFocusedUIElementAttribute as String)

@@ -66,9 +66,11 @@ export async function bookRide(text, { onLog = () => {} } = {}) {
   const { runComputerTask } = await import('../screen/computerUse.js')
   ;(async () => {
     // Open the service first (deterministic), then drive.
+    let browser = 'Safari'
     try { const { openUrl } = await import('../macActions.js'); await openUrl(svc.url) } catch {}
     await new Promise(r => setTimeout(r, 3500))
-    const r = await runComputerTask(goal, { onLog })
+    try { const fa = await (await import('../screen/macControl.js')).mac.frontApp(); if (fa.app && !/junior/i.test(fa.app)) browser = fa.app } catch {}
+    const r = await runComputerTask(goal, { onLog, focusApp: browser })   // lock the browser so the HUD can't steal the task
     try {
       const { deliver } = await import('../../utils/deliver.js')
       await deliver(

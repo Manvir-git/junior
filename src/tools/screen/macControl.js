@@ -29,6 +29,7 @@ export const mac = {
   key: (combo) => run('key', combo),
   scroll: (dx, dy) => run('scroll', dx, dy),
   findClick: (label) => run('findclick', label),        // press a control by its accessibility label — no coordinates
+  activate: (appName) => run('activate', appName),        // raise an app to front (re-focus after HUD steals focus)
   frontApp: () => run('frontapp'),
   screenshot: (path) => run('screenshot', path),
 }
