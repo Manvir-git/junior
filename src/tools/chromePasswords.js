@@ -120,6 +120,22 @@ function cookiesDbFor(profileDir) {
   return null
 }
 
+// Cookie-specific decrypt: modern Chrome (v104+) prepends a 32-byte SHA256(host_key) to the cookie
+// plaintext BEFORE encrypting — always strip those 32 bytes (unlike passwords, which don't have it).
+function decryptCookie(buf, key) {
+  try {
+    if (!buf || buf.length < 4) return ''
+    const prefix = buf.slice(0, 3).toString('utf8')
+    if (prefix !== 'v10' && prefix !== 'v11') return ''
+    const iv = Buffer.alloc(16, 0x20)
+    const dec = crypto.createDecipheriv('aes-128-cbc', key, iv)
+    dec.setAutoPadding(true)
+    const out = Buffer.concat([dec.update(buf.slice(3)), dec.final()])
+    // Strip the 32-byte domain hash prefix; the rest is the real value.
+    return out.slice(out.length > 32 ? 32 : 0).toString('utf8')
+  } catch { return '' }
+}
+
 // Return Playwright-shaped cookies for a domain from a given Chrome profile, or [].
 export function getChromeCookies(profileDir, domain) {
   const db = cookiesDbFor(profileDir)
@@ -137,7 +153,7 @@ export function getChromeCookies(profileDir, domain) {
     const rows = JSON.parse(json || '[]')
     const out = []
     for (const r of rows) {
-      const value = decryptValue(Buffer.from(r.v, 'hex'), key)
+      const value = decryptCookie(Buffer.from(r.v, 'hex'), key)
       if (!value) continue
       out.push({
         name: r.n, value, domain: r.h, path: r.p || '/',

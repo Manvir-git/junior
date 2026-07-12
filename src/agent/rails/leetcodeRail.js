@@ -42,13 +42,15 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
       if (!c.name || c.value == null) continue
       const host = String(c.domain || '').replace(/^\./, '')
       if (!host) continue
+      // URL-based, NOT domain+path: CDP rejects the leading-dot domain form ('.leetcode.com'),
+      // which is exactly where LEETCODE_SESSION + cf_clearance live. url form is accepted for both.
       const cookie = {
         name: String(c.name), value: String(c.value),
-        domain: c.domain, path: c.path || '/',
+        url: `https://${host}${c.path && c.path !== '/' ? c.path : '/'}`,
         secure: !!c.secure, httpOnly: !!c.httpOnly, sameSite: 'Lax',
       }
       if (Number.isFinite(c.expires) && c.expires > 0 && c.expires < 2e10) cookie.expires = Math.floor(c.expires)
-      try { await ctx.addCookies([cookie]); injected++ } catch {}
+      try { await ctx.addCookies([cookie]); injected++ } catch (e) { log(`skip ${c.name}: ${e.message.slice(0, 40)}`) }
     }
     log(`injected ${injected}/${cookies.length} cookies`)
   }
