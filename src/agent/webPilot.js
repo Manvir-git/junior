@@ -281,9 +281,38 @@ async function enumerate(page) {
 }
 
 // ── DECIDE: gemma picks the next action from the enumerated list ─────────────
+// The small model picks badly from 100+ raw elements (dupes, empty labels, footer noise). Rank by
+// goal relevance + kind priority, dedupe labels, cap at 40 — it chooses from SIGNAL, and the
+// numbering (e.i) is preserved so execution still hits the real element.
+function rankElements(goal, elements) {
+  const gw = new Set(String(goal).toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 2))
+  const seen = new Set()
+  return elements
+    .filter(e => {
+      const l = (e.label || '').trim().toLowerCase()
+      if (!l || l.length < 2) return false
+      const k = `${e.kind}:${l.slice(0, 40)}`
+      if (seen.has(k)) return false
+      seen.add(k); return true
+    })
+    .map(e => {
+      const l = e.label.toLowerCase()
+      let s = 0
+      for (const w of gw) if (l.includes(w)) s += 3
+      if (e.kind === 'field') s += 2                                   // search boxes move goals
+      if (/search|sign in|login|buy|add to cart|play|watch|continue|next|submit/i.test(l)) s += 2
+      if (/privacy|terms|cookie|footer|copyright|careers|about us/i.test(l)) s -= 3
+      return { e, s }
+    })
+    .sort((a, b) => b.s - a.s)
+    .slice(0, 40)
+    .map(x => x.e)
+}
+
 async function decideNext(goal, pageSummary, elements, history) {
   const { callLLM } = await import('./callLLM.js')
-  const list = elements.map(e => `${e.i}: [${e.kind}${e.kind === 'field' ? '' : '/' + e.type}] "${e.label}"`).join('\n')
+  const ranked = rankElements(goal, elements)
+  const list = (ranked.length ? ranked : elements.slice(0, 40)).map(e => `${e.i}: [${e.kind}${e.kind === 'field' ? '' : '/' + e.type}] "${e.label}"`).join('\n')
   const done = history.length ? `\nAlready did: ${history.slice(-6).join(' → ')}` : ''
   const prompt = `You are operating a web browser to accomplish a goal. Pick the SINGLE best next action from the numbered list.
 
@@ -319,7 +348,8 @@ Rules: never type into a field labelled OTP, CVV, PIN, or card number. EVERY cli
 // when the text/DOM approach stalls on a novel page (e.g. ZEE5's "Who's watching?" profile picker,
 // a canvas UI). It still picks a numbered REAL element (DOM-hands), just with its eyes open.
 async function decideNextVision(goal, page, elements, history) {
-  const list = elements.map(e => `${e.i}: [${e.kind}] "${e.label}"`).join('\n')
+  const ranked = rankElements(goal, elements)
+  const list = (ranked.length ? ranked : elements.slice(0, 40)).map(e => `${e.i}: [${e.kind}] "${e.label}"`).join('\n')
   const done = history.length ? `\nAlready did: ${history.slice(-6).join(' → ')}` : ''
   const prompt = `You are operating a web browser to accomplish a goal. LOOK AT THE SCREENSHOT and the numbered clickable elements below, then pick the SINGLE best next action.
 GOAL: ${goal}${done}
