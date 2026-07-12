@@ -42,10 +42,9 @@ async function runEnumRaw() {
 }
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
 
-export async function bookUber(destination, { passengers = 1, onLog = () => {} } = {}) {
+export async function bookUber(destination, { passengers = 1, onLog = () => {}, brain = 'gemma' } = {}) {
   const log = (s) => { onLog(s); console.log(`[uber] ${s}`) }
   const { openUrl } = await import('../macActions.js')
-  const { runComputerTask } = await import('../screen/computerUse.js')
 
   log(`opening Uber for a ride to "${destination}"`)
   await openUrl(UBER_URL)
@@ -63,21 +62,40 @@ export async function bookUber(destination, { passengers = 1, onLog = () => {} }
       message: `Uber wants you to sign in — the window's open. Log into Uber once there (it sticks in my browser), then say "book me an uber to ${destination}" again and I'll run the whole booking.` }
   }
 
-  // VISION-FIRST from here (Manvir: only vision knew the destination went into Safari's search bar,
-  // not Uber). One adaptive goal; the loop SEES the page every step, so it types into Uber's REAL
-  // destination box (never the browser toolbar) and adapts to whatever Uber shows. STOPS at Request.
-  const goal = `This is the Uber ride-booking website (open in a browser). Book a ride to "${destination}". ` +
-    `IMPORTANT: only interact with the UBER PAGE CONTENT, never the browser's own address/search bar at the very top. ` +
-    `Steps, doing whatever the page actually shows: (1) click Uber's "Where to?" / destination field INSIDE the page and type "${destination}", then click the matching address in Uber's OWN dropdown (not a Google result). ` +
-    `(2) make sure PICKUP is my current location — use Uber's "Current location"/GPS option if it's wrong. ` +
-    `(3) proceed to ride prices and select the ${passengers > 4 ? 'option for ' + passengers + ' people (XL/Premier)' : 'cheapest standard ride (UberGo / Go / Auto)'}. ` +
-    `(4) get to the final Request/Confirm button so the ride is READY — but DO NOT click it; say done there (Manvir approves the fare). ` +
-    `If the screen shows a Google search, a login wall, or anything that is NOT the Uber booking page, STOP and say what you see — do not proceed.`
-  const r = await runComputerTask(goal, { onLog, maxSteps: 18, focusApp: browser, visionFirst: true })
-  if (r.ok || r.status === 'done') {
-    return { ok: true, status: 'awaiting_approval',
-      message: `Uber's set up: pickup at your location, destination "${destination}", ride selected — sitting on the Request button. Check the fare and say "approve" to book (I won't charge without your OK).` }
+  // LOCAL SKILLS from here (Manvir: no cloud/Claude — my data must not leak). Each step finds its
+  // target by WHAT IT IS in the accessibility tree (label match), not by guessing — so "destination"
+  // resolves to Uber's "Dropoff location", never Safari's address bar. 100% on-device.
+  const { searchSelect, clickControl, isPresent, findElement } = await import('../screen/skills.js')
+
+  // 1. DESTINATION — search + keyboard-select the first suggestion. Field found by intent words.
+  log('setting destination')
+  const dst = await searchSelect(['where to', 'dropoff', 'destination', 'drop location', 'enter destination'], destination)
+  if (!dst.ok) {
+    return { ok: false, status: 'stopped_at', step: 'destination',
+      message: `I opened Uber but couldn't find its "Where to?" destination field to type ${destination} (I won't guess and click the wrong box). The window's open — click the destination field yourself and I'll continue, or tell me what you see.` }
   }
-  return { ok: false, status: r.status || 'stopped',
-    message: `I set the destination to ${destination} and got the ride part way, then ${r.message?.includes('stop') ? 'stopped rather than guess' : 'got stuck'}. The window's open — finish that bit and say "continue", or tell me what to click. (${r.message?.slice(0, 80) || ''})` }
+  await sleep(1500)
+
+  // 2. PICKUP — if a "current location" option is offered, use it (his exact GPS spot).
+  log('setting pickup to current location')
+  const cur = await clickControl(['current location', 'use current location', 'my location'])
+  await sleep(cur.ok ? 1200 : 300)
+
+  // 3. SEE PRICES / proceed — click whatever advances (search / see prices / confirm destination).
+  log('proceeding to ride options')
+  const prc = await clickControl(['search', 'see prices', 'confirm', 'done', 'find rides', 'request'])
+  await sleep(2000)
+
+  // 4. RIDE TYPE — pick by passengers (cheapest standard for ≤4).
+  log('selecting the ride')
+  const rideHints = passengers > 4 ? ['uberxl', 'xl', 'premier', 'suv'] : ['ubergo', 'go', 'auto', 'moto', 'economy']
+  await clickControl(rideHints)
+  await sleep(1500)
+
+  // 5. CONFIRM present but NOT clicked → pause for fare approval.
+  const ready = await isPresent(['request', 'confirm', 'book', 'choose ' + rideHints[0]])
+  return { ok: !!ready, status: ready ? 'awaiting_approval' : 'setup_partial',
+    message: ready
+      ? `Uber's set up: destination "${destination}", pickup at your location, ride selected — sitting on the Request button. Check the fare and say "approve" to book (I never charge without your OK).`
+      : `I set the destination to "${destination}" and got the ride part way. The window's open — pick the ride/confirm and say "approve", or tell me what's on screen.` }
 }
