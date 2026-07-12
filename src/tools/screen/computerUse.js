@@ -72,10 +72,22 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
   const typed = new Set()   // texts already entered — don't re-type (the "creen now" garble)
   const norm = (t) => String(t || '').toLowerCase().replace(/\s+/g, ' ').trim()
 
+  // SPEED: deterministic first move. If the goal names an app to open and it isn't already the front
+  // app, open it directly — skip an entire perceive+gemma round-trip.
+  const openM = goal.match(/\bopen (?:the )?([a-z][a-z .]{1,22}?)(?:\s+app)?\b/i)
+  if (openM) {
+    const fa0 = await mac.frontApp()
+    const want = openM[1].trim().toLowerCase()
+    if (!String(fa0.app || '').toLowerCase().includes(want)) {
+      const opened = await launchApp(openM[1].trim())
+      if (opened) { history.push(`opened ${opened}`); log(`opened ${opened} (deterministic)`); await sleep(1200) }
+    }
+  }
+
+  let lastFingerprint = ''
   for (let step = 0; step < maxSteps; step++) {
-    const fa = await mac.frontApp()
+    const [fa, enumRes] = await Promise.all([mac.frontApp(), runEnum()])   // perceive in parallel
     const app = fa.app || 'unknown'
-    const enumRes = await runEnum()
     const elements = enumRes.elements || []
     log(`step ${step + 1}: ${app}, ${elements.length} elements`)
 
@@ -114,7 +126,7 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
       if (decision.action === 'open') {
         const opened = await launchApp(decision.app)
         history.push(`opened ${decision.app}`); log(`opened ${opened || decision.app}`)
-        await sleep(2500)
+        await sleep(1300)
       } else if (decision.action === 'key') {
         await mac.key(decision.combo); history.push(`key ${decision.combo}`)
       } else if (decision.action === 'scroll') {
@@ -129,7 +141,7 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
         if (!el) { history.push('(bad index)'); continue }
         if (decision.action === 'type') {
           if (NEVER_FILL.test(el.label) || NEVER_FILL.test(decision.text || '')) return sensitive(goal, step)
-          await mac.click(el.x, el.y); await sleep(200); await mac.type(decision.text)
+          await mac.click(el.x, el.y); await sleep(120); await mac.type(decision.text)
           typed.add(norm(decision.text))
           history.push(`typed "${String(decision.text).slice(0, 20)}" in ${el.label}`)
         } else { // click
@@ -137,7 +149,13 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
         }
       }
     } catch (e) { log(`act failed: ${e.message}`); history.push('(action failed)') }
-    await sleep(900)   // let the UI settle before the next perceive
+    // Adaptive settle: opens/navigation need longer; a plain click/type settles fast.
+    await sleep(decision.action === 'key' && /return|enter/i.test(decision.combo || '') ? 700 : 400)
+    // Reliability: did anything change? If the screen fingerprint is identical after acting, the
+    // click likely missed — note it so the model tries differently instead of assuming progress.
+    const fp = `${app}|${elements.length}`
+    if (fp === lastFingerprint && decision.action === 'click') history.push('(no visible change — try a different element)')
+    lastFingerprint = fp
   }
   return { ok: false, status: 'incomplete', message: `Ran ${maxSteps} steps on "${goal}" without a clear finish. Window's where I left it — want me to keep going or take over?`, steps: maxSteps }
 }
