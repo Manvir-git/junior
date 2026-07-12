@@ -41,12 +41,30 @@ Reply with ONLY one JSON object:
 - the goal is done:   {"action":"done"}
 - genuinely stuck:    {"action":"stuck","why":"..."}
 
-Rules: NEVER type into a field labelled password/OTP/CVV/PIN. Do NOT repeat an action under "Already did" that changed nothing — pick differently. One step only.`
+Rules:
+- NEVER type into a field labelled password/OTP/CVV/PIN.
+- CONFIDENCE: only act on an element that CLEARLY moves toward the goal. If NOTHING in the list clearly matches the next step, output {"action":"stuck","why":"nothing here matches — need to see the screen"}. It is FAR better to stop than to click a random element — a wrong click can do real damage.
+- Do NOT repeat an action under "Already did" that changed nothing.
+- Include a "why" on every click/type: {"action":"click","i":3,"why":"the 'Confirm' button"} — if you can't state why, don't do it. One step only.`
   try {
     let r = await callLLM([{ role: 'user', content: prompt }], null, MODELS.GEMMA, 0)
     r = stripThought(typeof r === 'string' ? r : r?.content ?? '')
     const j = JSON.parse(r.slice(r.indexOf('{'), r.lastIndexOf('}') + 1))
-    return j.action ? j : { action: 'stuck', why: 'no decision' }
+    if (!j.action) return { action: 'stuck', why: 'no decision' }
+    // SAFETY: reject a click whose reason doesn't reference the chosen element's actual label — that's
+    // the signature of a random guess. Require the pick's label to share a real word with the goal OR
+    // the stated reason to name a concrete control. Otherwise force a look (vision) instead of guessing.
+    if (j.action === 'click' && j.i != null) {
+      const el = elements[j.i]
+      if (el) {
+        const gwords = new Set(String(goal).toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 3))
+        const label = (el.label || '').toLowerCase()
+        const reasonNamesControl = /\b(confirm|book|search|next|continue|submit|done|sign|login|send|pickup|drop|destination|address|where|location|field|button|input|first result|option)\b/i.test(j.why || '')
+        const labelRelevant = [...gwords].some(w => label.includes(w)) || /confirm|book|search|next|continue|submit|pickup|drop|destination|address|location|where|sign|login/i.test(label)
+        if (!reasonNamesControl && !labelRelevant) j._lowConfidence = true
+      }
+    }
+    return j
   } catch { return { action: 'stuck', why: 'could not decide' } }
 }
 
@@ -115,6 +133,7 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
   }
 
   let lastFingerprint = ''
+  let noProgress = 0
   for (let step = 0; step < maxSteps; step++) {
     let fa = await mac.frontApp()
     let app = fa.app || 'unknown'
@@ -131,17 +150,22 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
     const elements = enumRes.elements || []
     log(`step ${step + 1}: ${app}, ${elements.length} elements`)
 
-    // Decide — gemma from the element list; vision fallback when the list is thin.
+    // Decide — gemma from the element list.
     let decision = elements.length >= 2 ? await decideFromElements(goal, app, elements, history) : { action: 'stuck', why: 'thin' }
-    if (decision.action === 'stuck' && elements.length < 6) {
-      log('AX list thin/stuck — looking at the screen (vision)')
+    // Escalate to VISION when: the AX list is thin, gemma is stuck, gemma's pick was LOW-CONFIDENCE
+    // (a likely random guess — the exact thing that made it click junk on Uber), or we've made no
+    // progress for 2 steps. Vision SEES the real UI (map, address boxes, Confirm) and clicks precisely.
+    const needVision = decision.action === 'stuck' || decision._lowConfidence || noProgress >= 2 || elements.length < 6
+    if (needVision) {
+      log(`looking at the screen (vision) — ${decision._lowConfidence ? 'low-confidence pick' : noProgress >= 2 ? 'no progress' : 'thin/stuck'}`)
       const vd = await decideFromVision(goal, history)
       if (vd.action && vd.action !== 'stuck') decision = { ...vd, _vision: true }
+      else if (decision._lowConfidence) decision = { action: 'stuck', why: 'I couldn\'t find a clear next step here — I won\'t click randomly' }
     }
-    log(`decision: ${JSON.stringify(decision).slice(0, 120)}`)
+    log(`decision: ${JSON.stringify(decision).slice(0, 140)}`)
 
     if (decision.action === 'done') return { ok: true, status: 'done', message: `Done: ${goal}`, steps: step + 1 }
-    if (decision.action === 'stuck') return { ok: false, status: 'stuck', message: `Got partway through "${goal}" but stuck — ${decision.why || 'unclear next step'}. Want to take over, or tell me the next step?`, steps: step + 1 }
+    if (decision.action === 'stuck') return { ok: false, status: 'stuck', message: `I got partway through "${goal}" and stopped rather than click something I wasn't sure about — ${decision.why || 'the next step wasn\'t clear'}. Take over from here, or tell me the exact next step and I'll continue.`, steps: step + 1 }
 
     // Redundant-type guard: if we already entered this text (or a fragment of it), it's on screen —
     // don't re-type garbled remainders. If the field already shows it, we're effectively done typing.
@@ -199,9 +223,12 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
     // Adaptive settle: opens/navigation need longer; a plain click/type settles fast.
     await sleep(decision.action === 'key' && /return|enter/i.test(decision.combo || '') ? 700 : 400)
     // Reliability: did anything change? If the screen fingerprint is identical after acting, the
-    // click likely missed — note it so the model tries differently instead of assuming progress.
+    // click likely missed → count it as no-progress (2 in a row forces a vision look next step, so
+    // we stop guessing from labels and actually SEE the UI).
     const fp = `${app}|${elements.length}`
-    if (fp === lastFingerprint && decision.action === 'click') history.push('(no visible change — try a different element)')
+    if (fp === lastFingerprint && (decision.action === 'click' || decision.action === 'scroll')) {
+      noProgress++; history.push('(no visible change — try differently)')
+    } else { noProgress = 0 }
     lastFingerprint = fp
   }
   return { ok: false, status: 'incomplete', message: `Ran ${maxSteps} steps on "${goal}" without a clear finish. Window's where I left it — want me to keep going or take over?`, steps: maxSteps }

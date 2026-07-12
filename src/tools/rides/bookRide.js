@@ -55,14 +55,20 @@ export async function bookRide(text, { onLog = () => {} } = {}) {
   if (!destination) {
     return { needsDestination: true, service, message: `Where to? Tell me the destination and I'll book the ${svc.name} from your location.` }
   }
+  // Pickup: PREFER the app's "current location" / GPS (his exact spot) over a typed town name — the
+  // stored label ("Banga") is coarse and can be km off his real position. Only type an address if he
+  // explicitly gave a pickup.
   const here = currentPlace()
-  const from = pickup || here.label || 'my current location'
-  onLog(`booking ${svc.name}: ${from} → ${destination}`)
+  const from = pickup || 'my current location (use the GPS / "current location" option, not a typed city)'
+  onLog(`booking ${svc.name}: ${pickup || 'current GPS location'} → ${destination}`)
 
   // Ride apps are map + login + payment heavy → run ON SCREEN (he can see it, help with the map pin
   // or a login if needed) and drive toward the confirm. The final book pauses for approval.
-  const goal = `On ${svc.name} (open ${svc.url}), book a ride: pickup "${from}", destination "${destination}". ` +
-    `Set both addresses, pick the standard/cheapest ride option, and go up to the CONFIRM/BOOK step — but do NOT confirm payment; stop there so Manvir approves the fare.`
+  const goal = `On ${svc.name} (open ${svc.url}), book a ride. ` +
+    `PICKUP: ${pickup ? `"${pickup}"` : `use the "Use current location" / GPS option so it's his EXACT position (do NOT type a city name for pickup)`}. ` +
+    `DESTINATION: type "${destination}" in the destination/drop field and pick the correct suggestion. ` +
+    `Then pick the standard/cheapest ride and go up to the CONFIRM/BOOK step — but do NOT confirm payment; stop there so Manvir approves the fare. ` +
+    `If you can't clearly identify the pickup or destination field, STOP and say so — never guess.`
   const { runComputerTask } = await import('../screen/computerUse.js')
   ;(async () => {
     // Open the service first (deterministic), then drive.
