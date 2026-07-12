@@ -9,9 +9,54 @@
 // LeetCode rail.
 
 import { mac, screenRead } from './macControl.js'
+import http from 'http'
+import fs from 'fs'
+import { join } from 'path'
+import { homedir } from 'os'
 
 const MAX_STEPS = 24
-const stripThought = (s) => String(s || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
+const stripThought = (s) => String(s || '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<\|channel>thought[\s\S]*?<\|message>/gi, '').trim()
+
+// ── LOCAL gemma vision — sees the screen ON-DEVICE (no cloud, no data leaving the Mac). Gemma
+// READS the screen well but points imprecisely, so it's used to IDENTIFY the right element from the
+// accessibility list (which carries exact coordinates) — never to guess raw pixels when avoidable.
+async function gemmaVisionDecide(goal, history, elements = []) {
+  const { MODELS } = await import('../../constants.js')
+  const { OLLAMA_URL } = await import('../../constants.js')
+  // screenshot resized to POINT dims (Retina-correct) so any coords map 1:1
+  const shot = join('/tmp', `junior_cu_${Date.now()}.png`)
+  const cap = await mac.screenshot(shot)
+  if (!cap.ok) return { action: 'stuck', why: 'screenshot failed' }
+  try { const si = await mac.screenInfo(); if (si?.ok) { const { execFileSync } = await import('child_process'); execFileSync('sips', ['-z', String(si.pointsH), String(si.pointsW), shot], { timeout: 8000 }) } } catch {}
+  let b64 = ''
+  try { b64 = fs.readFileSync(shot).toString('base64') } catch { return { action: 'stuck', why: 'read failed' } }
+  const list = elements.map(e => `${e.i}: [${e.role}${e.field ? '/field' : ''}] "${e.label}"`).join('\n')
+  const done = history.length ? `\nAlready did: ${history.slice(-5).join(' → ')}` : ''
+  const prompt = `You are operating a Mac by LOOKING at the screen. Goal: "${goal}".${done}
+
+The accessibility system detected these elements (number: [role] "label"):
+${list || '(none)'}
+
+LOOK at the screenshot. Decide the SINGLE next action. STRONGLY prefer picking an element by its NUMBER from the list above (their real coordinates are exact). Only give raw x,y if the thing you can SEE is genuinely not in the list.
+Reply ONLY JSON:
+{"action":"click","i":<number>,"why":"..."} · {"action":"type","i":<number>,"text":"..."} · {"action":"click","x":<px>,"y":<px>,"why":"..."} · {"action":"key","combo":"return"} · {"action":"done"} · {"action":"stuck","why":"..."}
+Never guess — if nothing on screen clearly fits the goal, say stuck.`
+  const body = JSON.stringify({ model: MODELS.GEMMA, prompt, images: [b64], stream: false, think: false, keep_alive: '10m' })
+  const raw = await new Promise((resolve) => {
+    const req = http.request(OLLAMA_URL + '/api/generate', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } },
+      res => { let d = ''; res.on('data', c => d += c); res.on('end', () => resolve(d)) })
+    req.setTimeout(90000, () => { req.destroy(); resolve('') })
+    req.on('error', () => resolve('')); req.write(body); req.end()
+  })
+  try { fs.unlinkSync(shot) } catch {}
+  try {
+    const resp = stripThought(JSON.parse(raw).response || '')
+    const j = JSON.parse(resp.slice(resp.indexOf('{'), resp.lastIndexOf('}') + 1))
+    if (j.action && j.i != null && elements[j.i]) { j._el = elements[j.i]; j._vision = true }
+    else j._vision = true
+    return j.action ? j : { action: 'stuck', why: 'no decision' }
+  } catch { return { action: 'stuck', why: 'gemma vision unparseable' } }
+}
 
 // ── App launching ──────────────────────────────────────────────────────────────
 async function launchApp(name) {
@@ -179,13 +224,16 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
     // tasks (visionFirst=false) gemma+AX is the fast path, with vision as the safety net.
     let decision
     if (visionFirst) {
-      log(`SEEING the screen (vision-first, ${brain === 'gemma' ? 'haiku' : brain.replace(/-\d.*/, '')})`)
-      decision = await decideFromVision(goal, history, elements, visionModel)
-      // A transient vision failure → RETRY vision once (do NOT fall back to gemma — that's what
-      // re-created the wrong action; a blind model must never override what vision would have seen).
-      if (decision.action === 'stuck' && /vision (failed|unparseable)/.test(decision.why || '')) {
+      const localVision = brain === 'gemma'   // gemma's own eyes — 100% on-device, nothing leaves the Mac
+      log(`SEEING the screen (${localVision ? 'gemma-local' : brain.replace(/-\d.*/, '')})`)
+      decision = localVision
+        ? await gemmaVisionDecide(goal, history, elements)
+        : await decideFromVision(goal, history, elements, visionModel)
+      // Transient failure → retry vision once (never fall back to a blind text pick — that recreated
+      // the wrong action).
+      if (decision.action === 'stuck' && /vision (failed|unparseable|screenshot|read)/.test(decision.why || '')) {
         await sleep(800)
-        decision = await decideFromVision(goal, history, elements, visionModel)
+        decision = localVision ? await gemmaVisionDecide(goal, history, elements) : await decideFromVision(goal, history, elements, visionModel)
       }
     } else {
       decision = elements.length >= 2 ? await decideFromElements(goal, app, elements, history) : { action: 'stuck', why: 'thin' }
