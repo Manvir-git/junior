@@ -46,17 +46,29 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
   // web-task result). They must NEVER be judged by the proactive value-bar or dropped as a
   // "duplicate" — that's exactly why the ZEE5 login ask never reached the app. Detect by topic
   // prefix OR an explicit flag.
-  const TRANSACTIONAL = /^(network|battery|action|task|web|login|otp|credential|setup|order|reminder|email|calendar|music|media|wifi|bluetooth|system|morning|world|week trends|jobs?|news)/i
+  // TRUE transactional = the user is actively waiting (login/OTP, order, task result, reminder):
+  // bypasses everything. VALIDATED LANES (world brief / week trends / jobs / news digests) are
+  // pre-validated content Manvir asked for — they bypass the VALUE BAR only, but still go through
+  // dedup+fatigue: "pre-validated" was never a license to repeat yesterday's story ("job market
+  // update" starts with jobs → skipped dedup entirely → same news every day).
+  const TRANSACTIONAL = /^(network|battery|action|task|web|login|otp|credential|setup|order|reminder|email|calendar|music|media|wifi|bluetooth|system)/i
+  const VALIDATED_LANE = /^(morning|world|week trends|jobs?|news)/i
   const isTxn = transactional || TRANSACTIONAL.test(topic)
+  const isValidatedLane = !isTxn && VALIDATED_LANE.test(topic)
 
   // Single dedup chokepoint (proactive only): Junior's two proactive systems double-spoke. Drop
-  // anything semantically equal to what was said in the last hour. Transactional asks skip this —
-  // asking for the same login twice is legitimate, not a nag.
+  // anything semantically equal to what was said in the last 72h (same-day rewordings AND the
+  // next-morning re-run of yesterday's story), then apply the fatigue gate: one nudge per
+  // subject (person/story) per day, and per-category daily caps so a single theme can't own the
+  // day whatever topic label the LLM invented. Transactional asks skip all of it — asking for
+  // the same login twice is legitimate, not a nag.
   if (!isTxn) {
     try {
-      const { isDuplicateDelivery, recordDelivery } = await import('../recommendations/proactiveDedup.js')
+      const { isDuplicateDelivery, deliveryFatigue, recordDelivery } = await import('../recommendations/proactiveDedup.js')
       if (await isDuplicateDelivery(clean)) { console.log(`[deliver] suppressed duplicate: "${clean.slice(0, 50)}…"`); return 'duplicate' }
-      await recordDelivery(clean)
+      const fatigued = deliveryFatigue(topic, clean)
+      if (fatigued) { console.log(`[deliver] fatigue gate: ${fatigued} — "${clean.slice(0, 50)}…"`); return 'fatigued' }
+      await recordDelivery(clean, topic)
     } catch {}
   }
 
@@ -70,7 +82,7 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
   // ₹/action tokens so it misread validated world news as "bare observation" and silently ate
   // it (the "I only ever hear job news" bug — jobs' digest topic happened to start with a
   // whitelisted word while world briefs didn't).
-  if (!isTxn) {
+  if (!isTxn && !isValidatedLane) {
     try {
       const { passesValueBar, themeOf } = await import('../recommendations/proactiveScore.js')
       // 1) Value bar — no bare observations / "take a break" nags, from ANY source.

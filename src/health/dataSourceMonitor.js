@@ -3,7 +3,7 @@
 // expected freshness window — so a dead pipeline (like message ingestion freezing for
 // 17 days) can never again fail silently. Writes a health report and alerts on criticals.
 
-import { statSync, writeFileSync } from 'fs'
+import { statSync, writeFileSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { JUNIOR_DIR } from '../constants.js'
 
@@ -42,29 +42,41 @@ const SOURCES = [
   { name: 'Proactive candidates',       file: 'proactive_candidates.jsonl', maxAgeH: 96,  critical: false, domain: 'proactive' },
 ]
 
-// Returns { checkedAt, healthy:[], stale:[{name, ageH, maxAgeH, critical, domain}] }
+// Returns { checkedAt, healthy:[], stale:[...], missing:[...] }. A file that has NEVER existed
+// is "missing" (unwired on this setup — e.g. location logging off), NOT a degraded pipeline:
+// it must not trip alerts or repair loops forever.
 export function checkDataSources() {
   const now = Date.now()
   const healthy = []
   const stale = []
+  const missing = []
   for (const s of SOURCES) {
     const path = join(JUNIOR_DIR, s.file)
-    let ageH = Infinity
-    try { ageH = (now - statSync(path).mtimeMs) / 3_600_000 } catch { /* missing = infinitely stale */ }
-    const entry = { name: s.name, file: s.file, ageH: Math.round(ageH * 10) / 10, maxAgeH: s.maxAgeH, critical: s.critical, domain: s.domain }
-    if (ageH > s.maxAgeH) stale.push(entry); else healthy.push(entry)
+    let ageH = null
+    try { ageH = (now - statSync(path).mtimeMs) / 3_600_000 } catch { /* file absent */ }
+    const entry = { name: s.name, file: s.file, ageH: ageH == null ? null : Math.round(ageH * 10) / 10, maxAgeH: s.maxAgeH, critical: s.critical, domain: s.domain }
+    if (ageH == null) missing.push(entry)
+    else if (ageH > s.maxAgeH) stale.push(entry)
+    else healthy.push(entry)
   }
-  return { checkedAt: new Date().toISOString(), healthy, stale }
+  return { checkedAt: new Date().toISOString(), healthy, stale, missing }
 }
 
-// Runs the check, persists the report, logs, and alerts on critical stale sources.
+// Runs the check, persists the report, logs, and alerts on critical stale sources — ONCE per
+// distinct stale-set, not every cycle (the old version re-nagged "pipeline stale" each run with
+// nothing new to say). Re-alerts only when the critical set CHANGES or after 24h still-broken.
 // notify(msg) is an optional async alert hook (e.g. push / SSE feed).
+const ALERT_STATE = join(JUNIOR_DIR, 'data_health_alert.json')
 export async function runDataHealthCheck(notify = null) {
   const report = checkDataSources()
   try { writeFileSync(HEALTH_FILE, JSON.stringify(report, null, 2)) } catch {}
 
+  if (report.missing.length) {
+    console.log(`[dataHealth] unwired (file never present, not alerting): ${report.missing.map(s => s.name).join(', ')}`)
+  }
   if (report.stale.length === 0) {
     console.log(`[dataHealth] ✓ all ${report.healthy.length} sources fresh`)
+    try { writeFileSync(ALERT_STATE, JSON.stringify({ sig: '', at: 0 })) } catch {}   // recovered → next incident alerts fresh
     return report
   }
 
@@ -75,8 +87,20 @@ export async function runDataHealthCheck(notify = null) {
 
   const criticals = report.stale.filter(s => s.critical)
   if (criticals.length && typeof notify === 'function') {
-    const list = criticals.map(s => `${s.name} (${Math.round(s.ageH)}h)`).join(', ')
-    try { await notify(`⚠️ Junior data pipeline stale: ${list}. Learning is degraded until fixed.`) } catch {}
+    const sig = criticals.map(s => s.file).sort().join('|')
+    let prev = { sig: '', at: 0 }
+    try { prev = JSON.parse(readFileSync(ALERT_STATE, 'utf-8')) } catch {}
+    const changed = sig !== prev.sig
+    const reAlertDue = Date.now() - (prev.at || 0) > 24 * 3_600_000
+    if (changed || reAlertDue) {
+      const list = criticals.map(s => `${s.name} (${Math.round(s.ageH)}h)`).join(', ')
+      try {
+        await notify(`⚠️ Junior data pipeline stale: ${list}. Learning is degraded until fixed.`)
+        writeFileSync(ALERT_STATE, JSON.stringify({ sig, at: Date.now() }))
+      } catch {}
+    } else {
+      console.log('[dataHealth] critical stale unchanged — already alerted, staying quiet')
+    }
   }
   return report
 }

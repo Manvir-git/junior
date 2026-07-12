@@ -597,10 +597,12 @@ schedule('40 * * * *', async () => {
   if (![9, 14, 20].includes(h)) return
   try {
     const { getControl } = await import('./config/controls.js')
-    if (!getControl('news.worldBrief')) return
+    if (!getControl('news.worldBrief')) { console.log('[world] brief skipped — control OFF'); return }
     const { getRankedWorld, markWorldSurfaced } = await import('./observer/worldMonitor.js')
     const items = getRankedWorld({ max: 4 })
-    if (items.length < 2) return   // don't drop a "brief" with one stale line
+    // Loud skips: this lane fired ONCE in its life while 28 fresh items sat unsurfaced —
+    // silent returns made that invisible. Every skip now says why.
+    if (items.length < 2) { console.log(`[world] brief skipped — only ${items.length} rankable item(s)`); return }
     const openers = { 9: 'While you were starting your day', 14: 'Afternoon check on the world', 20: 'Evening world check' }
     // Summaries are LLM-COMPRESSED to the shortest line that keeps every hard fact — never char-cut
     // mid-sentence (the old slice(0,220) chopped info). Depth on demand: he can ask a follow-up.
