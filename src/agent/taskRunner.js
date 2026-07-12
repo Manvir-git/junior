@@ -95,11 +95,35 @@ function gatherPersonContext(goal) {
   } catch { return '' }
 }
 
+// ── Self-context: what Junior knows about MANVIR himself ─────────────────────
+// The clarify gate could never ask the smart question ("you live in a plain area — moving,
+// or is the mountain bike for a trip?") because scoping only saw people NAMED in the goal,
+// never Manvir's own life. This pulls the compact facts that make questions and picks personal.
+function gatherSelfContext() {
+  try {
+    const mem = JSON.parse(fs.readFileSync(join(JUNIOR_DIR, 'junior_memory.json'), 'utf8'))
+    const id = mem.identity || {}
+    const bits = [
+      id.name && `${id.name}, ${id.age || ''} ${id.education || ''}`.trim(),
+      id.location && `lives in ${id.location}${/punjab|nawanshahr|pathlawa|jalandhar|ludhiana/i.test(`${id.location} ${id.hometown || ''}`) ? ' (Punjab — flat plains, no mountain terrain nearby)' : ''}`,
+      `devices he owns: iPhone 13 (daily), iPhone X + iPhone 6s Plus (Junior nodes), MacBook (main machine, Junior's brain)`,
+      `Junior (this assistant) runs on his phone + Mac: voice, health/activity tracking, music, notifications — a wearable could become a Junior interface`,
+    ]
+    const goals = (mem.goals || []).map(g => g?.value).filter(Boolean).slice(0, 2)
+    if (goals.length) bits.push(`goals: ${goals.join('; ')}`)
+    try {
+      const routine = JSON.parse(fs.readFileSync(join(JUNIOR_DIR, 'routine.json'), 'utf8'))
+      if (routine?.typical?.daily_coding_mins) bits.push(`daily pattern: ~${Math.round(routine.typical.daily_coding_mins / 60)}h coding at the Mac, wakes ~${routine.typical.wake || '?'}`)
+    } catch {}
+    return bits.filter(Boolean).join('\n')
+  } catch { return '' }
+}
+
 // ── SCOPE: research the task's landscape via web BEFORE planning, and surface the
 // critical unknowns to ask the user. This fixes the "gemma plans from stale training
 // knowledge" problem (e.g. picking Kasol — a backpacker spot — for a family-activity trip,
 // when live research surfaces Kufri/Manali as the right call).
-async function scopeTask(goal, personContext) {
+async function scopeTask(goal, personContext, selfContext = '', isPurchase = false) {
   // 1. Ask gemma for a single broad discovery query for this task.
   const qPrompt = `Task: "${goal}". Give ONE web search query that discovers the BEST current options/approaches for this task (not a narrow detail). Output only the query text.`
   const scopeQuery = (await callGemma(qPrompt, { temperature: 0.2 })).split('\n')[0].slice(0, 120)
@@ -111,19 +135,27 @@ async function scopeTask(goal, personContext) {
     : ''
 
   // 3. From the real landscape, identify the BEST direction + the critical questions to ask.
+  // PURCHASE tasks get the personal treatment: questions must be CONTEXT-AWARE (grounded in
+  // what Junior already knows about Manvir's life), max 2, and never ask what memory answers.
+  const purchaseRules = isPurchase ? `
+QUESTION RULES for this purchase:
+- Max 2 questions, and ONLY what his profile can't answer. NEVER ask something the profile above already tells you.
+- Make each question CONTEXT-AWARE — show you know his life. Example: he lives in flat plains, so "I want a mountain bike for daily use" gets: "You're in plain terrain — are you moving somewhere, or is this for trips? For daily flat roads a hybrid usually beats an MTB." NOT a generic "what terrain?"
+- Budget is worth asking only if the price range in the research is genuinely wide.
+- If use-case + fit are already clear from his profile, ask NOTHING (empty array).` : ''
   const sPrompt = `You are Junior scoping a task before doing it.
 Task: "${goal}"
-${personContext ? `What Junior knows about people involved:\n${personContext}\n` : ''}
+${selfContext ? `What Junior knows about Manvir (the user):\n${selfContext}\n` : ''}${personContext ? `What Junior knows about people involved:\n${personContext}\n` : ''}
 Live web research on the best options:
 ${landscape || '(no results)'}
 
 Based on the REAL research (not assumptions), output JSON:
 {
  "bestDirection": "1-2 sentences on the best approach/option to pursue, grounded in the research (e.g. which destination is actually best for THIS goal and why)",
- "questions": ["up to 3 SHORT critical questions to ask the user before proceeding — only things that genuinely change the result, e.g. budget, dates, taste. Empty array if the task is clear enough."]
-}`
+ "questions": ["up to ${isPurchase ? 2 : 3} SHORT critical questions to ask the user before proceeding — only things that genuinely change the result. Empty array if the task is clear enough."]
+}${purchaseRules}`
   const obj = parseJSON(await callGemma(sPrompt, { json: true }), { bestDirection: '', questions: [] })
-  return { scopeQuery, bestDirection: obj.bestDirection || '', questions: (obj.questions || []).slice(0, 3) }
+  return { scopeQuery, bestDirection: obj.bestDirection || '', questions: (obj.questions || []).slice(0, isPurchase ? 2 : 3) }
 }
 
 // ── AUTOPILOT phase 1: MAP THE TASK SPACE ────────────────────────────────────
@@ -398,13 +430,16 @@ function newId() { return `task_${Date.now()}_${Math.random().toString(36).slice
 export async function runTask(goal, { id: providedId, context = '', answers = '', skipClarify = false, onProgress = () => {} } = {}) {
   const id = providedId || newId()
 
-  // Personalize: what Junior knows about people named in the goal.
+  // Personalize: what Junior knows about people named in the goal — and about MANVIR himself
+  // (location/terrain, devices, patterns), which is what makes purchase questions smart.
   const personContext = gatherPersonContext(goal)
   if (personContext) onProgress('personalized', { people: personContext.split('\n').length })
+  const isPurchase = classifyKind(goal) === 'purchase'
+  const selfContext = isPurchase ? gatherSelfContext() : ''
 
   // Scope: research the landscape + identify critical questions.
   onProgress('scoping', { goal })
-  const scope = await scopeTask(goal, personContext)
+  const scope = await scopeTask(goal, personContext, selfContext, isPurchase)
 
   // Clarification gate — ask before doing, unless answered or in autopilot.
   if (scope.questions.length && !answers && !skipClarify) {
@@ -453,17 +488,42 @@ export async function runTask(goal, { id: providedId, context = '', answers = ''
   // (serialized gemma + slow page fetches) is exactly where it hung for minutes. For a purchase we skip
   // the DAG entirely: researchProducts is the whole job (brand-scoped, links/images/pros-cons), and a
   // short verdict is written from the products. Fast, and it's what actually populates the Do cards.
-  if (classifyKind(goal) === 'purchase') {
+  if (isPurchase) {
     onProgress('researching_products', { goal })
     const task = { id, goal, context: fullContext, personContext, scope, answers, autopilot, status: 'running', steps: [], completedSteps: [], kind: 'purchase', createdAt: new Date().toISOString() }
     writeTask(task)
     const cardOut = await purchaseCards(task, onProgress).catch(e => { console.warn('[taskRunner] purchaseCards:', e.message); return null })
     if (cardOut && cardOut.cards.length) {
+      // The JUNIOR ANGLE — what this product does for HIM personally, and how it plugs into
+      // Junior itself (a watch = wrist interface + closes the health-sensor gap). This is the
+      // part a generic web search can never produce.
+      let angle = ''
+      try {
+        onProgress('personal_fit', {})
+        const top = cardOut.cards[0]
+        const raw = await callGemma(
+          `Junior is Manvir's personal AI assistant (voice on phone + Mac, tracks his health/activity/music, sends him proactive help).
+What Junior knows about Manvir:\n${selfContext || '(little)'}
+${answers ? `His answers about this purchase: ${answers}\n` : ''}Purchase being researched: "${goal}" — recommended: ${top.title}${top.price ? ` (${top.price})` : ''}.
+Write 2-3 SHORT sentences, direct address ("For you…"): (1) what this specifically gives HIM given his actual life/devices/patterns, (2) how it could plug into Junior itself, (3) one honest "skip it if…" condition. No marketing fluff, no generic benefits.`,
+          { temperature: 0.4 })
+        angle = String(raw || '').trim().split('\n').filter(Boolean).join(' ').slice(0, 420)
+      } catch {}
+      // Deterministic timing advice + auto price-watch ("auto-create, tell me it did").
+      let watchLine = ''
+      try {
+        const { addWatch, saleTimingLine } = await import('../intelligence/priceWatch.js')
+        const top = cardOut.cards[0]
+        const priceNum = parseInt(String(top.price || '').replace(/[^\d]/g, ''), 10) || null
+        const w = addWatch({ product: top.title || goal, price: priceNum, url: top.url || null })
+        const timing = saleTimingLine()
+        watchLine = [timing, w ? `I'm watching the price — I'll ping you when it drops or a sale window opens (say "stop watching" to drop it).` : ''].filter(Boolean).join(' ')
+      } catch {}
       task.cards = cardOut.cards
       task.recommended = cardOut.recommended
       task.comparison = cardOut.comparison
-      task.productMeta = cardOut.productMeta || null
-      task.deliverable = buildPurchaseVerdict(cardOut)
+      task.productMeta = { ...(cardOut.productMeta || {}), personalAngle: angle || null }
+      task.deliverable = [buildPurchaseVerdict(cardOut), angle, watchLine].filter(Boolean).join('\n\n')
       task.status = 'done'
       writeTask(task)
       onProgress('cards', { count: cardOut.cards.length, recommended: cardOut.recommended })

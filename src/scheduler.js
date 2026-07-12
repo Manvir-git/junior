@@ -636,6 +636,17 @@ schedule('40 * * * *', async () => {
   } catch (e) { console.warn('[scheduler] world brief error:', e.message) }
 })
 
+// ── Price watches — twice a day (10:00 & 18:30 IST) ───────────────────────────
+// Every purchase inquiry auto-creates a watch (purchase intelligence, 2026-07-12). This tick
+// re-probes prices and pings ONLY on a real ≥5% drop or an opening India sale window.
+schedule('30 4,13 * * *', async () => {
+  try {
+    const { tickWatches } = await import('./intelligence/priceWatch.js')
+    const r = await tickWatches()
+    if (r.checked) console.log(`[priceWatch] checked ${r.checked} watch(es), ${r.pinged} ping(s)`)
+  } catch (e) { console.warn('[scheduler] priceWatch error:', e.message) }
+})
+
 // ── Deep person-profile enrichment — nightly 2:40 IST ─────────────────────────
 // Distils each person's conversation history into a deep profile (facts, memories,
 // interests, expertise, open loops) so Junior actually KNOWS people for personal tasks.

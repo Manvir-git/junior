@@ -2649,6 +2649,22 @@ async function agentLoop(userMessage, userId, opts = {}) {
 
     const { resolveSiteUrl, isKnownSite } = await import('../tools/resolveSite.js')
 
+    // PRICE-WATCH gate: "stop watching the apple watch" / "stop the price watch" → drop the
+    // standing watch (purchase intelligence auto-creates them). Guarded away from media stops
+    // ("stop watching Netflix" has an OTT word; "stop the movie" has a media word).
+    if (/\b(stop|cancel|drop|remove)\b/i.test(m) && /\b(watch|price)/i.test(m)
+        && !STREAM_SITE_RE.test(m) && !/\b(movie|show|series|episode|song|music|video)\b/i.test(m)) {
+      try {
+        const { removeWatchMatching, listWatches } = await import('../intelligence/priceWatch.js')
+        const removed = removeWatchMatching(m)
+        if (removed.length) return `Done — stopped watching ${removed.map(w => w.product).join(', ')}.`
+        if (/price ?watch/i.test(m)) {
+          const act = listWatches()
+          return act.length ? `I'm watching: ${act.map(w => w.product).join(' · ')}. Which one should I drop?` : `No price watches running right now.`
+        }
+      } catch {}
+    }
+
     // PRIMARY: a known streaming site is named → this is a movie/show request. Pull the title by
     // removing the verbs/site/connector words. Handles "play X on zee5", "on zee5 play X", "watch X zee5".
     const siteHit = m.match(STREAM_SITE_RE)
