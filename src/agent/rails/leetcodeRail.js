@@ -33,11 +33,24 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
   } catch (e) { return { ok: false, status: 'browser_busy', message: `Browser busy — try again in a minute. (${e.message.slice(0, 50)})` } }
   const closeIn = () => setTimeout(() => { try { ctx.close() } catch {} }, 60000)
   const page = ctx.pages()[0] || await ctx.newPage()
-  // Inject his LeetCode cookies so the session is live in Junior's browser.
+  // Inject his LeetCode cookies so the session is live in Junior's browser. addCookies is
+  // all-or-nothing per call and rejects the whole batch on one bad field, so sanitize hard and
+  // add them one at a time — a single odd cookie can't sink the session cookie.
   if (cookies.length) {
-    try {
-      await ctx.addCookies(cookies.map(c => ({ ...c, url: `https://${c.domain.replace(/^\./, '')}${c.path}` })).map(c => ({ name: c.name, value: c.value, domain: c.domain, path: c.path, httpOnly: c.httpOnly, secure: c.secure, ...(c.expires > 0 ? { expires: c.expires } : {}) })))
-    } catch (e) { log(`cookie inject failed: ${e.message}`) }
+    let injected = 0
+    for (const c of cookies) {
+      if (!c.name || c.value == null) continue
+      const host = String(c.domain || '').replace(/^\./, '')
+      if (!host) continue
+      const cookie = {
+        name: String(c.name), value: String(c.value),
+        domain: c.domain, path: c.path || '/',
+        secure: !!c.secure, httpOnly: !!c.httpOnly, sameSite: 'Lax',
+      }
+      if (Number.isFinite(c.expires) && c.expires > 0 && c.expires < 2e10) cookie.expires = Math.floor(c.expires)
+      try { await ctx.addCookies([cookie]); injected++ } catch {}
+    }
+    log(`injected ${injected}/${cookies.length} cookies`)
   }
   try {
     log(`opening ${url}`)
