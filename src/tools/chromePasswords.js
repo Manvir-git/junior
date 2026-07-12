@@ -23,15 +23,16 @@ const LOGIN_DATA = path.join(homedir(), 'Library', 'Application Support', 'Googl
 // silent reads), so cookie decryption is hands-free after a single "Always Allow". Same pattern as
 // the password import.
 const JUNIOR_KEY_ITEM = 'junior-chrome-safestorage'
-function safeStorageKey() {
-  // 1) Junior's cached copy — silent, no prompt.
+// allowPrompt:false (default) → cache-only, NEVER triggers the Mac-password dialog, so a rail run
+// can't hang 8s×N profiles on the prompt. The prompt only happens via grantChromeCookieAccess().
+function safeStorageKey({ allowPrompt = false } = {}) {
   try {
     const cached = execFileSync('security', ['find-generic-password', '-w', '-s', JUNIOR_KEY_ITEM], { encoding: 'utf8', timeout: 4000 }).trim()
     if (cached) return cached
   } catch {}
-  // 2) First time: read Chrome's key (ONE prompt → click Always Allow), then cache it.
+  if (!allowPrompt) return null   // no cache + not allowed to prompt → fail fast, cookies just skip
   try {
-    const k = execFileSync('security', ['find-generic-password', '-w', '-s', 'Chrome Safe Storage'], { encoding: 'utf8', timeout: 8000 }).trim()
+    const k = execFileSync('security', ['find-generic-password', '-w', '-s', 'Chrome Safe Storage'], { encoding: 'utf8', timeout: 30000 }).trim()
     if (!k) return null
     try { execFileSync('security', ['add-generic-password', '-U', '-A', '-s', JUNIOR_KEY_ITEM, '-a', 'chrome', '-w', k], { timeout: 5000 }) } catch {}
     return k
@@ -41,12 +42,8 @@ function safeStorageKey() {
 // Explicit one-time grant: force the Chrome-key read (shows the prompt) and cache it. Returns
 // whether the key is now cached for silent use.
 export function grantChromeCookieAccess() {
-  try {
-    const k = execFileSync('security', ['find-generic-password', '-w', '-s', 'Chrome Safe Storage'], { encoding: 'utf8', timeout: 30000 }).trim()
-    if (!k) return { ok: false }
-    try { execFileSync('security', ['add-generic-password', '-U', '-A', '-s', JUNIOR_KEY_ITEM, '-a', 'chrome', '-w', k], { timeout: 5000 }) } catch {}
-    return { ok: true }
-  } catch { return { ok: false } }
+  const k = safeStorageKey({ allowPrompt: true })
+  return { ok: !!k }
 }
 
 // PBKDF2 → the AES key Chrome derives from the Safe Storage secret (macOS parameters).
@@ -100,7 +97,7 @@ export function getChromeLogin(domain) {
 // touches Chrome's master key again. Returns { imported, skipped }. Never logs a secret.
 export async function importAllChromeLogins() {
   if (!fs.existsSync(LOGIN_DATA)) return { imported: 0, skipped: 0, error: 'no Chrome Login Data' }
-  const secret = safeStorageKey()   // the single prompt happens HERE
+  const secret = safeStorageKey({ allowPrompt: true })   // the single prompt happens HERE
   if (!secret) return { imported: 0, skipped: 0, error: 'could not read Chrome Safe Storage key (denied the Keychain prompt?)' }
   const key = deriveKey(secret)
   const tmp = path.join(homedir(), '.junior', `.crall_${process.pid}_${Date.now()}.db`)

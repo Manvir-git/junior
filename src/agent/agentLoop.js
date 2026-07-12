@@ -2634,6 +2634,17 @@ async function agentLoop(userMessage, userId, opts = {}) {
     }
   } catch (e) { console.error('[wc] weather-gate error:', e.message) }
 
+  // ── PRE: GRANT CHROME COOKIES — one-time "Always Allow" so Junior can reuse his Chrome sessions.
+  try {
+    if (/\bgrant chrome cookies?\b/i.test(userMessage) || /\ballow chrome (cookie|session)\b/i.test(userMessage)) {
+      const { grantChromeCookieAccess } = await import('../tools/chromePasswords.js')
+      const r = grantChromeCookieAccess()
+      return r.ok
+        ? `Done — Chrome cookie access granted and cached. I can now reuse your logged-in Chrome sessions (LeetCode, etc.) with no more prompts.`
+        : `The grant didn't go through — a Keychain box should've appeared asking about "Chrome Safe Storage". Click "Always Allow" and enter your Mac password, then say "grant chrome cookies" again.`
+    }
+  } catch (e) { console.error('[wc] grant-cookies gate error:', e.message) }
+
   // ── PRE: CHROME IMPORT — "import my chrome passwords" → one-time bulk decrypt into Junior's
   // own Keychain namespace (ONE prompt: click Always Allow), then all logins are hands-free.
   try {

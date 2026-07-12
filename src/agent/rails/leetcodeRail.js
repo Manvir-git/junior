@@ -34,7 +34,7 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
       args: ['--disable-blink-features=AutomationControlled'],
     })
   } catch (e) { return { ok: false, status: 'browser_busy', message: `Browser busy — try again in a minute. (${e.message.slice(0, 50)})` } }
-  const closeIn = () => setTimeout(() => { try { ctx.close() } catch {} }, 60000)
+  const closeIn = (ms = 60000) => setTimeout(() => { try { ctx.close() } catch {} }, ms)
   const page = ctx.pages()[0] || await ctx.newPage()
   // Inject his session cookies (url form — CDP rejects the leading-dot domain form; add one at a
   // time so one odd cookie can't sink the session cookie). Decrypt is now correct, so the session
@@ -58,12 +58,12 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
 
     const signedOut = await page.locator('a[href*="/accounts/login"]').first().isVisible().catch(() => false)
     if (signedOut) {
-      log('session cookie missing/expired — parking for one manual login in Junior\'s window')
-      closeIn()
+      log('not signed in — parking for one manual login in Junior\'s own window (persists)')
+      closeIn(5 * 60 * 1000)   // give him time to complete a Google OAuth login
       return { ok: false, status: 'login_needed',
         message: sess?.hasSession
-          ? `I copied your LeetCode session from Chrome but it didn't take (expired, or LeetCode re-checked). Sign in once in THIS open window (it's my browser — the login sticks here), then ask again.`
-          : `You're not signed into LeetCode in Chrome (or I couldn't read the session key). Sign in once in THIS open window, then ask again — that login persists.` }
+          ? `I copied your LeetCode session from Chrome but it didn't take. Sign in once in THIS open window (it's my own browser — the login sticks here forever), then ask again.`
+          : `Sign in to LeetCode once in THIS open window — it's my own browser, so the login persists and every future "solve X on leetcode" runs fully automatic. (Or, for zero re-login, say "grant chrome cookies" and click Always Allow once — then I reuse your existing Chrome session.)` }
     }
     log('signed in ✓')
 
