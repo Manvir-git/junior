@@ -241,6 +241,14 @@ export async function fetchProduct(url, { maxChars = 3500, timeout = 8000 } = {}
     const priceTxt = ($('.price .amount').first().text() || $('.price').first().text() || $('[class*="price"]').first().text() || '').replace(/\s+/g, ' ')
     const pm = priceTxt.match(/(?:₹|Rs\.?|INR|\$)\s?([\d,]+(?:\.\d+)?)/)
     if (pm) domPrice = pm[1].replace(/,/g, '')
+    // Marketplace fallback: Flipkart-style pages defeat all three extractors (obfuscated class
+    // names, no JSON-LD, no og:price) but render the price as plain text near the top —
+    // "₹799 ₹1,999 60% off" — where the FIRST figure is the selling price. Scan the body text.
+    if (!offerPrice && !metaPrice && !domPrice) {
+      const bodyTxt = $('body').text().replace(/\s+/g, ' ').slice(0, 4000)
+      const bm = bodyTxt.match(/(?:₹|Rs\.?\s|INR\s)\s?([\d,]{3,}(?:\.\d+)?)/)
+      if (bm) { const n = parseInt(bm[1].replace(/,/g, ''), 10); if (n >= 50 && n < 10_000_000) domPrice = String(n) }
+    }
 
     // 2) Product links + category/shop links on the page. Product links feed the cards directly;
     // category links let the caller crawl one level deeper on a brand's own store to find products.

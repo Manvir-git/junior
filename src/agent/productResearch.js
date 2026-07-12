@@ -71,9 +71,13 @@ async function candidateUrls({ productType, domain, keywords = [] }, max) {
     .filter(w => w.length > 3 && !GENERIC.has(w))
   const matchesKw = (u) => { const s = (u || '').toLowerCase(); return !kw.length || kw.some(k => s.includes(k)) }
 
-  // A) Search — scoped to the brand's site when pinned, else the open web.
+  // A) Search — scoped to the brand's site when pinned, else the open web. TWO query shapes on
+  // the open web (commerce + best-of), merged: one DDG serving deciding the whole candidate pool
+  // was the main source of run-to-run variance.
   const query = domain ? `${productType} site:${domain}` : `${productType} buy price 2026`
-  for (const h of (await webSearch(query, 10) || [])) {
+  const query2 = domain ? null : `best ${productType} India price`
+  const hitLists = await Promise.all([webSearch(query, 10), query2 ? webSearch(query2, 8) : []])
+  for (const h of hitLists.flat().filter(Boolean)) {
     if (!h.url) continue
     if (domain) { try { if (new URL(h.url).hostname.replace(/^www\./, '') !== domain) continue } catch { continue } }
     if (/\/(product|products|item|dp|p)\//i.test(h.url)) urls.add(h.url.split('?')[0])
@@ -107,7 +111,7 @@ async function candidateUrls({ productType, domain, keywords = [] }, max) {
 }
 
 // ── 3. Build structured product records from the actual pages ─────────────────
-async function buildRecords(urls, productType, max, keywords = []) {
+async function buildRecords(urls, productType, max, keywords = [], { style = [], budget = null } = {}) {
   // Cap how many product pages we open so a big category can't balloon into dozens of fetches.
   const pages = await Promise.all(urls.slice(0, 12).map(u => fetchProduct(u).catch(() => null)))
   const records = pages.filter(p => p && !p.error && p.title && (p.price || p.image))
@@ -133,6 +137,17 @@ async function buildRecords(urls, productType, max, keywords = []) {
     const hit = kept.filter(r => (r.name + r.description).toLowerCase().replace(/\s/g, '').includes(s))
     if (hit.length) kept = hit
   }
+  // Budget (from "under ₹2000"): soft filter — drop records clearly over it, keep price-unknown ones.
+  if (budget) {
+    const within = kept.filter(r => r.price == null || Number(r.price) <= budget * 1.25)
+    if (within.length) kept = within
+  }
+  // Deterministic ranking before the cap — completeness (price, image) + requirement match
+  // (style words in the name) decide WHICH candidates make the cut, so the same best records
+  // surface run after run instead of whichever DDG happened to list first.
+  const sc = (r) => (r.price != null ? 2 : 0) + (r.image ? 1 : 0)
+    + (style.some(s => r.name.toLowerCase().includes(s)) ? 2 : 0)
+  kept.sort((a, b) => sc(b) - sc(a))
   // Dedupe by name, cap.
   const seen = new Set()
   return kept.filter(r => { const k = r.name.toLowerCase().slice(0, 40); if (seen.has(k)) return false; seen.add(k); return true }).slice(0, max)
@@ -286,22 +301,30 @@ async function attachMedia(records) {
 }
 
 // ── Orchestrator ──────────────────────────────────────────────────────────────
+// Style/spec words the user actually said ("printed", "matte", "leather", "wireless") — these are
+// REQUIREMENTS and must LEAD the search query, not vanish inside the LLM's productType extraction
+// (that's how "printed minimal" drifted to whatever transparent skins the catalog served first).
+const STYLE_RE = /\b(printed|matte|glossy|transparent|clear|leather|silicone|metal(?:lic)?|wood(?:en)?|rugged|slim|minimal(?:ist)?|mechanical|wireless|noise[- ]cancell?ing|gaming|rgb|black|white|blue|red|pink|green|camo|marble|anime|floral|vintage)\b/g
+
 export async function researchProducts(goal, { max = 5, onProgress = () => {} } = {}) {
   const { brand, domain, productType } = await detectBrand(goal)
   onProgress('brand', { brand, domain })
+  const style = [...new Set(String(goal).toLowerCase().match(STYLE_RE) || [])]
+  const budget = parseInt(String((String(goal).match(/under\s*(?:₹|rs\.?|inr)?\s*([\d,]{3,7})/i) || [])[1] || '').replace(/,/g, ''), 10) || null
+  const styledType = [style.join(' '), productType].filter(Boolean).join(' ').trim()
 
   // Understand the category FIRST — we need its "mustMatch" keywords to reject wrong products (a phone
   // case for a watch-band query) before we waste time fetching them.
   const category = await understandCategory(goal, productType)
-  const keywords = category.mustMatch
+  const keywords = [...new Set([...category.mustMatch, ...style])]
 
-  let urls = await candidateUrls({ productType, domain, keywords }, max)
-  if (!urls.length && !domain) { urls = await candidateUrls({ productType, domain: null, keywords }, max) }
+  let urls = await candidateUrls({ productType: styledType, domain, keywords }, max)
+  if (!urls.length && !domain) { urls = await candidateUrls({ productType: styledType, domain: null, keywords }, max) }
 
   onProgress('reading_reviews', {})
   const [reviews, records0] = await Promise.all([
     gatherReviews(category.reviewQuery),
-    (onProgress('reading_products', { count: Math.min(urls.length, 12) }), buildRecords(urls, productType, max, keywords)),
+    (onProgress('reading_products', { count: Math.min(urls.length, 12) }), buildRecords(urls, styledType, max, keywords, { style, budget })),
   ])
 
   onProgress('detailing', { count: records0.length })
