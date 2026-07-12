@@ -2634,6 +2634,27 @@ async function agentLoop(userMessage, userId, opts = {}) {
     }
   } catch (e) { console.error('[wc] weather-gate error:', e.message) }
 
+  // ── PRE: BOOK A RIDE — "book me an uber/cab/ola to X" → real booking flow (destination clarifier
+  // + current location as pickup + open the app + drive + pause for fare approval). NOT a headless
+  // scrape — a real cab from where he is to where he asks.
+  try {
+    const { getRidePending, clearRidePending, setRidePending, looksLikeDestination, bookRide } = await import('../tools/rides/bookRide.js')
+    // A ride was pending a destination and this reply is a place → complete the booking.
+    const rp = getRidePending()
+    if (rp && looksLikeDestination(userMessage)) {
+      clearRidePending()
+      const r = await bookRide(`book ${rp.service} to ${userMessage.trim()}`, { onLog: s => console.log(`[ride] ${s}`) })
+      setFocus(wc, `ride: ${r.destination}`); saveWC(wc)
+      return r.message
+    }
+    if (/\bbook\b.*\b(uber|ola|rapido|cab|ride|taxi)\b/i.test(userMessage) || /\b(get|call|order)\s+(me\s+)?(an?\s+)?(uber|cab|ola|taxi)\b/i.test(userMessage)) {
+      const r = await bookRide(userMessage, { onLog: s => console.log(`[ride] ${s}`) })
+      if (r.needsDestination) { setRidePending(r.service); setFocus(wc, 'booking a ride'); saveWC(wc); return r.message }
+      setFocus(wc, `ride: ${r.destination}`); saveWC(wc)
+      return r.message
+    }
+  } catch (e) { console.error('[wc] ride gate error:', e.message) }
+
   // ── PRE: APPROVAL — "approve" / "deny" / "approve <otp>" resolves a pending sensitive-action
   // request (password/OTP/captcha) from an autonomous screen task.
   try {
