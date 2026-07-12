@@ -369,8 +369,11 @@ function productToCard(p) {
 }
 
 // A decisive, money-aware verdict for the top of a purchase result — pick + why + cheapest source +
-// buy-now-vs-wait, all from the structured research.
-function buildPurchaseVerdict(cardOut) {
+// buy-now-vs-wait, all from the structured research. `saleSoon` = the deterministic India sale
+// calendar says a window opens within ~3 weeks — that FACT overrules the LLM's "BUY NOW" chatter
+// (the two were contradicting each other in one verdict: "BUY NOW, no sales coming" next to
+// "Prime Day starts tomorrow").
+function buildPurchaseVerdict(cardOut, { saleSoon = false } = {}) {
   const rec = cardOut.recommended
   const pick = (cardOut.cards || []).find(c => c.title === rec) || cardOut.cards?.[0]
   if (!pick) return cardOut.comparison || ''
@@ -381,10 +384,21 @@ function buildPurchaseVerdict(cardOut) {
   // Cheapest across sites, if a different site beat it.
   const cheapest = (meta.priceComparison || [])[0]
   if (cheapest && cheapest.price) lines.push(`Cheapest I found online: ${cheapest.price} on ${cheapest.site}.`)
-  // Buy now vs wait.
-  if (meta.buyAdvice?.verdict && meta.buyAdvice.verdict !== 'EITHER') lines.push(`${meta.buyAdvice.verdict}${meta.buyAdvice.reason ? ` — ${meta.buyAdvice.reason}` : ''}`)
-  if (meta.buyAdvice?.deals?.length) lines.push(`Deal: ${meta.buyAdvice.deals[0]}`)
+  // Buy now vs wait — only when the calendar doesn't already answer it.
+  if (!saleSoon) {
+    if (meta.buyAdvice?.verdict && meta.buyAdvice.verdict !== 'EITHER') lines.push(`${meta.buyAdvice.verdict}${meta.buyAdvice.reason ? ` — ${meta.buyAdvice.reason}` : ''}`)
+    if (meta.buyAdvice?.deals?.length) lines.push(`Deal: ${meta.buyAdvice.deals[0]}`)
+  }
   return lines.join(' ')
+}
+
+// Did product research come back with NON-products (magazines, guides, listicles)? Happens on
+// generic category queries ("mountain bike") where DDG surfaces editorial content. The engine
+// admits it in its own words — catch that and retry with a sharper commerce query.
+function looksLikeJunkResearch(cardOut) {
+  if (!cardOut?.cards?.length) return true
+  const admit = `${cardOut.recommended || ''} ${cardOut.comparison || ''}`
+  return /no suitable|not an actual|not (a|an) (real|functional)|magazine|race guide|listicle|are both (articles|listings)/i.test(admit)
 }
 
 // Structured product cards for a purchase task — the real fix for the Do system. Brand-scoped,
@@ -492,7 +506,20 @@ export async function runTask(goal, { id: providedId, context = '', answers = ''
     onProgress('researching_products', { goal })
     const task = { id, goal, context: fullContext, personContext, scope, answers, autopilot, status: 'running', steps: [], completedSteps: [], kind: 'purchase', createdAt: new Date().toISOString() }
     writeTask(task)
-    const cardOut = await purchaseCards(task, onProgress).catch(e => { console.warn('[taskRunner] purchaseCards:', e.message); return null })
+    let cardOut = await purchaseCards(task, onProgress).catch(e => { console.warn('[taskRunner] purchaseCards:', e.message); return null })
+    // Generic category ("mountain bike") → search surfaced magazines/guides instead of products.
+    // Retry ONCE with a sharpened commerce query built from the category + his stated budget +
+    // the scope's own direction (which already corrected MTB → hybrid for his plains terrain).
+    if (looksLikeJunkResearch(cardOut)) {
+      const category = goal.replace(/\b(i (want|need|would like) to buy|buy|purchase|get me|find me|for me)\b/gi, ' ').replace(/\s+/g, ' ').trim()
+      const budget = (String(answers).match(/(\d[\d,]{3,})/) || [])[1]
+      const redirect = (scope.bestDirection.match(/'([^']{3,30})'|"([^"]{3,30})"/) || [])[1]
+      const better = `best ${redirect || category}${budget ? ` under ₹${budget}` : ''} India buy online`
+      onProgress('research_retry', { query: better })
+      console.log(`[taskRunner] product research came back junk — retrying as: "${better}"`)
+      const retry = await purchaseCards({ ...task, goal: better }, onProgress).catch(() => null)
+      if (retry?.cards?.length && !looksLikeJunkResearch(retry)) cardOut = retry
+    }
     if (cardOut && cardOut.cards.length) {
       // The JUNIOR ANGLE — what this product does for HIM personally, and how it plugs into
       // Junior itself (a watch = wrist interface + closes the health-sensor gap). This is the
@@ -510,20 +537,21 @@ Write 2-3 SHORT sentences, direct address ("For you…"): (1) what this specific
         angle = String(raw || '').trim().split('\n').filter(Boolean).join(' ').slice(0, 420)
       } catch {}
       // Deterministic timing advice + auto price-watch ("auto-create, tell me it did").
-      let watchLine = ''
+      let watchLine = '', saleSoon = false
       try {
-        const { addWatch, saleTimingLine } = await import('../intelligence/priceWatch.js')
+        const { addWatch, saleTimingLine, nextSaleWindow } = await import('../intelligence/priceWatch.js')
         const top = cardOut.cards[0]
         const priceNum = parseInt(String(top.price || '').replace(/[^\d]/g, ''), 10) || null
         const w = addWatch({ product: top.title || goal, price: priceNum, url: top.url || null })
-        const timing = saleTimingLine()
-        watchLine = [timing, w ? `I'm watching the price — I'll ping you when it drops or a sale window opens (say "stop watching" to drop it).` : ''].filter(Boolean).join(' ')
+        const win = nextSaleWindow()
+        saleSoon = !!win && !win.active && win.daysAway <= 21   // calendar answers buy-vs-wait
+        watchLine = [saleTimingLine(), w ? `I'm watching the price — I'll ping you when it drops or a sale window opens (say "stop watching" to drop it).` : ''].filter(Boolean).join(' ')
       } catch {}
       task.cards = cardOut.cards
       task.recommended = cardOut.recommended
       task.comparison = cardOut.comparison
       task.productMeta = { ...(cardOut.productMeta || {}), personalAngle: angle || null }
-      task.deliverable = [buildPurchaseVerdict(cardOut), angle, watchLine].filter(Boolean).join('\n\n')
+      task.deliverable = [buildPurchaseVerdict(cardOut, { saleSoon }), angle, watchLine].filter(Boolean).join('\n\n')
       task.status = 'done'
       writeTask(task)
       onProgress('cards', { count: cardOut.cards.length, recommended: cardOut.recommended })
