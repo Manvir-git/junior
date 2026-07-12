@@ -346,9 +346,22 @@ Output JSON:
 
 // Map a structured product record → the card shape the app renders, carrying the NEW rich fields
 // (direct buy url, real image, price, pros/cons, in-stock) the old prose cards never had.
+// Marketplace titles are SEO dumps ("EooCoo Case Compatible for New Apple MacBook Air 13 inch M5
+// 2026-2022 M4 M3 M2, A3449 A3240 A3113 A2681 with Touch ID... : Amazon.in: Computers &
+// Accessories"). Strip site suffixes and model-number spam so the card/verdict read human.
+function cleanTitle(name) {
+  let t = String(name || '')
+    .replace(/\s*[:|–—-]\s*(amazon|flipkart|croma|reliance digital|myntra|snapdeal)\b.*$/i, '')
+    .replace(/\s*:\s*(computers?|electronics?|home|kitchen)\b.*$/i, '')
+  // cut at the model-number spam: a run of 2+ alnum codes ("A3449 A3240 A3113")
+  t = t.replace(/,?\s+(?:[A-Z]\d{3,}\s*){2,}.*$/, '')
+  if (t.length > 72) t = t.slice(0, 72).replace(/[,;–—-]\s*\S*$/, '').trim() + '…'
+  return t.trim()
+}
+
 function productToCard(p) {
   return {
-    title: p.name,
+    title: cleanTitle(p.name),
     info: p.specs || {},
     price: (p.price != null) ? `${p.currency || ''} ${p.price}`.trim() : null,
     details: p.oneLiner || '',
@@ -381,9 +394,12 @@ function buildPurchaseVerdict(cardOut, { saleSoon = false } = {}) {
   const price = pick.price ? ` (${pick.price})` : ''
   const src = meta.source ? ` from ${meta.source}` : ''
   const lines = [`My pick${src}: ${pick.title}${price}.`, cardOut.comparison].filter(Boolean)
-  // Cheapest across sites, if a different site beat it.
+  // Cheapest across sites — ONLY when it actually beats the pick's price ("cheapest ₹1234" under
+  // a ₹798 pick is noise, and it happened: the cross-site probe matched a different product).
   const cheapest = (meta.priceComparison || [])[0]
-  if (cheapest && cheapest.price) lines.push(`Cheapest I found online: ${cheapest.price} on ${cheapest.site}.`)
+  const pickNum = parseInt(String(pick.price || '').replace(/[^\d]/g, ''), 10) || null
+  const cheapNum = cheapest ? parseInt(String(cheapest.price || '').replace(/[^\d]/g, ''), 10) || null : null
+  if (cheapest && cheapNum && (!pickNum || cheapNum < pickNum)) lines.push(`Cheapest I found online: ${cheapest.price} on ${cheapest.site}.`)
   // Buy now vs wait — only when the calendar doesn't already answer it.
   if (!saleSoon) {
     if (meta.buyAdvice?.verdict && meta.buyAdvice.verdict !== 'EITHER') lines.push(`${meta.buyAdvice.verdict}${meta.buyAdvice.reason ? ` — ${meta.buyAdvice.reason}` : ''}`)
@@ -404,7 +420,7 @@ async function purchaseEnrichment(goal, topCard, answers, selfContext, onProgres
       `Junior is Manvir's personal AI assistant (voice on phone + Mac, tracks his health/activity/music, sends him proactive help).
 What Junior knows about Manvir:\n${selfContext || '(little)'}
 ${answers ? `His answers about this purchase: ${answers}\n` : ''}Purchase being researched: "${goal}" — recommended: ${topCard.title}${topCard.price ? ` (${topCard.price})` : ''}.
-Write 2-3 SHORT sentences, direct address ("For you…"): (1) what this specifically gives HIM given his actual life/devices/patterns, (2) how it could plug into Junior itself, (3) one honest "skip it if…" condition. No marketing fluff, no generic benefits.`,
+Write 2-3 SHORT sentences, direct address ("For you…"): (1) what this specifically gives HIM given his actual life/devices/patterns, (2) how it could plug into Junior itself — but ONLY if a real integration exists (a watch has sensors; a skin/case is passive — then say plainly "this doesn't connect to me"); NEVER invent an integration, (3) one honest "skip it if…" condition. No marketing fluff, no generic benefits.`,
       { temperature: 0.4 })
     angle = String(raw || '').trim().split('\n').filter(Boolean).join(' ').slice(0, 420)
   } catch {}
@@ -431,15 +447,41 @@ function looksLikeJunkResearch(cardOut) {
 // Structured product cards for a purchase task — the real fix for the Do system. Brand-scoped,
 // with links/images/pros-cons/comparison. Falls back to the generic prose cards if it finds nothing.
 async function purchaseCards(task, onProgress = () => {}) {
-  const pr = await researchProducts(task.goal, { max: 4, onProgress }).catch(() => null)
+  // His clarification answers ARE the requirements — they must reach the product SEARCH, not just
+  // the planner ("printed minimal under ₹2000" was answered and then a crystal-clear case got
+  // picked, because researchProducts only ever saw the bare goal).
+  const researchGoal = task.answers ? `${task.goal} — requirements: ${task.answers}` : task.goal
+  const pr = await researchProducts(researchGoal, { max: 4, onProgress }).catch(() => null)
   if (!pr || !pr.products.length) return null
-  // Recommended pick first, so the best option leads in the UI.
+  // Recommended pick first, so the best option leads in the UI (titles cleaned on both sides).
+  const recClean = cleanTitle(pr.recommended || '')
   const cards = pr.products.map(productToCard)
-    .sort((a, b) => (b.title === pr.recommended ? 1 : 0) - (a.title === pr.recommended ? 1 : 0))
+    .sort((a, b) => (b.title === recClean ? 1 : 0) - (a.title === recClean ? 1 : 0))
+  // Pick-consistency: the model sometimes names one product in `recommended` while its own
+  // reasoning praises ANOTHER ("my pick: EooCoo case… the Saco vinyl is the only true skin").
+  // The reasoning is the smarter signal: if it clearly argues for a different card, follow it.
+  let recommended = recClean
+  const whyText = [pr.why, pr.comparison].filter(Boolean).join(' ')
+  if (cards.length > 1 && whyText) {
+    try {
+      const { callLLM } = await import('./callLLM.js')
+      const raw = await callLLM([
+        { role: 'system', content: 'You reconcile a product recommendation. Given the reasoning and the list of product titles, output ONLY the exact title (verbatim from the list) that the reasoning actually argues FOR. Nothing else.' },
+        { role: 'user', content: `Titles:\n${cards.map(c => c.title).join('\n')}\n\nReasoning:\n${whyText.slice(0, 900)}` },
+      ], null, MODELS.GEMMA, 0)
+      const ans = (typeof raw === 'string' ? raw : raw?.content || '').trim()
+      const hit = cards.find(c => c.title === ans) || cards.find(c => ans && c.title.toLowerCase().includes(ans.toLowerCase().slice(0, 30)))
+      if (hit && hit.title !== recommended) {
+        console.log(`[taskRunner] pick reconciled: "${recommended.slice(0, 40)}" → "${hit.title.slice(0, 40)}" (reasoning argued for it)`)
+        recommended = hit.title
+        cards.sort((a, b) => (b.title === recommended ? 1 : 0) - (a.title === recommended ? 1 : 0))
+      }
+    } catch {}
+  }
   return {
     cards,
-    recommended: pr.recommended || '',
-    comparison: [pr.why, pr.comparison].filter(Boolean).join(' '),
+    recommended,
+    comparison: whyText,
     productMeta: {
       brand: pr.brand, domain: pr.domain, source: pr.source, note: pr.note,
       keyFactors: pr.keyFactors || [],
