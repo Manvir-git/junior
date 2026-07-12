@@ -2634,6 +2634,26 @@ async function agentLoop(userMessage, userId, opts = {}) {
     }
   } catch (e) { console.error('[wc] weather-gate error:', e.message) }
 
+  // ── PRE: SCREEN CONTROL — Junior's hands+eyes on the REAL screen (any app). "what's on my
+  // screen" → vision; "click <label>" / "type <text>" / "press <combo>" → real actions.
+  try {
+    if (/\b(what('?s| is)|look at|read|describe|check)\b.*\b(on )?(my |the )?screen\b/i.test(userMessage) || /^(what am i looking at|whats on screen)/i.test(userMessage)) {
+      const { screenRead, screenControlAvailable } = await import('../tools/screen/macControl.js')
+      if (!screenControlAvailable()) return `Screen control isn't built yet on this Mac.`
+      const r = await screenRead(userMessage.length > 30 ? userMessage : 'What app and content is on this screen? What are the main things I can click?')
+      return r.ok ? r.text : `Couldn't read the screen — ${r.error}.`
+    }
+    const clickM = userMessage.match(/^(?:hey\s+junior[,: ]+)?click(?:\s+on)?\s+(?:the\s+)?["']?(.+?)["']?\s*(?:button|link|on screen)?\s*$/i)
+    if (clickM && !/\b(here|link below|above)\b/i.test(clickM[1]) && clickM[1].length < 40) {
+      const { mac, screenControlAvailable } = await import('../tools/screen/macControl.js')
+      if (screenControlAvailable()) {
+        const r = await mac.findClick(clickM[1].trim())
+        if (r.ok) { setFocus(wc, `clicked ${clickM[1]}`); saveWC(wc); return `Clicked "${clickM[1].trim()}" in ${r.app}.` }
+        // fall through to normal handling if the control wasn't found (might be a web/other intent)
+      }
+    }
+  } catch (e) { console.error('[wc] screen-control gate error:', e.message) }
+
   // ── PRE: GRANT CHROME COOKIES — one-time "Always Allow" so Junior can reuse his Chrome sessions.
   try {
     if (/\bgrant chrome cookies?\b/i.test(userMessage) || /\ballow chrome (cookie|session)\b/i.test(userMessage)) {
