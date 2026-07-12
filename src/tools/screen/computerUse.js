@@ -128,7 +128,7 @@ async function fillSensitive(el, wantText, goal) {
 }
 
 // ── The loop ────────────────────────────────────────────────────────────────────
-export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_STEPS, focusApp = null } = {}) {
+export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_STEPS, focusApp = null, visionFirst = false } = {}) {
   const log = (s) => { onLog(s); console.log(`[computerUse] ${s}`) }
   const history = []
   const sigCount = {}
@@ -169,17 +169,29 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
     const elements = enumRes.elements || []
     log(`step ${step + 1}: ${app}, ${elements.length} elements`)
 
-    // Decide — gemma from the element list.
-    let decision = elements.length >= 2 ? await decideFromElements(goal, app, elements, history) : { action: 'stuck', why: 'thin' }
-    // Escalate to VISION when: the AX list is thin, gemma is stuck, gemma's pick was LOW-CONFIDENCE
-    // (a likely random guess — the exact thing that made it click junk on Uber), or we've made no
-    // progress for 2 steps. Vision SEES the real UI (map, address boxes, Confirm) and clicks precisely.
-    const needVision = decision.action === 'stuck' || decision._lowConfidence || noProgress >= 2 || elements.length < 6
-    if (needVision) {
-      log(`looking at the screen (vision) — ${decision._lowConfidence ? 'low-confidence pick' : noProgress >= 2 ? 'no progress' : 'thin/stuck'}`)
-      const vd = await decideFromVision(goal, history, elements)   // sees the page AND the element list
-      if (vd.action && vd.action !== 'stuck') decision = vd
-      else if (decision._lowConfidence || decision.action === 'stuck') decision = { action: 'stuck', why: vd.why || 'nothing clearly relevant on screen — not guessing' }
+    // DECIDE. visionFirst (web/GUI tasks): SEE the screen every step — the accessibility list alone
+    // led Junior to type into Safari's search bar thinking it was Uber's box; only vision knew the
+    // truth. So vision leads; the element list just supplies precise coordinates. For simple native
+    // tasks (visionFirst=false) gemma+AX is the fast path, with vision as the safety net.
+    let decision
+    if (visionFirst) {
+      log('SEEING the screen (vision-first)')
+      decision = await decideFromVision(goal, history, elements)
+      // Only if vision is unavailable, fall back to gemma+AX.
+      if (decision.action === 'stuck' && /vision (failed|unparseable)/.test(decision.why || '') && elements.length >= 2) {
+        decision = await decideFromElements(goal, app, elements, history)
+      }
+    } else {
+      decision = elements.length >= 2 ? await decideFromElements(goal, app, elements, history) : { action: 'stuck', why: 'thin' }
+      // Escalate to vision on low-confidence / no-progress / thin list — the exact points where the
+      // AX list can't be trusted.
+      const needVision = decision.action === 'stuck' || decision._lowConfidence || noProgress >= 2 || elements.length < 6
+      if (needVision) {
+        log(`SEEING the screen (vision) — ${decision._lowConfidence ? 'low-confidence pick' : noProgress >= 2 ? 'no progress' : 'thin/stuck'}`)
+        const vd = await decideFromVision(goal, history, elements)
+        if (vd.action && vd.action !== 'stuck') decision = vd
+        else if (decision._lowConfidence || decision.action === 'stuck') decision = { action: 'stuck', why: vd.why || 'nothing clearly relevant on screen — not guessing' }
+      }
     }
     log(`decision: ${JSON.stringify(decision).slice(0, 140)}`)
 

@@ -63,31 +63,17 @@ export async function bookUber(destination, { passengers = 1, onLog = () => {} }
       message: `Uber wants you to sign in — the window's open. Log into Uber once there (it sticks in my browser), then say "book me an uber to ${destination}" again and I'll run the whole booking.` }
   }
 
-  // DESTINATION step — special-cased because dropdown suggestions don't expose clean clickable
-  // labels. The reliable pattern for search-with-suggestions: click field → type → Down → Enter to
-  // lock the FIRST suggestion via keyboard (no fragile dropdown-item click).
-  log('step: destination (type + keyboard-select)')
-  const dest = await runComputerTask(
-    `On this Uber page, click the "Where to?" / destination search box and type "${destination}". Just get the text into the field — do NOT try to click a dropdown suggestion.`,
-    { onLog, maxSteps: 5, focusApp: browser })
-  if (!dest.ok) {
-    return { ok: false, status: 'stopped_at', step: 'destination', done: [],
-      message: `I opened Uber but couldn't find the "Where to?" box to type ${destination}. The window's open — click it and type, or tell me what to click.` }
-  }
-  await sleep(1600)                 // let the address suggestions load
-  await mac.key('down'); await sleep(400); await mac.key('return')   // select the first suggestion
-  await sleep(2000)
-  log('destination locked via keyboard')
-
-  // From here it's ADAPTIVE, not a fixed script (Manvir: a fixed path breaks when the page changes).
-  // One clear goal; the vision-grounded loop SEES the page each step, finds what's relevant, and acts
-  // — pickup, see-prices, ride-select all handled by looking at whatever Uber actually shows. It
-  // STOPS at the Request button (never auto-pays) and won't guess.
-  const goal = `On this Uber page, I've already set the destination to "${destination}". Now finish setting up the ride: ` +
-    `make sure PICKUP is my current location (use the GPS / "current location" option if it's wrong; do NOT type a city). ` +
-    `Proceed to see ride prices, then select the ${passengers > 4 ? 'option that fits ' + passengers + ' people (XL/Premier)' : 'cheapest standard ride (UberGo / Go / Auto)'}. ` +
-    `Get to the final Request/Confirm/Book button so the ride is READY — but STOP there, do NOT click Request (Manvir approves the fare). Say done once the Request button is on screen.`
-  const r = await runComputerTask(goal, { onLog, maxSteps: 16, focusApp: browser })
+  // VISION-FIRST from here (Manvir: only vision knew the destination went into Safari's search bar,
+  // not Uber). One adaptive goal; the loop SEES the page every step, so it types into Uber's REAL
+  // destination box (never the browser toolbar) and adapts to whatever Uber shows. STOPS at Request.
+  const goal = `This is the Uber ride-booking website (open in a browser). Book a ride to "${destination}". ` +
+    `IMPORTANT: only interact with the UBER PAGE CONTENT, never the browser's own address/search bar at the very top. ` +
+    `Steps, doing whatever the page actually shows: (1) click Uber's "Where to?" / destination field INSIDE the page and type "${destination}", then click the matching address in Uber's OWN dropdown (not a Google result). ` +
+    `(2) make sure PICKUP is my current location — use Uber's "Current location"/GPS option if it's wrong. ` +
+    `(3) proceed to ride prices and select the ${passengers > 4 ? 'option for ' + passengers + ' people (XL/Premier)' : 'cheapest standard ride (UberGo / Go / Auto)'}. ` +
+    `(4) get to the final Request/Confirm button so the ride is READY — but DO NOT click it; say done there (Manvir approves the fare). ` +
+    `If the screen shows a Google search, a login wall, or anything that is NOT the Uber booking page, STOP and say what you see — do not proceed.`
+  const r = await runComputerTask(goal, { onLog, maxSteps: 18, focusApp: browser, visionFirst: true })
   if (r.ok || r.status === 'done') {
     return { ok: true, status: 'awaiting_approval',
       message: `Uber's set up: pickup at your location, destination "${destination}", ride selected — sitting on the Request button. Check the fare and say "approve" to book (I won't charge without your OK).` }
