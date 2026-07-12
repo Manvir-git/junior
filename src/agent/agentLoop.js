@@ -2634,6 +2634,17 @@ async function agentLoop(userMessage, userId, opts = {}) {
     }
   } catch (e) { console.error('[wc] weather-gate error:', e.message) }
 
+  // ── PRE: CHROME IMPORT — "import my chrome passwords" → one-time bulk decrypt into Junior's
+  // own Keychain namespace (ONE prompt: click Always Allow), then all logins are hands-free.
+  try {
+    if (/\bimport (?:my )?chrome passwords?\b/i.test(userMessage) || /\bimport passwords? from chrome\b/i.test(userMessage)) {
+      const { importAllChromeLogins } = await import('../tools/chromePasswords.js')
+      const r = await importAllChromeLogins()
+      if (r.error) return `Chrome import didn't complete — ${r.error}. If a Mac password box popped up, click "Always Allow" (not just Allow) and try again — that's the one and only time it asks.`
+      return `Imported ${r.imported} Chrome logins into my encrypted Keychain (${r.skipped} skipped). From now I sign in to those sites with zero prompts — no Mac password again.`
+    }
+  } catch (e) { console.error('[wc] chrome-import gate error:', e.message) }
+
   // ── PRE: PASSWORD IMPORT — "import my passwords from ~/Downloads/Passwords.csv" → each row
   // into the encrypted Keychain, then the plaintext CSV is deleted immediately.
   try {

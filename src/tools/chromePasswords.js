@@ -70,6 +70,41 @@ export function getChromeLogin(domain) {
   finally { try { fs.unlinkSync(tmp) } catch {} }
 }
 
+// ONE-TIME bulk import — decrypt EVERY Chrome login once (a single Keychain prompt: click
+// "Always Allow") and store each into Junior's own namespace, which then reads with NO prompt
+// ever again (saveLogin uses -A). This is what makes logins hands-free: after this, Junior never
+// touches Chrome's master key again. Returns { imported, skipped }. Never logs a secret.
+export async function importAllChromeLogins() {
+  if (!fs.existsSync(LOGIN_DATA)) return { imported: 0, skipped: 0, error: 'no Chrome Login Data' }
+  const secret = safeStorageKey()   // the single prompt happens HERE
+  if (!secret) return { imported: 0, skipped: 0, error: 'could not read Chrome Safe Storage key (denied the Keychain prompt?)' }
+  const key = deriveKey(secret)
+  const tmp = path.join(homedir(), '.junior', `.crall_${process.pid}_${Date.now()}.db`)
+  const { saveLogin, domainOf } = await import('./keychain.js')
+  let imported = 0, skipped = 0
+  try {
+    fs.copyFileSync(LOGIN_DATA, tmp)
+    const json = execFileSync('sqlite3', ['-json', tmp,
+      `SELECT origin_url AS o, username_value AS u, hex(password_value) AS p FROM logins WHERE blacklisted_by_user=0`],
+      { encoding: 'utf8', timeout: 20000, maxBuffer: 8 * 1024 * 1024 })
+    const rows = JSON.parse(json || '[]')
+    const bestByDomain = new Map()   // dedupe: keep one login per domain
+    for (const row of rows) {
+      const d = domainOf(row.o)
+      if (!d || !row.p) { skipped++; continue }
+      if (!bestByDomain.has(d)) bestByDomain.set(d, row)
+    }
+    for (const [d, row] of bestByDomain) {
+      const password = decryptValue(Buffer.from(row.p, 'hex'), key)
+      if (!password) { skipped++; continue }
+      const ok = await saveLogin(d, row.u || '', password)
+      ok ? imported++ : skipped++
+    }
+  } catch (e) { return { imported, skipped, error: e.message } }
+  finally { try { fs.unlinkSync(tmp) } catch {} }
+  return { imported, skipped }
+}
+
 // Structural self-check: proves the pipeline works WITHOUT surfacing any secret — reports only
 // whether a domain's password decrypted to a plausible length. Used by the setup verifier.
 export function chromeSelfTest(domain) {

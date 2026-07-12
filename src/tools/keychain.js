@@ -46,7 +46,11 @@ export async function hasLogin(domain) {
 // chat during a web task — they go straight into the encrypted Keychain, never to disk/logs.
 export async function saveLogin(domain, account, password) {
   const d = domainOf(domain)
-  const r = await run(['add-generic-password', '-U', '-s', NS + d, '-a', String(account || ''), '-w', String(password || '')])
+  // -A: any app on THIS Mac may read it without a prompt. This is the hands-free requirement —
+  // without it, every read pops a macOS password dialog. The item is still encrypted at rest in
+  // the login Keychain (tied to the macOS account); the trade is "no per-read prompt" for "any
+  // local process could read it", acceptable for a personal automation agent on his own machine.
+  const r = await run(['add-generic-password', '-U', '-A', '-s', NS + d, '-a', String(account || ''), '-w', String(password || '')])
   return r.ok
 }
 
