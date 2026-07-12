@@ -56,7 +56,16 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })
     await page.waitForTimeout(5000)   // editor + question hydrate
 
-    const signedOut = await page.locator('a[href*="/accounts/login"]').first().isVisible().catch(() => false)
+    // Signed-in check: injected cookies take effect on the NEXT request, so if it looks signed out,
+    // reload once (cookies now sent) and re-check before giving up.
+    const isSignedOut = async () => await page.locator('a[href*="/accounts/login"]').first().isVisible().catch(() => false)
+    let signedOut = await isSignedOut()
+    if (signedOut && sess?.hasSession) {
+      log('signed-out on first paint — reloading with the injected session')
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {})
+      await page.waitForTimeout(4000)
+      signedOut = await isSignedOut()
+    }
     if (signedOut) {
       log('not signed in — parking for one manual login in Junior\'s own window (persists)')
       closeIn(5 * 60 * 1000)   // give him time to complete a Google OAuth login
