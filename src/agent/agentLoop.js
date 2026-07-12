@@ -17,7 +17,7 @@ import { getDevice } from '../features/media/deviceRegistry.js'
 import {
   loadWC, saveWC, bindReference, isDecline, isAffirmation, isHollowDeferral, toActionRequest,
   detectOffer, recordOffer, recordResult, recordPromise, closeLoop, setFocus, renderForPrompt,
-  getFreshResult, readTaskLedger,
+  getFreshResult, readTaskLedger, recordStatement, lastActionable,
 } from './workingContext.js'
 import { runResearchNow } from './research.js'
 
@@ -2634,6 +2634,27 @@ async function agentLoop(userMessage, userId, opts = {}) {
     }
   } catch (e) { console.error('[wc] weather-gate error:', e.message) }
 
+  // ── PRE: FIX IT — "fix it / do it / handle it" right after Junior reported a fixable problem
+  // (a self-heal/behavior issue) → actually run the fix, instead of asking "what do you mean".
+  try {
+    if (/^\s*(fix|handle|sort|take care of|deal with|resolve)\s+(it|that|this|the (issue|problem|error))\s*$/i.test(userMessage)) {
+      const last = lastActionable(wc)
+      if (last && /\b(problem|error|issue|failing|stale|broke|tunnel|pipeline|behavior|behaviour|self-?heal)\b/i.test(last.text)) {
+        setFocus(wc, 'self-heal'); recordStatement(wc, `Manvir: ${userMessage}`, { kind: 'user' }); saveWC(wc)
+        ;(async () => {
+          try {
+            const { runSelfHeal } = await import('../health/selfHeal.js')
+            const r = await runSelfHeal({ force: true })
+            const { deliver } = await import('../utils/deliver.js')
+            const fixed = (r.repair?.repaired?.length || 0) + (r.behavior?.length ? 0 : 0)
+            await deliver(r.healthy ? `Fixed — everything's healthy now.` : `Worked on it: healed ${r.repair?.repaired?.length || 0}, escalated ${r.repair?.escalated?.length || 0} to Claude. I'll confirm when the fix lands.`, { topic: 'system health', title: 'Junior · self-heal' })
+          } catch (e) { console.error('[wc] fix-it selfheal error:', e.message) }
+        })()
+        return `On it — fixing "${last.text.slice(0, 60)}". I'll confirm when it's done.`
+      }
+    }
+  } catch (e) { console.error('[wc] fix-it gate error:', e.message) }
+
   // ── PRE: BOOK A RIDE — "book me an uber/cab/ola to X" → real booking flow (destination clarifier
   // + current location as pickup + open the app + drive + pause for fare approval). NOT a headless
   // scrape — a real cab from where he is to where he asks.
@@ -3201,6 +3222,11 @@ async function agentLoop(userMessage, userId, opts = {}) {
     // Did this reply make a NEW offer? Record it so the next "yes" binds to something real.
     const offer = detectOffer(reply)
     if (offer) recordOffer(wc, { text: reply, action: offer.action, topic: offer.topic, source: 'chat' })
+
+    // CONSCIOUSNESS: remember what Junior just SAID this turn, so the next "fix it / do it / that"
+    // binds to it. Also remember what MANVIR just said, for two-way reference continuity.
+    if (typeof userMessage === 'string') recordStatement(wc, `Manvir: ${userMessage}`, { kind: 'user' })
+    if (typeof reply === 'string') recordStatement(wc, reply, { kind: 'reply' })
 
     setFocus(wc, bound?.loop?.topic || undefined)
     saveWC(wc)

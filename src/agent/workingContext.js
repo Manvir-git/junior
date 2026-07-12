@@ -38,9 +38,29 @@ export function loadWC() {
     const wc = JSON.parse(fs.readFileSync(FILE, 'utf8'))
     if (!Array.isArray(wc.openLoops)) wc.openLoops = []
     if (!Array.isArray(wc.results)) wc.results = []
+    if (!Array.isArray(wc.statements)) wc.statements = []
     if (focusExpired(wc.focus)) wc.focus = null
     return wc
   } catch { return blank() }
+}
+
+// CONSCIOUSNESS: record the last things Junior actually SAID (its own replies + proactive nudges),
+// so a bare "fix it / do it / that / yes" the next turn binds to what was just said — not "idk what
+// you mean". Keeps the last 6, tags whether each is ACTIONABLE (a problem/finding/offer Manvir can
+// tell Junior to act on). This is the working-memory the "fix it" failure was missing.
+const ACTIONABLE_RE = /\b(found a problem|issue|error|failing|stale|broke|needs? (fixing|attention|you)|i can|want me to|should i|i'?ll|i noticed|detected|there'?s a|flag(ged)?|reminder|owe|pending|waiting)\b/i
+export function recordStatement(wc, text, { kind = 'said' } = {}) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim()
+  if (!clean || clean.length < 8) return
+  if (!Array.isArray(wc.statements)) wc.statements = []
+  // de-dup consecutive identicals
+  if (wc.statements[wc.statements.length - 1]?.text === clean) return
+  wc.statements.push({ text: clean.slice(0, 400), kind, actionable: ACTIONABLE_RE.test(clean), ts: Date.now() })
+  wc.statements = wc.statements.slice(-6)
+}
+// The most recent actionable thing Junior said (what "fix it/do it/handle it" refers to).
+export function lastActionable(wc) {
+  return [...(wc.statements || [])].reverse().find(s => s.actionable) || null
 }
 
 // Merge two id-keyed arrays; on conflict, `resolve(existing, incoming)` picks the survivor.
@@ -70,10 +90,16 @@ export function saveWC(wc) {
     if (disk.focus?.ts && (!focus?.ts || disk.focus.ts > focus.ts)) focus = disk.focus
     if (focusExpired(focus)) focus = null
 
+    // statements = the last things Junior/Manvir said (consciousness); keep the freshest 6 within 2h.
+    const statements = [...(disk.statements || []), ...(wc.statements || [])]
+      .filter((s, i, arr) => s && (i === 0 || s.text !== arr[i - 1]?.text))
+      .filter(s => now - (s.ts || 0) < 2 * 3600 * 1000)
+      .sort((a, b) => (a.ts || 0) - (b.ts || 0)).slice(-6)
     const merged = {
       focus,
       openLoops: openLoops.filter(l => l.status === 'open' && now - (l.ts || 0) < loopTtl(l)).slice(-MAX_LOOPS),
       results:   results.filter(r => now - (r.ts || 0) < RESULT_TTL_MS).slice(-MAX_RESULTS),
+      statements,
       updatedTs: now,
     }
     if (!fs.existsSync(JUNIOR_DIR)) fs.mkdirSync(JUNIOR_DIR, { recursive: true })
@@ -82,7 +108,7 @@ export function saveWC(wc) {
     fs.writeFileSync(tmp, JSON.stringify(merged, null, 2))
     fs.renameSync(tmp, FILE)
     // reflect the pruned/merged view back to the caller's object
-    wc.openLoops = merged.openLoops; wc.results = merged.results; wc.focus = merged.focus
+    wc.openLoops = merged.openLoops; wc.results = merged.results; wc.focus = merged.focus; wc.statements = merged.statements
   } catch (e) { console.error('[wc] save failed:', e.message) }
 }
 
@@ -298,6 +324,14 @@ function touch(loop) { if (loop) loop.ts = Date.now() }
 export function renderForPrompt(wc) {
   const loops = openLoops(wc)
   const parts = []
+  // CONSCIOUS FOCUS first and prominent — the last thing Junior said, so a reference resolves.
+  const recentSaid = (wc.statements || []).slice(-3)
+  if (recentSaid.length) {
+    const last = recentSaid[recentSaid.length - 1]
+    parts.push(`⟵ THE LAST THING YOU SAID to Manvir: "${last.text}"`)
+    const act = lastActionable(wc)
+    if (act) parts.push(`If Manvir replies with a reference ("fix it", "do it", "handle it", "yes", "that one"), he means THIS: "${act.text}". Act on it directly — never ask "what do you mean".`)
+  }
   if (wc.focus?.topic) parts.push(`Current topic: ${wc.focus.topic}`)
   if (loops.length) {
     parts.push('Open threads (things you offered/promised Manvir that are NOT yet done):')

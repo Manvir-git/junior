@@ -151,9 +151,14 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
   // together?"), record it as an open loop so a later "yes do that" binds to a real action instead
   // of the model fabricating a hollow "on it, in a bit". This was the core conversation bug.
   try {
-    const { loadWC, saveWC, detectOffer, recordOffer } = await import('../agent/workingContext.js')
+    const { loadWC, saveWC, detectOffer, recordOffer, recordStatement } = await import('../agent/workingContext.js')
+    const wc = loadWC()
+    // CONSCIOUSNESS: record what Junior just said proactively, so a follow-up "fix it / do it / yes"
+    // next turn binds to it (the "fix it → idk what you mean" failure).
+    recordStatement(wc, clean, { kind: 'proactive' })
     const offer = detectOffer(clean)
-    if (offer) { const wc = loadWC(); recordOffer(wc, { text: clean, action: offer.action, topic: offer.topic || topic, source: 'proactive' }); saveWC(wc) }
+    if (offer) recordOffer(wc, { text: clean, action: offer.action, topic: offer.topic || topic, source: 'proactive' })
+    saveWC(wc)
   } catch {}
 
   // Record what Junior is about to say so the wake gate can drop the phone hearing its own voice
