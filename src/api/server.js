@@ -2214,6 +2214,53 @@ app.get('/memory-browser', auth, async (req, res) => {
         memories.watching = watch
       }
     } catch {}
+
+    // ── Memory change ledger — "what did Junior learn lately?" ────────────────
+    // The memory MOVES daily (watching, music taste, habits) but the tab rendered the same
+    // category tiles forever, which read as "nothing is being learned". Diff every entry's
+    // value against the last snapshot; changes append to a ledger the app shows up top.
+    try {
+      const snapFile = path.join(JUNIOR_DIR, 'memory_browser_snapshot.json')
+      const logFile  = path.join(JUNIOR_DIR, 'memory_changelog.jsonl')
+      let prev = {}
+      try { prev = JSON.parse(await fs.readFile(snapFile, 'utf-8')) } catch {}
+      const cur = {}
+      const changes = []
+      // Live-ticker values (today's activity timeline etc.) change every call — they're status,
+      // not learning, and would drown the ledger.
+      const VOLATILE = new Set(['lifestyle.today', 'working.now', 'schedule.today', 'watching.watch_time'])
+      for (const [cat, entries] of Object.entries(memories)) {
+        if (!entries || typeof entries !== 'object') continue
+        for (const [k, v] of Object.entries(entries)) {
+          const id = `${cat}.${k}`
+          if (VOLATILE.has(id)) continue
+          const val = typeof v === 'object' ? String(v?.value ?? JSON.stringify(v)) : String(v)
+          cur[id] = val
+          if (prev[id] !== undefined && prev[id] !== val) {
+            changes.push({ ts: new Date().toISOString(), category: cat, key: k,
+                           summary: val.slice(0, 140) })
+          } else if (prev[id] === undefined && Object.keys(prev).length) {
+            changes.push({ ts: new Date().toISOString(), category: cat, key: k,
+                           summary: `new: ${val.slice(0, 130)}` })
+          }
+        }
+      }
+      if (changes.length) {
+        await fs.appendFile(logFile, changes.map(c => JSON.stringify(c)).join('\n') + '\n')
+        console.log(`[memory] ${changes.length} change(s) learned: ${changes.slice(0, 3).map(c => `${c.category}.${c.key}`).join(', ')}${changes.length > 3 ? '…' : ''}`)
+      }
+      await fs.writeFile(snapFile, JSON.stringify(cur))
+      // Serve the last 7 days of changes (newest first, capped) alongside the categories.
+      const cutoff = Date.now() - 7 * 24 * 3600_000
+      const recent = (await fs.readFile(logFile, 'utf-8').catch(() => ''))
+        .trim().split('\n').filter(Boolean)
+        .map(l => { try { return JSON.parse(l) } catch { return null } })
+        .filter(c => c && new Date(c.ts).getTime() > cutoff)
+        .slice(-25).reverse()
+      // dict-shaped so the phone's [String: [String: AnyCodable]] decode stays valid
+      memories._changes = { items: recent }
+    } catch (e) { console.warn('[memory-browser] changelog error:', e.message) }
+
     res.json(memories)
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
