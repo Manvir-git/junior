@@ -29,12 +29,40 @@ export async function solveLeetcode(problem, { onLog = () => {}, submit = true }
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })
     await page.waitForTimeout(5000)   // editor + question hydrate
 
-    // Signed in? Run/Submit need auth; the persistent profile keeps the session after ONE manual login.
-    const signedOut = await page.locator('a[href*="/accounts/login"]').first().isVisible().catch(() => false)
+    // Signed in? Run/Submit need auth; the persistent profile keeps the session after login.
+    let signedOut = await page.locator('a[href*="/accounts/login"]').first().isVisible().catch(() => false)
     if (signedOut) {
-      log('not signed in — leaving the window open for one manual login (it persists)')
-      closeIn(10 * 60 * 1000)
-      return { ok: false, status: 'login_needed', message: `LeetCode wants a sign-in — the window's open on your Mac. Log in once (session sticks in my browser profile) and ask me again.` }
+      // AUTO-LOGIN from the credential chain (Chrome/Safari/1Password/Junior vault).
+      let creds = null
+      try { const { getLogin } = await import('../../tools/keychain.js'); creds = await getLogin('leetcode.com') } catch {}
+      if (creds?.password) {
+        log(`signing in with saved credentials (source: ${creds.source})`)
+        await page.goto('https://leetcode.com/accounts/login/', { waitUntil: 'domcontentloaded', timeout: 30000 })
+        await page.waitForTimeout(2500)
+        try {
+          await page.locator('input[name="login"], #id_login, input[autocomplete="username"]').first().fill(creds.account || '', { timeout: 6000 })
+          const pwField = page.locator('input[name="password"], #id_password, input[type="password"]').first()
+          await pwField.fill(creds.password, { timeout: 6000 })
+          // Enter is more reliable than a button click (button selector varies + can sit under a
+          // captcha overlay). Fall back to a forced button click if Enter doesn't navigate.
+          await pwField.press('Enter').catch(() => {})
+          await page.waitForTimeout(4000)
+          if (await page.locator('input[type="password"]').first().isVisible().catch(() => false)) {
+            await page.locator('button[type="submit"], #signin_btn, button:has-text("Sign In")').first().click({ timeout: 5000, force: true }).catch(() => {})
+            await page.waitForTimeout(4000)
+          }
+        } catch (e) { log(`auto-login fill failed: ${e.message}`) }
+        // Back to the problem, re-check.
+        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })
+        await page.waitForTimeout(4000)
+        signedOut = await page.locator('a[href*="/accounts/login"]').first().isVisible().catch(() => false)
+      }
+      if (signedOut) {
+        log('still not signed in (no creds, or captcha/2FA blocked auto-login) — parking for manual login')
+        closeIn(10 * 60 * 1000)
+        return { ok: false, status: 'login_needed', message: `LeetCode's sign-in needs you — the window's open on your Mac (I ${creds?.password ? 'tried your saved login but it hit a captcha/2FA' : "don't have a saved LeetCode login"}). Sign in once there (it sticks in my profile) and ask me again.` }
+      }
+      log('signed in ✓')
     }
 
     // Read the problem.
