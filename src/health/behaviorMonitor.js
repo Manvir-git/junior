@@ -141,9 +141,18 @@ function checkMemoryFrozen() {
 // the last run (offsets persisted), normalize stack lines into signatures (strip digits/paths/hex
 // so the same bug at different values groups), and flag any signature repeating ≥5 times.
 const SIG_LINE = /(Error|Exception|ECONN|ETIMEDOUT|ENOENT|EPIPE|Unhandled|Cannot read|is not a function|is not defined)/
+// Network-facing daemons (cloudflared tunnel, ollama) log the same reconnect/timeout error
+// endlessly whenever the network blips — real to see, pointless to escalate (a code fix can't
+// stop a network blip, and each escalation burns Claude budget). Detect → warn, never critical.
+const NOISY_LOGS = new Set(['junior-tunnel-error.log', 'junior-ollama-error.log'])
 function signatureOf(line) {
   return line.replace(/\/[^\s:]+/g, '<path>').replace(/0x[0-9a-f]+/gi, '<hex>').replace(/\d+/g, '<n>')
     .replace(/\s+/g, ' ').trim().slice(0, 160)
+}
+// A signature that is nothing but timestamps/placeholders (the tunnel's timestamped noise
+// collapsed to "<n>-<n>-<n>T<n>:<n>:<n>Z") tells a human nothing — require real words.
+function meaningfulSig(sig) {
+  return sig.replace(/<n>|<path>|<hex>/g, '').replace(/[^a-zA-Z]/g, '').length >= 12
 }
 function checkErrorBursts(state) {
   const issues = []
@@ -174,7 +183,9 @@ function checkErrorBursts(state) {
       counts[sig] = (counts[sig] || 0) + 1
     }
     for (const [sig, n] of Object.entries(counts)) {
-      if (n >= 5) issues.push({ key: `error-burst:${f}:${sig.slice(0, 40)}`, severity: 'critical',
+      if (n < 5 || !meaningfulSig(sig)) continue
+      issues.push({ key: `error-burst:${f}:${sig.slice(0, 40)}`,
+        severity: NOISY_LOGS.has(f) ? 'warn' : 'critical',
         summary: `${f.replace('-error.log', '')} logged the same error ${n}× since last check: ${sig.slice(0, 90)}`,
         detail: `Process: ${f.replace('-error.log', '')}\nSignature (${n}×): ${sig}\nLog: ${p}` })
     }
