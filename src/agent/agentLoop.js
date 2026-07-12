@@ -2634,6 +2634,25 @@ async function agentLoop(userMessage, userId, opts = {}) {
     }
   } catch (e) { console.error('[wc] weather-gate error:', e.message) }
 
+  // ── PRE: LEETCODE — "solve two sum on leetcode" → the deterministic rail: open → read →
+  // Claude writes the solution → Run → Submit. Backgrounded; verdict arrives in chat.
+  try {
+    const lc = userMessage.match(/\b(?:solve|do|attempt)\s+(.+?)\s+(?:on|from|in)\s+leetcode\b|\bleetcode\b[:\s]+(?:solve|do)?\s*(.+)$/i)
+    if (lc) {
+      const prob = (lc[1] || lc[2] || '').trim().replace(/\b(the|problem|question)\b/gi, '').trim()
+      if (prob.length >= 3) {
+        const { solveLeetcode } = await import('./rails/leetcodeRail.js')
+        ;(async () => {
+          const r = await solveLeetcode(prob)
+          const { deliver } = await import('../utils/deliver.js')
+          await deliver(r.message, { topic: 'web task', title: '🌐 Junior · LeetCode' }).catch(() => {})
+        })()
+        setFocus(wc, `leetcode ${prob}`); saveWC(wc)
+        return `On it — opening "${prob}" on LeetCode. I'll read it, write the solution, run the tests, and submit if they pass. Verdict lands here.`
+      }
+    }
+  } catch (e) { console.error('[wc] leetcode gate error:', e.message) }
+
   // ── PRE: MAC APP — "open xcode / open finder [on mac]" → real `open -a`, instant. Apps only;
   // sites keep flowing to the open-site gate below (which needs URL resolution).
   try {

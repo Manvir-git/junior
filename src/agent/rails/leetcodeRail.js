@@ -1,0 +1,108 @@
+// LeetCode rail — solve a problem END-TO-END: open → (login persists in the pilot's browser
+// profile) → read the question → Claude writes the solution (subscription CLI — the 4B local
+// model can't solve mediums) → set Monaco directly (no keyboard typing) → Run → read verdict →
+// Submit when green → report. Deterministic flow, zero exploration loop.
+
+import fs from 'fs'
+import path from 'path'
+import { homedir } from 'os'
+
+const PROFILE_DIR = path.join(homedir(), '.junior', 'browser')
+
+const slugify = (s) => String(s).trim().toLowerCase().replace(/['"]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+
+export async function solveLeetcode(problem, { onLog = () => {}, submit = true } = {}) {
+  const log = (s) => { onLog(s); console.log(`[leetcode] ${s}`) }
+  const pw = await import('playwright')
+  const url = /^https?:/.test(problem) ? problem : `https://leetcode.com/problems/${slugify(problem)}/`
+  fs.mkdirSync(PROFILE_DIR, { recursive: true })
+  let ctx
+  try {
+    ctx = await pw.chromium.launchPersistentContext(PROFILE_DIR, { headless: false, viewport: { width: 1440, height: 900 } })
+  } catch (e) {
+    return { ok: false, status: 'browser_busy', message: `The browser profile is busy with another task — try again in a minute. (${e.message.slice(0, 60)})` }
+  }
+  const closeIn = (ms) => setTimeout(() => { try { ctx.close() } catch {} }, ms)
+  const page = ctx.pages()[0] || await ctx.newPage()
+  try {
+    log(`opening ${url}`)
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })
+    await page.waitForTimeout(5000)   // editor + question hydrate
+
+    // Signed in? Run/Submit need auth; the persistent profile keeps the session after ONE manual login.
+    const signedOut = await page.locator('a[href*="/accounts/login"]').first().isVisible().catch(() => false)
+    if (signedOut) {
+      log('not signed in — leaving the window open for one manual login (it persists)')
+      closeIn(10 * 60 * 1000)
+      return { ok: false, status: 'login_needed', message: `LeetCode wants a sign-in — the window's open on your Mac. Log in once (session sticks in my browser profile) and ask me again.` }
+    }
+
+    // Read the problem.
+    const title = (await page.locator('div[data-cy="question-title"], .text-title-large').first().innerText().catch(() => '')) || (await page.title()).replace(/ - LeetCode.*/i, '')
+    const desc = await page.locator('[data-track-load="description_content"], .elfjS').first().innerText().catch(() => '')
+    if (!desc || desc.length < 40) {
+      closeIn(5 * 60 * 1000)
+      return { ok: false, status: 'no_question', message: `Couldn't read the problem statement at ${url} — is the problem name right? Window's open.` }
+    }
+    log(`read: ${title.slice(0, 60)} (${desc.length} chars)`)
+
+    // Starter code + language straight from Monaco.
+    const starter = await page.evaluate(() => { try { return monaco.editor.getModels()[0].getValue() } catch { return '' } })
+    const lang = await page.evaluate(() => {
+      try { return document.querySelector('button[aria-haspopup="dialog"] .text-sm, [data-cy="lang-select"] ')?.innerText || '' } catch { return '' }
+    }).catch(() => '') || 'the language already selected in the editor'
+
+    // Claude writes the solution (subscription CLI — smart enough for hards; local 4B is not).
+    log('writing the solution (Claude)')
+    const { claudeCLI } = await import('../claudeCLI.js')
+    const r = await claudeCLI(
+      `Solve this LeetCode problem. Output ONLY the complete, submittable solution code — no markdown fences, no commentary.
+Language: ${lang}
+Keep EXACTLY this signature/starter structure:
+${starter || '(no starter visible — infer the standard one)'}
+
+Problem:
+${desc.slice(0, 6000)}`,
+      { model: 'claude-opus-4-8', timeout: 180000 })
+    let code = (r?.ok ? r.text : '').trim().replace(/^```[a-z0-9]*\s*/i, '').replace(/```\s*$/, '').trim()
+    if (!code || code.length < 20) { closeIn(5 * 60 * 1000); return { ok: false, status: 'no_solution', message: `Couldn't generate a solution for ${title}.` } }
+
+    // Set the editor directly via the Monaco API — reliable, instant, no keyboard simulation.
+    await page.evaluate((c) => { monaco.editor.getModels()[0].setValue(c) }, code)
+    log('code in editor — running test cases')
+
+    const readVerdict = async (sel, tries, waitMs) => {
+      for (let i = 0; i < tries; i++) {
+        const t = (await page.locator(sel).first().innerText().catch(() => '')).trim()
+        if (t && !/pending|judging|running/i.test(t)) return t
+        await page.waitForTimeout(waitMs)
+      }
+      return ''
+    }
+
+    await page.locator('button[data-e2e-locator="console-run-button"], button:has-text("Run")').first().click({ timeout: 8000 })
+    const runVerdict = await readVerdict('[data-e2e-locator="console-result"]', 25, 1500)
+    log(`run verdict: ${runVerdict || 'unclear'}`)
+    if (!/accepted/i.test(runVerdict)) {
+      closeIn(10 * 60 * 1000)
+      return { ok: false, status: 'run_failed', title,
+        message: `${title}: wrote a solution but the test run says "${runVerdict || 'unclear'}". The window's open with my code in the editor — want me to retry with the error, or take it from here?` }
+    }
+
+    if (!submit) { closeIn(5 * 60 * 1000); return { ok: true, status: 'ran', title, message: `${title}: test cases pass. Left it un-submitted (window's open).` } }
+    log('tests green — submitting')
+    await page.locator('button[data-e2e-locator="console-submit-button"], button:has-text("Submit")').first().click({ timeout: 8000 })
+    const subVerdict = await readVerdict('[data-e2e-locator="submission-result"], span[class*="text-green"], span:has-text("Accepted")', 30, 2000)
+    log(`submission: ${subVerdict || 'unclear'}`)
+    closeIn(60 * 1000)
+    return {
+      ok: /accepted/i.test(subVerdict), status: 'submitted', title,
+      message: /accepted/i.test(subVerdict)
+        ? `✅ ${title} — Accepted and submitted.`
+        : `${title}: submitted, verdict "${subVerdict || 'unclear'}" — window's open if you want to look.`,
+    }
+  } catch (e) {
+    closeIn(5 * 60 * 1000)
+    return { ok: false, status: 'error', message: `LeetCode run broke at "${e.message.slice(0, 80)}" — window's open.` }
+  }
+}
