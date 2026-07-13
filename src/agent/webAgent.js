@@ -587,34 +587,45 @@ Pick the BEST one for THIS user. Rules: obey any brand and any PRICE LIMIT in th
 export async function extractVariants(page) {
   return await page.evaluate(() => {
     const clean = s => (s || '').replace(/\s+/g, ' ').trim()
-    const NOISE = /^(previous|next|disabled|see (more|all)|size chart|size guide|roll over|click|,|\d+ ?, ?(disabled|next|previous))/i
-    const groups = []; const byName = {}
-    const addGroup = (rawName, container) => {
-      const name = (clean(rawName).match(/^(size|colou?r|style|capacity|storage|ram|fit|width|length|pattern|variant)/i) || [''])[0]
-      if (!name || !container) return
-      const key = name.toLowerCase()
-      const opts = byName[key] ? byName[key].options : []
-      for (const o of container.querySelectorAll('li[data-asin], li, button, [role=button], img[alt], .a-button-text')) {
-        if (o.offsetParent === null) continue
-        let v = clean(o.getAttribute('aria-label') || o.getAttribute('data-defaultasin') || o.getAttribute('alt') || o.getAttribute('title') || o.innerText)
-        v = v.replace(/\b(select|currently selected|selected|click to select)\b/gi, '').replace(/\s+/g, ' ').trim()
-        if (!v || v.length > 28 || NOISE.test(v) || /quantity/i.test(v)) continue
-        const selected = /selected/i.test(o.className) || o.getAttribute('aria-checked') === 'true' || o.getAttribute('aria-current') === 'true'
-        if (!opts.some(x => x.value.toLowerCase() === v.toLowerCase())) opts.push({ value: v.slice(0, 28), selected })
+    const NAME_RE = /(size|colou?r|style|capacity|storage|ram|fit|width|length|pattern|flavou?r|team|edition|material|model|type)/i
+    // A price/percent fragment is never a real swatch label (a single-colourway <li> reads its price).
+    const CHROME = /₹|\$|\d+\s*%|out of \d|\bwith \d|\d[,.]\d{2,}/
+    const cap = n => (n === 'color' ? 'Colour' : n[0].toUpperCase() + n.slice(1))
+
+    // A variant option is a SWATCH — a <li> (or radio) inside a REAL picker. Read its label from the
+    // button text / aria-label / swatch image alt, NEVER from arbitrary section buttons. Reading only
+    // from swatches is what stops page chrome (Share, EMI, "Top Brand", ratings, sizes-in-colour) from
+    // being mistaken for options — the bug that produced "Which Colour? Share, 4.6 out of 5 stars…".
+    const readSwatches = (container) => {
+      const opts = []
+      for (const li of container.querySelectorAll('li, .a-button-toggle, [role=radio]')) {
+        if (li.offsetParent === null) continue
+        const img = li.querySelector('img')
+        let v = clean(
+          (li.querySelector('.a-button-text') || {}).innerText ||
+          li.getAttribute('aria-label') || li.getAttribute('title') ||
+          (img && (img.getAttribute('alt') || img.alt)) || li.innerText
+        ).replace(/\b(select|selected|currently selected|click to select)\b/gi, '').trim()
+        if (!v || v.length > 28 || CHROME.test(v)) continue
+        const selected = /a-button-selected|swatch-?selected|\bselected\b/i.test(li.className) || li.getAttribute('aria-checked') === 'true'
+        if (!opts.some(o => o.value.toLowerCase() === v.toLowerCase())) opts.push({ value: v.slice(0, 28), selected })
       }
-      if (opts.length && !byName[key]) { const g = { name: name[0].toUpperCase() + name.slice(1), options: opts }; byName[key] = g; groups.push(g) }
+      return opts
     }
-    // Amazon's real variant groups: #variation_size_name, #variation_color_name, inline-twister rows.
-    for (const c of document.querySelectorAll('[id^="variation_"], [id^="inline-twister"] .a-row, #twister .a-row, [data-feature-name*="twister" i] .a-row')) {
-      const lbl = c.id ? c.id.replace(/^variation_/, '').replace(/_name$/, '').replace(/_/g, ' ') : (c.querySelector('label, .a-form-label') || {}).innerText
-      addGroup(lbl, c)
+
+    // The ONLY reliable variant sources: modern inline-twister dimension rows and classic #variation_*
+    // swatch containers. A dimension with no real picker (a single fixed colour) has <2 swatches and is
+    // dropped — so Junior never asks "Which Colour?" about a product that has one colour. No section
+    // fallback: that was what scraped whole product sections and hallucinated garbage options.
+    const groups = []; const seen = new Set()
+    for (const c of document.querySelectorAll('[id^="inline-twister-row-"], [id^="variation_"]')) {
+      if (c.offsetParent === null) continue
+      const nm = ((c.id || '').match(NAME_RE) || [''])[0].toLowerCase()
+      if (!nm || seen.has(nm)) continue
+      const opts = readSwatches(c)
+      if (opts.length >= 2) { seen.add(nm); groups.push({ name: cap(nm), options: opts.slice(0, 24) }) }
     }
-    // Fallback: explicit "Size:"/"Colour:" text → its option container.
-    if (!groups.length) for (const el of document.querySelectorAll('label, .a-form-label, span, div')) {
-      const t = clean(el.innerText).slice(0, 20)
-      if (/^(size|colou?r|style|capacity|storage|ram|fit|width)\b\s*[:：]/i.test(t)) addGroup(t, el.closest('.a-section, .a-row') || el.parentElement)
-    }
-    return groups.map(g => ({ name: g.name, options: g.options.slice(0, 24) })).filter(g => g.options.length)
+    return groups
   })
 }
 

@@ -34,6 +34,7 @@ fs.mkdirSync(JUNIOR_DIR, { recursive: true })
 if (!fs.existsSync(EVENTS_FILE)) fs.writeFileSync(EVENTS_FILE, '')
 
 let lastKey = ''
+let cliFailStreak = 0  // consecutive nowplaying-cli faults; throttles error logging
 
 function poll() {
   let raw
@@ -42,8 +43,18 @@ function poll() {
   } catch (e) {
     // The CLI itself failed (missing binary / timeout) — a real fault, not "no music".
     // Surface it instead of swallowing silently; don't fake liveness in this case.
-    console.error(`[nowplaying] nowplaying-cli unavailable: ${e.code || e.signal || e.message}`)
+    // But nowplaying-cli hangs every poll on some macOS builds (MediaRemote restricted),
+    // so logging each 2s timeout floods the log with hundreds of identical lines. Throttle:
+    // log the first failure, then once a minute (every 30th poll) while it stays down.
+    if (cliFailStreak === 0 || cliFailStreak % 30 === 0) {
+      console.error(`[nowplaying] nowplaying-cli unavailable (${cliFailStreak + 1}×): ${e.code || e.signal || e.message}`)
+    }
+    cliFailStreak++
     return
+  }
+  if (cliFailStreak > 0) {
+    console.log(`[nowplaying] nowplaying-cli recovered after ${cliFailStreak} failed poll(s)`)
+    cliFailStreak = 0
   }
 
   try {

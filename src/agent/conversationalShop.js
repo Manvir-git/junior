@@ -132,22 +132,35 @@ export async function handleShopMessage(message) {
   return { handled: true, reply: await applyAnswer(cls, s) }
 }
 
+// Wanting to PERCEIVE ("show/see/look/photo") is NEVER a variant pick — even when it names a colour.
+// "show me the black one" = show it, not select it. This is the bug that made Junior silently pick a
+// wrong colour and march on. A perception verb ⇒ sub-query, deterministically, before gemma.
+const PERCEIVE = /\b(show|see|view|look|looks?|looking|preview|photo|image|pic|picture|display|lemme see|let me see)\b/i
+// A genuine question ⇒ sub-query too (specs/sizing/policy). Junior's own "?" doesn't count — this is the user's.
+const QUESTION = /\b(how|what|why|which|whats|where|is it|are they|does it|do they|can i|could you|good for|cm|size chart|return|warranty|material|weight|reviews?)\b|\?\s*$/i
+
 async function classify(message, s) {
   const p = s.pending
+  const m = message.trim()
+  // ── Deterministic, high-confidence signals first; gemma only decides the ambiguous middle. ──
+  if (/\b(cancel|forget it|nevermind|never mind|not interested|drop it|don'?t want it|stop it)\b/i.test(m)) return { type: 'cancel' }
+  if (PERCEIVE.test(m)) return { type: 'query', query: m }                              // "show me the black one"
+  const direct = matchOption(m.replace(/[?.!]+$/, ''), p?.options)                       // a clean pick: "9 UK", "black"
+  if (direct) return { type: 'answer', value: direct }
+  if (QUESTION.test(m)) return { type: 'query', query: m }                               // "how many cm is UK 8?"
+  // ── Ambiguous middle → gemma, with sharpened guidance. ──
   const prod = s.product ? `${s.product.title} (${s.product.price})` : 'a product'
   const prompt = `In a shopping chat, Junior is helping buy ${prod}. Junior just asked: "${p?.question || '(nothing specific)'}"${p?.options ? ` Options: ${p.options.join(', ')}.` : ''}
-The user replied: "${message}"
+The user replied: "${m}"
 
 Classify the reply:
-- "answer": it directly picks/answers the question (e.g. one of the options, "the black one", "size 9", "yes/approve", "no/not yet").
-- "query": it asks to SEE or KNOW something first, or any other question/request (e.g. "show me black", "how many cm is UK 8", "is it good for running", "what's the return policy").
+- "answer": it directly PICKS an option or approves/declines (e.g. "size 9", "the second one", "yes/approve", "no/not yet"). A request to SEE something is NOT an answer.
+- "query": it asks to SEE, KNOW, or COMPARE first, or any other question (e.g. "show me black", "how many cm is UK 8", "is it good for running", "what's the return policy").
 - "cancel": they want to stop ("cancel", "forget it", "not interested").
 Reply JSON only: {"type":"answer|query|cancel","value":"<the chosen option/answer if answer>","query":"<the question if query>"}`
   try { const raw = await gemmaJSON(prompt); const j = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)); if (j.type) return j } catch {}
-  // safe default: if it matches an option, treat as answer; else query
-  const opts = (p?.options || []).map(o => o.toLowerCase())
-  if (opts.some(o => message.toLowerCase().includes(o))) return { type: 'answer', value: message }
-  return { type: 'query', query: message }
+  // safe default: an exact/substring option match ⇒ answer; else treat as a sub-query (never fake a pick).
+  return direct ? { type: 'answer', value: direct } : { type: 'query', query: m }
 }
 
 async function applyAnswer(cls, s) {
@@ -167,8 +180,14 @@ async function applyAnswer(cls, s) {
     S.clearPending()
     return await speak(`Held off on payment — it's sitting ready at checkout for whenever.`)
   }
-  // VARIANT choice → match to an option, select on page, record, ask next.
-  const chosen = matchOption(cls.value || '', p.options) || cls.value
+  // VARIANT choice → match to a REAL option, select on page, record, ask next.
+  const chosen = matchOption(cls.value || '', p.options)
+  if (!chosen) {
+    // The reply didn't map to any actual option — don't fake a pick (that's the wrong-colour bug).
+    // Ask again honestly with the real options.
+    const opts = (p.options || []).slice(0, 8).join(', ')
+    return await speak(`I don't see "${String(cls.value || 'that').slice(0, 24)}" as a ${p.field} option — it comes in ${opts || 'a few variants'}. Which one? (or say "show me <one>")`)
+  }
   S.setChosenVariant(p.field, chosen)
   const { page } = await S.ensureOnProduct(s, { selectVariant: (await import('./webAgent.js')).selectVariant })
   if (page) { try { await (await import('./webAgent.js')).selectVariant(page, p.field, chosen); await sleep(1000) } catch {} }
@@ -179,7 +198,9 @@ async function applyAnswer(cls, s) {
 
 function matchOption(v, options = []) {
   const w = String(v).toLowerCase().trim()
-  return options.find(o => o.toLowerCase() === w) || options.find(o => o.toLowerCase().includes(w) || w.includes(o.toLowerCase()))
+  if (!w) return null   // guard: '' would match the first option via includes('') — that's the silent-wrong-pick bug
+  return options.find(o => o.toLowerCase() === w)
+    || options.find(o => { const lo = o.toLowerCase(); return lo.includes(w) || w.includes(lo) })
 }
 
 // ── SUB-LOOP: pause, answer/act on the query, then RE-ASK the pending question ─
@@ -189,26 +210,27 @@ async function runSubLoop(query, s) {
   // "show me the black one" / "show me X" → select that colour and screenshot the product.
   const showM = query.match(/\bshow (?:me )?(?:the |in )?([a-z ]+?)(?: one| colou?r| version)?\??$/i) || query.match(/\b(?:in|the) ([a-z]+) (?:colou?r|one)\b/i)
   if (/\bshow|see|look|picture|image|photo|colou?r\b/i.test(query) && wantColour) {
-    const asked = showM ? matchOption(showM[1].trim(), wantColour.options) : null
-    const colour = asked || matchOption(query, wantColour.options)
+    const wanted = (showM ? showM[1] : '').trim().replace(/\b(one|colou?r|version|please)\b/gi, '').trim()
+    const colour = matchOption(wanted, wantColour.options) || matchOption(query, wantColour.options)
     const { page } = await S.ensureOnProduct(s, { selectVariant: web.selectVariant })
     if (page && colour) {
       try { await web.selectVariant(page, wantColour.name, colour); await sleep(1500) } catch {}
       try { const { homedir } = await import('os'); const path = await import('path'); await page.screenshot({ path: path.join(homedir(), '.junior', 'webagent_last.png') }) } catch {}
-      await speak(`Here's the ${colour} one 👇 (opened it on screen). Want this colour, or see another?`)
-      return S.getActive() // pending stays; user can now answer or ask again
+      // pending stays; user can now answer or ask again
+      return await speak(`Here's the ${colour} one 👇 (opened it on screen). Want this colour, or see another?`)
     }
-    // couldn't map a colour — list them
-    await speak(`It comes in: ${wantColour.options.join(', ')}. Which should I show you?`)
-    return
+    // Asked for a colour that isn't offered (e.g. "black" when it's only white/grey) — say so honestly,
+    // don't dump cryptic codes as if they were an answer.
+    if (wanted) return await speak(`I don't see a ${wanted} option for this one — it comes in ${wantColour.options.slice(0, 6).join(', ')}. Want me to show one of those instead?`)
+    return await speak(`It comes in ${wantColour.options.slice(0, 6).join(', ')}. Which should I show you?`)
   }
   // Any other question ("how many cm is UK 8", "is it good for running") → answer briefly, on-device.
   const prod = s.product ? `${s.product.title} (${s.product.price}${s.product.rating ? `, ${s.product.rating}★` : ''})` : 'this product'
   const ans = await gemmaText(`The user is buying ${prod}. They asked: "${query}". Answer helpfully in ONE or two short sentences (use general knowledge for sizing/specs, e.g. UK 8 ≈ 26.5–27 cm). Then, in the SAME reply, gently bring them back to the choice.`)
-  await speak((ans || `Good question — let me get that.`).trim())
+  const said = await speak((ans || `Good question — let me get that.`).trim())
   // re-ask the pending question so the loop continues
-  if (s.pending?.question) await speak(`Anyway — ${s.pending.question}`)
-  return
+  if (s.pending?.question) return `${said}\n\n${await speak(`Anyway — ${s.pending.question}`)}`
+  return said
 }
 
 // ── Order / pay / place (approval-gated; never types CVV/OTP) ────────────────
