@@ -18,10 +18,20 @@ import path from 'path'
 import { homedir } from 'os'
 
 const FILE = path.join(homedir(), '.junior', 'shop_session.json')
+const PREFS = path.join(homedir(), '.junior', 'shop_prefs.json')
 const live = new Map()   // sessionId -> { ctx, page }
 
 const readAll = () => { try { return JSON.parse(fs.readFileSync(FILE, 'utf8')) } catch { return null } }
 const writeAll = (s) => { try { fs.mkdirSync(path.dirname(FILE), { recursive: true }); fs.writeFileSync(FILE, JSON.stringify(s, null, 2)) } catch {} }
+
+// LEARNED preferences — the things Junior shouldn't have to ask twice (shoe size, favourite brand…).
+// Manvir: "make Junior interactive so it LEARNS, then stops asking unnecessary questions like my size."
+export const getPrefs = () => { try { return JSON.parse(fs.readFileSync(PREFS, 'utf8')) } catch { return {} } }
+export function setPref(key, value) {
+  const p = getPrefs(); p[key] = value; p[`${key}_ts`] = Date.now()
+  try { fs.mkdirSync(path.dirname(PREFS), { recursive: true }); fs.writeFileSync(PREFS, JSON.stringify(p, null, 2)) } catch {}
+  return p
+}
 
 // Sessions expire after 2h of no activity (a stale cart shouldn't hijack a fresh message).
 const TTL_MS = 2 * 60 * 60 * 1000

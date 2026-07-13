@@ -34,22 +34,30 @@ fs.mkdirSync(JUNIOR_DIR, { recursive: true })
 if (!fs.existsSync(EVENTS_FILE)) fs.writeFileSync(EVENTS_FILE, '')
 
 let lastKey = ''
-let cliFailStreak = 0  // consecutive nowplaying-cli faults; throttles error logging
+let cliFailStreak = 0  // consecutive nowplaying-cli faults; throttles error logging + backoff
+let skipTicks = 0      // ticks to skip before the next attempt while the CLI is persistently down
+const LOG_UNTIL = 3    // report the fault a few times, then stay quiet until it recovers
 
 function poll() {
+  if (skipTicks > 0) { skipTicks--; return }   // backoff: skip attempts while the CLI is persistently down
   let raw
   try {
     raw = execFileSync(NOWPLAYING_CLI, ['get-raw'], { timeout: 2000, encoding: 'utf8' })
   } catch (e) {
     // The CLI itself failed (missing binary / timeout) — a real fault, not "no music".
-    // Surface it instead of swallowing silently; don't fake liveness in this case.
-    // But nowplaying-cli hangs every poll on some macOS builds (MediaRemote restricted),
-    // so logging each 2s timeout floods the log with hundreds of identical lines. Throttle:
-    // log the first failure, then once a minute (every 30th poll) while it stays down.
-    if (cliFailStreak === 0 || cliFailStreak % 30 === 0) {
+    // On macOS 15.4+ (Darwin 25.x) Apple restricted the private MediaRemote framework that
+    // nowplaying-cli relies on, so `get-raw` hangs and the 2s timeout fires on EVERY poll — a
+    // permanent, restart-proof ETIMEDOUT, not a transient blip. Report it a few times, then go
+    // quiet: a code fix can't un-restrict MediaRemote, and each logged line re-escalates the
+    // behaviour monitor (burning repair budget). Also back off from 2s to ~60s polls so we stop
+    // spawning a 2s-hanging subprocess every 2s; the slow poll still catches an eventual recovery.
+    if (cliFailStreak < LOG_UNTIL) {
       console.error(`[nowplaying] nowplaying-cli unavailable (${cliFailStreak + 1}×): ${e.code || e.signal || e.message}`)
+    } else if (cliFailStreak === LOG_UNTIL) {
+      console.error('[nowplaying] nowplaying-cli persistently unavailable — backing off to ~60s polls, silencing repeats until it recovers')
     }
     cliFailStreak++
+    if (cliFailStreak > LOG_UNTIL) skipTicks = 29   // ~1 attempt/min (30 × 2s) instead of every 2s
     return
   }
   if (cliFailStreak > 0) {
