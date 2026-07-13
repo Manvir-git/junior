@@ -55,6 +55,42 @@ export async function requestApproval({ kind = 'action', prompt, value = null, s
   return { approved: false, value: null, timedOut: true }
 }
 
+// Ask the user to CHOOSE one option (e.g. which size/colour) — the conversational variant pick.
+// Pushes the question + options to the phone and chat, WAITS for his reply (a number or the option
+// text, delivered via resolveApproval's `value`), and returns the matched option. Returns
+// { chosen, index } or { cancelled }.
+export async function askChoice({ prompt, options = [], kind = 'choice', waitSec = 300 } = {}) {
+  const id = newId()
+  const all = load()
+  all[id] = { id, kind, prompt, options, ts: Date.now(), decision: null, value: null }
+  save(all)
+
+  const optText = options.map((o, i) => `${i + 1}. ${o}`).join('\n')
+  try {
+    const { sendApnsPush, isApnsConfigured } = await import('../apnsPush.js')
+    if (isApnsConfigured()) await sendApnsPush({ title: 'Junior needs you to pick', body: `${prompt}\n${optText}`.slice(0, 300), category: 'CHOICE', data: { choiceId: id, options } })
+  } catch {}
+  try { const { appendMessage } = await import('../../dashboard/chatStore.js'); appendMessage('proactive', `${prompt}\n${optText}\n(reply with the number or the name)`, { topic: 'choice', choiceId: id, options }) } catch {}
+
+  const deadline = Date.now() + waitSec * 1000
+  while (Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 1500))
+    const cur = load()[id]
+    if (cur && (cur.decision || cur.value != null)) {
+      const a = load(); delete a[id]; save(a)
+      if (cur.decision === 'deny' || cur.decision === 'cancel') return { cancelled: true }
+      // Match his reply (number OR name) to an option.
+      let chosen = cur.value
+      const n = parseInt(String(chosen))
+      if (!isNaN(n) && options[n - 1]) chosen = options[n - 1]
+      else { const m = options.find(o => String(o).toLowerCase() === String(chosen).toLowerCase()) || options.find(o => String(o).toLowerCase().includes(String(chosen).toLowerCase())); if (m) chosen = m }
+      return { chosen, index: options.indexOf(chosen) }
+    }
+  }
+  const a = load(); delete a[id]; save(a)
+  return { cancelled: true, timedOut: true }
+}
+
 // Resolve a pending approval (called by the endpoint or the chat gate). id omitted → the newest.
 export function resolveApproval({ id = null, decision, value = null } = {}) {
   const all = load()

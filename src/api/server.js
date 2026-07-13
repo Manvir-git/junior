@@ -403,9 +403,12 @@ app.post('/command', auth, async (req, res) => {
     // broadcast speech is long and never addresses Junior. Voice-sourced text with no "junior",
     // no command verb, and ≥7 words is ambient — drop it and let the window die.
     // (≥9 let an 8-word game line through: "Who dares disturb the peace of the avatar?")
-    const CMD_VERB = /\b(play|player|laga|lagao|chala|chalao|band|rok|pause|stop|next|agla|pichla|volume|search|labh|remind|yaad|message|bhej|send|email|call|open|close|set|timer|alarm|check|dass|batao|dikha|karo|kinni|kinna|kitna|mausam|weather|battery|brief|news|order|book|note|likh|save|delete|cancel|resume|shuffle|repeat|mute|suna|sunao|baja|bajao)\b/i
+    const CMD_VERB = /\b(play|player|laga|lagao|chala|chalao|band|rok|pause|stop|next|agla|pichla|volume|search|labh|remind|yaad|message|bhej|send|email|call|open|close|set|timer|alarm|check|dass|batao|dikha|dikhao|karo|kinni|kinna|kitna|mausam|weather|battery|brief|news|order|book|note|likh|save|delete|cancel|resume|shuffle|repeat|mute|suna|sunao|baja|bajao|show|display|buy|kharid|add|select|pick|choose|chun|compare|get|find|dhundh|tell|list|want|chahida|need|help)\b/i
+    // Speech DIRECTED at an assistant ("can you…", "show me…", "I want…", "please…") is never TV/
+    // broadcast noise — a monologue doesn't address you. Never drop these, even without "junior".
+    const DIRECTED = /\b(can|could|would|will) (you|we)\b|\b(show|tell|give|get|find|bring|order|buy|book|send) me\b|\bi (want|need|would like|wanna)\b|\bplease\b|\bfor me\b|\bhelp me\b|\bmy \w/i
     const wordCount = message_.trim().split(/\s+/).length
-    if (!/junior/i.test(message_) && wordCount >= 7 && !CMD_VERB.test(message_)) {
+    if (!/junior/i.test(message_) && wordCount >= 7 && !CMD_VERB.test(message_) && !DIRECTED.test(message_)) {
       console.log(`[voice-gate] broadcast-like, dropped: "${message_.slice(0, 70)}"`)
       // Ambient memory (opt-in, default OFF): non-command room speech becomes searchable
       // recall instead of vanishing. "turn on ambient memory" enables.
@@ -3526,6 +3529,26 @@ app.get('/voice/training-prompts', auth, async (req, res) => {
 })
 
 app.get('/health', (req, res) => res.json({ status: 'ok', ts: new Date().toISOString() }))
+
+// ── Upload / request error handler ──────────────────────────────────────────────
+// Multipart uploads (voice PTT, image/file attachments) ride a flaky phone↔cloudflared
+// link. When the client cancels or the connection drops mid-body, busboy throws
+// 'Unexpected end of form' and multer forwards it here via next(err). Without a handler,
+// Express's finalhandler dumps the full stack to stderr on every aborted upload — benign
+// noise the behavior monitor keeps flagging as a recurring error. Swallow those to a clean
+// 400 + one concise line; let anything genuinely unexpected fall through unchanged.
+app.use((err, req, res, next) => {
+  const uploadAborted = err instanceof multer.MulterError ||
+    err?.message === 'Unexpected end of form' || err?.message === 'Request aborted' ||
+    err?.code === 'ECONNRESET' || err?.code === 'ECONNABORTED'
+  if (uploadAborted) {
+    console.warn(`[api] upload interrupted (${req.method} ${req.path}): ${err.message}`)
+    if (!res.headersSent) res.status(400).json({ error: 'Upload interrupted' })
+    else try { res.end() } catch {}
+    return
+  }
+  return next(err)
+})
 
 const PORT = process.env.JUNIOR_PORT || 4521
 app.listen(PORT, () => {

@@ -2452,6 +2452,31 @@ async function agentLoop(userMessage, userId, opts = {}) {
   let effective = userMessage
   let bound = null
 
+  // ── PRE: conversational shopping session — an interruptible LOOP with durable state ──
+  // If a shopping task is live, the next message belongs to IT first: an ANSWER advances the loop,
+  // a SUB-QUERY ("show me black", "how many cm is UK 8") is handled then the question is re-asked.
+  // A clearly-unrelated command passes through (the session stays alive). Runs before the brain.
+  try {
+    const { hasActiveShopSession, handleShopMessage, startConversationalShop } = await import('./conversationalShop.js')
+    if (hasActiveShopSession()) {
+      const r = await handleShopMessage(userMessage)
+      if (r.handled) return r.reply || 'Okay.'
+    }
+    // START a conversational shop: "buy me the best <X> under <₹Y>", "find me the best <X>", "order a <X>".
+    const wantsShop = (/\b(buy|order)\b/i.test(userMessage) || /\b(find|get)\s+(me\s+)?(the\s+)?best\b/i.test(userMessage))
+      && !/\b(uber|cab|ride|taxi|flight|ticket|movie|song|music|video|table|appointment)\b/i.test(userMessage)
+    if (wantsShop) {
+      const query = userMessage
+        .replace(/^.*?\b(?:buy|order|find|get)\b\s+/i, '')
+        .replace(/^(me\s+)?(the\s+)?(best\s+)?(a\s+|an\s+)?/i, '')
+        .replace(/\bunder\s*₹?\s*[\d,]+.*$/i, '').replace(/\s+(from|on)\s+\w+.*$/i, '').replace(/\bfor me\b/i, '').trim()
+      if (query.length >= 2) {
+        startConversationalShop(query, userMessage).catch(e => console.error('[shop] start:', e.message))
+        return `On it — finding you the best ${query}. I'll message you the moment I've got it. 🛒`
+      }
+    }
+  } catch (e) { console.error('[shop-gate]', e.message) }
+
   // ── PRE: credential reply — a web task is parked waiting for a login ──
   // Highest priority: when webPilot asked for a login, the very next message is treated
   // as the credentials (or a cancel). Nothing else should intercept it.

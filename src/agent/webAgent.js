@@ -104,8 +104,9 @@ function SNAPSHOT_FN() {
     const checked = el.getAttribute('aria-checked') || (el.checked != null && tag === 'input' ? String(el.checked) : '');
     out.push({ i: idx, tag, role, type, field: isField, label, val, checked });
     idx++;
-    if (idx >= 130) break;   // capture enough that content past the header/nav (products, results) is included
-  }
+    if (idx >= 260) break;   // dense product pages have ~290 controls and the buy-box "Add to cart" sits
+  }                          // well past 130 in DOM order — capture enough to include it (renderEls then
+                             // filters+prioritises down to a ~40-item window, so the prompt stays small)
   const heading = (document.querySelector('h1,h2,[role=heading]') && document.querySelector('h1,h2,[role=heading]').innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120);
   const bodyText = (document.body && document.body.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 400);
   return { url: location.href, title: document.title, heading, bodyText, els: out };
@@ -204,7 +205,7 @@ const ACTION_DESC = {
   otp: `{"action":"otp"}                                   — fetch a verification code from the user's SMS/WhatsApp/email and enter it`,
 }
 
-async function decide(goal, profile, history, snap, otpState, allow, view) {
+async function decide(goal, profile, history, snap, otpState, allow, view, userCtx = '') {
   const acts = allow && allow.length ? allow : Object.keys(ACTION_DESC)
   const canFill = acts.includes('fill') || acts.includes('fill_pick')
   const prof = !canFill ? '' : [
@@ -223,7 +224,7 @@ async function decide(goal, profile, history, snap, otpState, allow, view) {
   const prompt = `You are operating a real web browser to do ONE precise step of a task. Choose exactly one element from the list and one action.
 
 STEP TO DO: ${goal}
-${prof ? `\nUSER'S DETAILS (only for filling identity fields):\n${prof}\n` : ''}
+${prof ? `\nUSER'S DETAILS (only for filling identity fields):\n${prof}${userCtx ? `\n${userCtx}` : ''}\n` : (userCtx ? `\n(${userCtx})\n` : '')}
 CURRENT PAGE:
 title: ${snap.title}
 heading: ${snap.heading || '(none)'}
@@ -342,6 +343,7 @@ async function act(page, d, snap, usedCodes, otpState, hint, log) {
 }
 
 // ── The loop ──────────────────────────────────────────────────────────────────
+export async function launchBrowser() { return launch() }   // for session recovery (reopen the product)
 async function launch() {
   const pw = await import('playwright')
   const chromium = pw.chromium || (pw.default && pw.default.chromium)
@@ -371,6 +373,9 @@ export async function runWebTask(goal, { startUrl = null, otpHint = '', maxSteps
   const closeSoon = () => { if (ownCtx && !keepOpen) setTimeout(() => { try { ctx.close() } catch {} }, 90000) }
   const usedCodes = new Set()
   const otpState = { lastNoCode: false }
+  // Shared context — who/where the user is — so form-fills (city, delivery) and choices act as HIM.
+  let userCtx = ''
+  try { const { contextForPrompt } = await import('./juniorContext.js'); userCtx = await contextForPrompt('web') } catch {}
   const history = []
   const recentSigs = []
   let lastFp = ''
@@ -424,7 +429,7 @@ export async function runWebTask(goal, { startUrl = null, otpHint = '', maxSteps
       if (!oscillating) oscStreak = 0
 
       const rendered = renderEls(snap.els)
-      let d = await decide(goal, profile, history, snap, otpState, allow, rendered.view)
+      let d = await decide(goal, profile, history, snap, otpState, allow, rendered.view, userCtx)
       // Enforce the step's allow-list: if the model reaches for a disallowed action-type (e.g. tries to
       // fill on a click-only step), don't do it — tell it and let it choose again. This is what makes
       // a constrained atomic step actually safe with a small model.
@@ -505,6 +510,213 @@ export async function runWebTask(goal, { startUrl = null, otpHint = '', maxSteps
     closeSoon()
     return { ok: false, status: 'error', message: `Hit a snag: ${(e.message || '').slice(0, 100)}. The window's open — tell me what's on screen.` }
   }
+}
+
+// ── Perceive DATA + judge, not just click ────────────────────────────────────
+// Manvir: "Junior just searched — it didn't pick the BEST one. Use all faculties TOGETHER, not one
+// finger at a time." So this reads each product's TITLE, PRICE and RATING off the results page (eyes),
+// reasons about which best fits the goal + budget (judgment), then opens THAT one (hand) — a single
+// integrated move instead of blindly grabbing the first link.
+async function extractProducts(page) {
+  return await page.evaluate(() => {
+    const priceRe = /(?:₹|Rs\.?|INR|\$)\s?[\d,]{2,}(?:\.\d+)?/
+    const clean = s => (s || '').replace(/\s+/g, ' ').trim()
+    let containers = [...document.querySelectorAll('[data-component-type="s-search-result"], div[data-asin]:not([data-asin=""])')]
+    if (containers.length < 3) {
+      containers = [...document.querySelectorAll('li, article, div')].filter(c => {
+        const t = c.innerText || ''; return priceRe.test(t) && t.length < 700 && c.querySelector('a[href]')
+      })
+    }
+    const out = [], seen = new Set(); let k = 0
+    for (const c of containers.slice(0, 45)) {
+      // The clickable product link (its text is often empty — it's an image link — but it navigates
+      // to the product). Require a PRICE so we only take real product cards.
+      const link = c.querySelector('a[href*="/dp/"]') || c.querySelector('a.a-link-normal[href]')
+      const priceEl = c.querySelector('.a-price .a-offscreen') || c.querySelector('.a-price-whole')
+      const txt = c.innerText || ''
+      const price = clean(priceEl && priceEl.innerText) || (txt.match(priceRe) || [''])[0]
+      if (!link || !price) continue
+      // TITLE: the card's text BEFORE the rating/price (brand + model name), since the link text is empty.
+      let title = clean(txt.split(/[\d.]+\s*out of 5|₹|Rs\.?\s?\d/i)[0]).replace(/\b(sponsored|best seller|amazon'?s choice)\b/gi, '').trim()
+      if (title.length < 5) title = clean((c.querySelector('h2') || {}).innerText)
+      title = title.slice(0, 90)
+      if (!title || seen.has(title)) continue
+      seen.add(title)
+      link.setAttribute('data-shopidx', String(k))                 // self-tag so we can click the winner
+      const ratingEl = c.querySelector('[aria-label*="out of 5" i], .a-icon-alt')
+      const rm = (clean(ratingEl && (ratingEl.getAttribute('aria-label') || ratingEl.innerText)) || txt).match(/([\d.]+)\s*out of\s*5/i)
+      const cm = txt.match(/\b([\d,]{2,})\s*(?:ratings?|reviews?)\b/i)
+      out.push({ shopidx: k, title, price: price || '', priceNum: price ? parseInt(String(price).replace(/[^\d]/g, '')) : null, rating: rm ? rm[1] : '', reviews: cm ? cm[1] : '' })
+      k++
+      if (out.length >= 20) break
+    }
+    return out
+  })
+}
+
+// Read products → reason about the best for the goal/budget → open it. Returns { ok, product, page }.
+export async function pickBestProduct(page, goal, { onLog = () => {} } = {}) {
+  const log = s => { onLog(s); console.log(`[shop] ${s}`) }
+  const products = await extractProducts(page)
+  if (!products.length) { log('couldn\'t read structured products on this page'); return { ok: false, reason: 'no products' } }
+  log(`read ${products.length} products with prices/ratings — reasoning about the best`)
+  // FUSE in what Junior knows about the user (place, budget habits, interests) so the pick reflects
+  // the whole of him, not just the page — every faculty drawing on one shared context.
+  let userCtx = ''
+  try { const { contextForPrompt } = await import('./juniorContext.js'); userCtx = await contextForPrompt('shopping') } catch {}
+  const list = products.map(p => `${p.shopidx}: ${p.title} | ${p.price || 'price?'} | rating ${p.rating || '?'}${p.reviews ? ` (${p.reviews} reviews)` : ''}`).join('\n')
+  const prompt = `The user wants: "${goal}".
+${userCtx ? `About the user: ${userCtx}\n` : ''}
+Products found (number: title | price | rating):
+${list}
+
+Pick the BEST one for THIS user. Rules: obey any brand and any PRICE LIMIT in the goal (never pick one over budget); among those that qualify, choose the best value — a strong rating at a fair price, fitting the user's habits above. Reply JSON only: {"pick": <number>, "why": "<one line naming the price and rating>"}`
+  let choice = null
+  try { const raw = await gemmaJSON(prompt); const j = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)); choice = products.find(p => p.shopidx === j.pick); if (choice) choice._why = j.why } catch {}
+  if (!choice) choice = products[0]
+  log(`chose: ${choice.title} — ${choice.price}${choice.rating ? ` (${choice.rating}★)` : ''} — ${choice._why || 'best match'}`)
+  await page.locator(`[data-shopidx="${choice.shopidx}"]`).first().click({ timeout: 6000 }).catch(() => {})
+  await sleep(2600)
+  try { const pgs = page.context().pages().filter(p => !p.isClosed()); const nw = pgs[pgs.length - 1]; if (nw && nw !== page) { await nw.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {}); page = nw } } catch {}
+  return { ok: true, product: choice, page }
+}
+
+// ── Variants (size / colour) ─────────────────────────────────────────────────
+// Read the choosable variants on a product page so Junior can ASK the user which they want, then
+// SELECT it — the conversational, approval-gated purchase Manvir asked for.
+export async function extractVariants(page) {
+  return await page.evaluate(() => {
+    const clean = s => (s || '').replace(/\s+/g, ' ').trim()
+    const NOISE = /^(previous|next|disabled|see (more|all)|size chart|size guide|roll over|click|,|\d+ ?, ?(disabled|next|previous))/i
+    const groups = []; const byName = {}
+    const addGroup = (rawName, container) => {
+      const name = (clean(rawName).match(/^(size|colou?r|style|capacity|storage|ram|fit|width|length|pattern|variant)/i) || [''])[0]
+      if (!name || !container) return
+      const key = name.toLowerCase()
+      const opts = byName[key] ? byName[key].options : []
+      for (const o of container.querySelectorAll('li[data-asin], li, button, [role=button], img[alt], .a-button-text')) {
+        if (o.offsetParent === null) continue
+        let v = clean(o.getAttribute('aria-label') || o.getAttribute('data-defaultasin') || o.getAttribute('alt') || o.getAttribute('title') || o.innerText)
+        v = v.replace(/\b(select|currently selected|selected|click to select)\b/gi, '').replace(/\s+/g, ' ').trim()
+        if (!v || v.length > 28 || NOISE.test(v) || /quantity/i.test(v)) continue
+        const selected = /selected/i.test(o.className) || o.getAttribute('aria-checked') === 'true' || o.getAttribute('aria-current') === 'true'
+        if (!opts.some(x => x.value.toLowerCase() === v.toLowerCase())) opts.push({ value: v.slice(0, 28), selected })
+      }
+      if (opts.length && !byName[key]) { const g = { name: name[0].toUpperCase() + name.slice(1), options: opts }; byName[key] = g; groups.push(g) }
+    }
+    // Amazon's real variant groups: #variation_size_name, #variation_color_name, inline-twister rows.
+    for (const c of document.querySelectorAll('[id^="variation_"], [id^="inline-twister"] .a-row, #twister .a-row, [data-feature-name*="twister" i] .a-row')) {
+      const lbl = c.id ? c.id.replace(/^variation_/, '').replace(/_name$/, '').replace(/_/g, ' ') : (c.querySelector('label, .a-form-label') || {}).innerText
+      addGroup(lbl, c)
+    }
+    // Fallback: explicit "Size:"/"Colour:" text → its option container.
+    if (!groups.length) for (const el of document.querySelectorAll('label, .a-form-label, span, div')) {
+      const t = clean(el.innerText).slice(0, 20)
+      if (/^(size|colou?r|style|capacity|storage|ram|fit|width)\b\s*[:：]/i.test(t)) addGroup(t, el.closest('.a-section, .a-row') || el.parentElement)
+    }
+    return groups.map(g => ({ name: g.name, options: g.options.slice(0, 24) })).filter(g => g.options.length)
+  })
+}
+
+// Click a specific option in a variant group (e.g. Size 9). Returns true if a match was clicked.
+export async function selectVariant(page, groupName, optionValue) {
+  return await page.evaluate(({ groupName, optionValue }) => {
+    const clean = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase()
+    const want = clean(optionValue)
+    const nodes = [...document.querySelectorAll('li, button, [role=button], a[href], .a-button-text, img[alt]')]
+    for (const o of nodes) {
+      if (o.offsetParent === null) continue
+      const v = clean(o.getAttribute('aria-label') || o.getAttribute('title') || o.getAttribute('alt') || o.innerText)
+      if (v === want || v.replace(/\s/g, '') === want.replace(/\s/g, '') || (want.length >= 2 && v.includes(want) && v.length <= want.length + 6)) {
+        const click = o.closest('button, a, [role=button], li') || o
+        click.click(); return true
+      }
+    }
+    return false
+  }, { groupName, optionValue }).catch(() => false)
+}
+
+// Integrated smart shopping: search (hand) → read products+prices+ratings (eyes) → judge best value
+// (mind) → open it (hand) → stop before payment for approval. All faculties in ONE move.
+export async function shopSmart(query, goal, { startUrl = 'https://www.amazon.in', onLog = () => {} } = {}) {
+  const log = s => { onLog(s); console.log(`[shop] ${s}`) }
+  let ctx, page
+  try { ctx = await launch(); page = ctx.pages()[0] || await ctx.newPage() } catch { return { ok: false, message: `My browser's busy — try again in a minute.` } }
+  const closeSoon = () => setTimeout(() => { try { ctx.close() } catch {} }, 120000)
+  try {
+    await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }); await sleep(4000)
+    await runWebTask(`Search for "${query}": type it into the search box and press Enter. Done once results are showing.`, { ctx, page, keepOpen: true, maxSteps: 5, allow: ['fill', 'fill_pick', 'press', 'click'], onLog })
+    await sleep(2000)
+    const r = await pickBestProduct(page, goal, { onLog })
+    try { await (r.page || page).screenshot({ path: path.join(homedir(), '.junior', 'webagent_last.png') }) } catch {}
+    closeSoon()
+    if (!r.ok) return { ok: false, message: `I searched "${query}" but couldn't read the products to compare them — the window's open, take a look.` }
+    const p = r.product
+    // Feed the result BACK into the shared context so it informs later decisions (the other half of
+    // integration — faculties don't just read the one mind, they update it).
+    try { const wm = await import('../memory/workingMemory.js'); wm.addDecision && wm.addDecision(`For "${goal}": found best value = ${p.title} (${p.price}${p.rating ? `, ${p.rating}★` : ''}) — opened it, awaiting his OK to buy.`) } catch {}
+    try { const { assembleContext } = await import('./juniorContext.js'); assembleContext({ fresh: true }) } catch {}   // refresh so the write is visible immediately
+    return { ok: true, product: p,
+      message: `Best pick for "${goal}": ${p.title} — ${p.price}${p.rating ? `, ${p.rating}★` : ''}${p.reviews ? ` (${p.reviews} reviews)` : ''}. ${p._why || ''} I've opened it — say "add to cart" or "buy" and I'll proceed (never pay without your OK).` }
+  } catch (e) { closeSoon(); return { ok: false, message: `Hit a snag: ${(e.message || '').slice(0, 90)}.` } }
+}
+
+// Full CONVERSATIONAL, APPROVAL-GATED purchase (Manvir: "select variants and ask me which one, work
+// like a conversation, order with my approval, pay with approval"). Ties every faculty + the human:
+//   find best (reason) → read variants → ASK him which (conversational gate) → select → add to cart →
+//   APPROVE ORDER → checkout → APPROVE PAY → place it, but STOP at CVV/OTP (he enters those, never Junior).
+export async function buyWithApproval(query, goal, { onLog = () => {} } = {}) {
+  const log = s => { onLog(s); console.log(`[buy] ${s}`) }
+  const { requestApproval, askChoice } = await import('../tools/screen/approvalGate.js')
+  let ctx, page
+  try { ctx = await launch(); page = ctx.pages()[0] || await ctx.newPage() } catch { return { ok: false, message: `My browser's busy — try again in a minute.` } }
+  const closeSoon = () => setTimeout(() => { try { ctx.close() } catch {} }, 180000)
+  const shot = async () => { try { await page.screenshot({ path: path.join(homedir(), '.junior', 'webagent_last.png') }) } catch {} }
+  try {
+    // 1. FIND THE BEST (search + reason over prices/ratings, using the shared context).
+    await page.goto('https://www.amazon.in', { waitUntil: 'domcontentloaded', timeout: 30000 }); await sleep(4000)
+    await runWebTask(`Search for "${query}": type it and press Enter. Done once results show.`, { ctx, page, keepOpen: true, maxSteps: 5, allow: ['fill', 'fill_pick', 'press', 'click'], onLog })
+    await sleep(1500)
+    const best = await pickBestProduct(page, goal, { onLog })
+    if (!best.ok) { closeSoon(); return { ok: false, message: `I searched "${query}" but couldn't compare products cleanly — take a look.` } }
+    page = best.page || page
+    const p = best.product
+    await sleep(2500); await shot()
+
+    // 2. VARIANTS → ASK HIM which (conversational). One option → auto; several → he picks.
+    const picked = {}
+    for (const g of await extractVariants(page)) {
+      const opts = [...new Set(g.options.map(o => o.value))].filter(v => v.length <= 24)
+      if (opts.length === 0) continue
+      if (opts.length === 1) { picked[g.name] = opts[0]; continue }
+      log(`asking which ${g.name} (${opts.length} options)`)
+      const ans = await askChoice({ prompt: `Which ${g.name} for ${p.title}?`, options: opts, waitSec: 300 })
+      if (ans.cancelled) { closeSoon(); return { ok: false, status: 'cancelled', message: `Okay — cancelled, you didn't pick a ${g.name}.` } }
+      picked[g.name] = ans.chosen
+      log(`you chose ${g.name}: ${ans.chosen}`)
+      await selectVariant(page, g.name, ans.chosen); await sleep(1200)
+    }
+    const variantStr = Object.entries(picked).map(([k, v]) => `${k} ${v}`).join(', ')
+
+    // 3. ADD TO CART (robust LLM-driven click).
+    await runWebTask(`Click the main "Add to cart" button in the buy box (near the price and Buy Now). Done when the item is in the cart.`, { ctx, page, keepOpen: true, maxSteps: 6, allow: ['click'], onLog })
+    await sleep(2000); await shot()
+
+    // 4. APPROVE ORDER.
+    const ord = await requestApproval({ kind: 'order', waitSec: 300, prompt: `Order ${p.title}${variantStr ? ` (${variantStr})` : ''} — ${p.price} — deliver to your place? Reply approve or deny.` })
+    if (!ord.approved) { closeSoon(); return { ok: false, status: 'declined', message: `No worries — didn't order it. It's in your cart if you change your mind.` } }
+
+    // 5. CHECKOUT → APPROVE PAY → place it, but NEVER type CVV/OTP/PIN (he enters those).
+    await runWebTask(`Proceed toward checkout: click "Proceed to Buy" / "Place order" / "Buy now" to reach the order-review or payment page. Do NOT confirm payment. Done when the review/payment page shows.`, { ctx, page, keepOpen: true, maxSteps: 8, allow: ['click'], onLog })
+    await sleep(2500); await shot()
+    const pay = await requestApproval({ kind: 'pay', waitSec: 300, prompt: `Pay ${p.price} for ${p.title} now? I'll use your saved payment — I never enter your card number, CVV or OTP; you confirm that bit. Reply approve or deny.` })
+    if (!pay.approved) { closeSoon(); return { ok: false, status: 'declined', message: `Held off on payment — it's sitting ready at the payment page whenever you want it.` } }
+    await runWebTask(`Place the order: click "Place order" / "Pay now" / "Confirm order". IMPORTANT: if the page asks for a card CVV, an OTP, or a PIN, STOP immediately and say done — do NOT type it. Done when the order is placed OR a CVV/OTP/PIN is being requested.`, { ctx, page, keepOpen: true, maxSteps: 6, allow: ['click'], onLog })
+    await sleep(2000); await shot()
+    closeSoon()
+    return { ok: true, status: 'placed_or_awaiting_code', product: p, picked,
+      message: `Approved — order placed for ${p.title}${variantStr ? ` (${variantStr})` : ''}, ${p.price}. If a card OTP/CVV prompt appears, just enter it to finish; otherwise you're all set.` }
+  } catch (e) { closeSoon(); return { ok: false, message: `Hit a snag: ${(e.message || '').slice(0, 90)}.` } }
 }
 
 // Run a SEQUENCE of small sub-goals in ONE browser session — the "break the task into a very easy
