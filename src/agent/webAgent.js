@@ -55,7 +55,12 @@ function gemmaJSON(prompt, model = AGENT_MODEL, numPredict = 256) {
 function SNAPSHOT_FN() {
   const vis = (el) => {
     const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
-    return r.width > 1 && r.height > 1 && s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity || '1') > 0.05 && el.offsetParent !== null;
+    if (!(r.width > 1 && r.height > 1) || s.visibility === 'hidden' || s.display === 'none' || el.offsetParent === null) return false;
+    // Don't drop an INTERACTIVE control just for low opacity — a transparent, clickable submit sitting
+    // under a styled label overlay is common (Amazon's "Continue" is opacity 0.01). It's still the real
+    // click target, so gemma must see it. Non-interactive elements still need real opacity.
+    const interactive = /^(INPUT|BUTTON|A|SELECT|TEXTAREA)$/.test(el.tagName) || ['button', 'link', 'checkbox', 'switch', 'radio', 'tab', 'menuitem', 'option'].includes(el.getAttribute('role'));
+    return interactive || parseFloat(s.opacity || '1') > 0.05;
   };
   const SEL = 'input,textarea,select,button,a[href],[role=button],[role=checkbox],[role=switch],[role=radio],[role=option],[role=tab],[role=menuitem],[role=link],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
   // A distinguishing label from nearby context — for when a field's own label is generic/ambiguous
@@ -83,9 +88,19 @@ function SNAPSHOT_FN() {
     const tag = el.tagName.toLowerCase();
     const role = el.getAttribute('role') || '';
     const type = (el.getAttribute('type') || '').toLowerCase();
-    let label = el.getAttribute('aria-label') || el.getAttribute('placeholder') || '';
+    // SENSITIVE fields (password + anything CVV/PIN/card/OTP-ish) — NEVER expose their typed value to the
+    // model. The value fallback for a label, and the captured `val`, are both masked, so a filled password
+    // can't leak into the prompt/history (the placeholder protection would be worthless otherwise).
+    const sensField = type === 'password' || /password|passcode|cvv|cvc|card ?number|security code|\bpin\b|\botp\b|one.?time/i.test((el.getAttribute('aria-label') || el.getAttribute('name') || el.getAttribute('placeholder') || el.getAttribute('id') || '').toLowerCase());
+    let label = el.getAttribute('aria-label') || '';
+    // aria-labelledby — the ACCESSIBILITY name. Amazon's "Continue"/"Sign in" submit buttons (and most
+    // ARIA sites) carry no value/innerText; their name is the text of the element(s) it points to. Reading
+    // it is exactly using the accessibility tree the OS/DOM already provides — the fix for empty-label
+    // buttons that made the model unable to tell which control to click.
+    if (!label) { const lb = el.getAttribute('aria-labelledby'); if (lb) label = lb.split(/\s+/).map(id => { const r = document.getElementById(id); return r ? (r.innerText || r.value || '') : ''; }).join(' ').replace(/\s+/g, ' ').trim(); }
+    if (!label) label = el.getAttribute('placeholder') || '';
     if (!label && el.labels && el.labels[0]) label = el.labels[0].innerText;
-    if (!label) label = (el.innerText || el.value || '').trim();
+    if (!label) label = (el.innerText || (sensField ? '' : el.value) || '').trim();
     if (!label) label = el.getAttribute('name') || el.getAttribute('title') || el.getAttribute('alt') || '';
     label = (label || '').replace(/\s+/g, ' ').trim().slice(0, 70);
     // input[type=submit|button|image|reset] and checkbox/radio are BUTTONS, not text fields — Amazon's
@@ -100,7 +115,7 @@ function SNAPSHOT_FN() {
     }
     if (!label && !isField) continue;
     el.setAttribute('data-jidx', String(idx));
-    const val = (el.value || '').toString().slice(0, 40);
+    const val = sensField ? (el.value ? '••••' : '') : (el.value || '').toString().slice(0, 40);   // never expose a secret value
     const checked = el.getAttribute('aria-checked') || (el.checked != null && tag === 'input' ? String(el.checked) : '');
     out.push({ i: idx, tag, role, type, field: isField, label, val, checked });
     idx++;
@@ -158,6 +173,65 @@ const NOISE = /^(skip to|skip to main|skip to content|main content|back to top|s
 // a11y keyboard-shortcut links Amazon/others expose ("Search, option, forward slash", "Cart, shift,
 // option, c") — pure noise that crowds out the real content.
 const SHORTCUT = /(shift, ?option|option, ?forward|, option, [a-z]$|shortcuts?,)/i
+// The ACCESSIBILITY tree — the browser/OS's OWN list of interactive controls. Opacity-independent, names
+// already resolved (aria-labelledby etc.). Manvir: "use the AX helper so ALL buttons are seen reliably —
+// even opacity 0; Junior must know a button is there." This is the reliable source of truth, run as a
+// safety net over the DOM snapshot so no actionable control is ever missed.
+async function axInteractives(page) {
+  // In-page accessible-NAME computation (Playwright's page.accessibility.snapshot is gone in this version).
+  // Every button/submit is enumerated with its a11y name — using textContent so a visually-hidden announce
+  // span (aria-labelledby → "Continue") still resolves, and INCLUDING opacity-0 controls (only display:none
+  // / visibility:hidden / aria-hidden are truly gone). This is the reliable "there IS a button" source.
+  return await page.evaluate(() => {
+    const clean = s => (s || '').replace(/\s+/g, ' ').trim()
+    const nameOf = (el) => {
+      let n = el.getAttribute('aria-label') || ''
+      if (!n) { const lb = el.getAttribute('aria-labelledby'); if (lb) n = lb.split(/\s+/).map(id => { const r = document.getElementById(id); return r ? (r.textContent || '') : '' }).join(' ') }
+      if (!n) n = el.innerText || el.textContent || el.value || el.getAttribute('title') || ''
+      return clean(n).slice(0, 45)
+    }
+    const out = []
+    for (const el of document.querySelectorAll('button, input[type=submit], input[type=button], input[type=image], [role=button], a[role=button]')) {
+      const s = getComputedStyle(el)
+      if (s.display === 'none' || s.visibility === 'hidden' || el.getAttribute('aria-hidden') === 'true' || el.disabled) continue   // opacity is FINE — a transparent submit is still real
+      const r = el.getBoundingClientRect(); if (r.width < 1 || r.height < 1) continue
+      const name = nameOf(el); if (!name) continue
+      out.push({ role: 'button', name })
+    }
+    const seen = new Set()
+    return out.filter(e => { const k = e.name.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true })
+  }).catch(() => [])
+}
+
+// Merge AX-known controls into the rendered view so gemma NEVER misses a button the DOM snapshot dropped.
+// Missing ones get high indices and an axMap; act() clicks them by role+name via getByRole (also AX-based).
+async function axAugment(page, rendered) {
+  const axMap = {}
+  try {
+    const axb = await axInteractives(page)
+    const shown = rendered.view.toLowerCase()
+    const btnExtra = [], fieldExtra = []
+    let ai = 500
+    for (const e of axb) {
+      if (e.role === 'link' || e.role === 'menuitem') continue          // the missing action is ~always a button/field
+      if (shown.includes(e.name.toLowerCase())) continue                // gemma already sees it
+      axMap[ai] = e; rendered.idxs.add(ai)
+      const isField = e.role === 'textbox' || e.role === 'searchbox' || e.role === 'combobox'
+      ;(isField ? fieldExtra : btnExtra).push(`  ${ai}: "${e.name}"`)
+      ai++
+      if (btnExtra.length + fieldExtra.length >= 12) break
+    }
+    if (fieldExtra.length) rendered.view += `\n\nMORE INPUT FIELDS (accessibility — type into these):\n` + fieldExtra.join('\n')
+    if (btnExtra.length) rendered.view += `\n\nMORE BUTTONS (accessibility — the real click targets, even if styled invisibly):\n` + btnExtra.join('\n')
+  } catch {}
+  return axMap
+}
+
+export async function _debugView(page) {
+  const snap = await page.evaluate(SNAPSHOT_FN)
+  const r = renderEls(snap.els)
+  return { url: snap.url, total: snap.els.length, view: r.view, idxs: [...r.idxs] }
+}
 function renderEls(els) {
   const seen = new Set(); const fields = [], buttons = [], links = []
   for (const e of els) {
@@ -165,9 +239,14 @@ function renderEls(els) {
     const key = (e.field ? 'f:' : 'c:') + label.toLowerCase()
     if (e.field) { if (!seen.has(key)) { seen.add(key); fields.push(e) } continue }
     if (!label) continue                              // drop unlabelled controls (icons, spacers)
-    if (NOISE.test(label) || SHORTCUT.test(label)) continue   // drop nav/chrome + a11y shortcut noise
+    const isBtn = e.tag === 'button' || e.role === 'button' || ['submit', 'button', 'checkbox', 'radio', 'image', 'reset'].includes(e.type) || ['checkbox', 'switch', 'radio', 'option', 'tab'].includes(e.role)
+    if (SHORTCUT.test(label)) continue
+    // NOISE is HEADER/NAV chrome — it applies to LINKS only. A submit/action BUTTON labelled "Login" /
+    // "Sign in" is the actual action to take, NEVER noise. (This filter was silently eating the one button
+    // that matters on every login form — the reason Amazon AND fresh-site logins never submitted.)
+    if (!isBtn && NOISE.test(label)) continue
     if (seen.has(key)) continue; seen.add(key)
-    if (e.tag === 'button' || e.role === 'button' || ['submit', 'button', 'checkbox', 'radio', 'image', 'reset'].includes(e.type) || ['checkbox', 'switch', 'radio', 'option', 'tab'].includes(e.role)) buttons.push(e)
+    if (isBtn) buttons.push(e)
     else links.push(e)
   }
   // Surface DESCRIPTIVE links first — a product/video/article title is long and multi-word, whereas
@@ -205,7 +284,7 @@ const ACTION_DESC = {
   otp: `{"action":"otp"}                                   — fetch a verification code from the user's SMS/WhatsApp/email and enter it`,
 }
 
-async function decide(goal, profile, history, snap, otpState, allow, view, userCtx = '') {
+async function decide(goal, profile, history, snap, otpState, allow, view, userCtx = '', loginMode = false) {
   const acts = allow && allow.length ? allow : Object.keys(ACTION_DESC)
   const canFill = acts.includes('fill') || acts.includes('fill_pick')
   const prof = !canFill ? '' : [
@@ -245,7 +324,9 @@ RULES:
 - Keep "why" UNDER 10 words. Output ONLY the JSON object.
 - Do ONLY the step above — nothing extra. Pick an index that exists in the list.${restricted ? `\n- You may NOT type into any field this step. Do NOT fill/type anything. Only the actions listed above.` : ''}
 - If a popup / modal / cookie banner is BLOCKING the page, close it first (an "X"/"Close"/"No thanks"/"Not now", or {"action":"press","key":"Escape"}).
-- NEVER fill a password, CVV, card number, or PIN. Never click a final "Pay"/"Place order"/"Confirm charge".
+${loginMode
+  ? `- This is an AUTHORISED LOGIN. Fill the email/phone/username field with value "{{EMAIL}}" and the password field with value "{{PASSWORD}}" (type those placeholders EXACTLY — the real values are filled securely for you). Click Continue/Next between them if needed, then Sign in / Log in. Use the otp action if a code is asked. Still NEVER fill a CVV/card/PIN.`
+  : `- NEVER fill a password, CVV, card number, or PIN. Never click a final "Pay"/"Place order"/"Confirm charge".`}
 - To OPEN a search result (a product, video, or article), click the LINK whose text is the long descriptive TITLE of the item — not a short menu/nav word. Never re-run the search once results are already showing.
 - Don't repeat an action from "WHAT YOU'VE DONE" that changed nothing; pick something different, or say done/stuck.`
 
@@ -287,18 +368,40 @@ async function findAndFillOtp(page, usedCodes, hint, log) {
 }
 
 // ── Act ───────────────────────────────────────────────────────────────────────
-async function act(page, d, snap, usedCodes, otpState, hint, log) {
+async function act(page, d, snap, usedCodes, otpState, hint, log, secrets = null, axMap = null) {
   const byIdx = (i) => page.locator(`[data-jidx="${i}"]`).first()
+  // AX-provided control (a button/field the DOM snapshot missed, e.g. an opacity-0 submit) — act on it by
+  // ROLE + NAME via getByRole, which the browser resolves off the accessibility tree (styling-independent).
+  if (axMap && axMap[d.i] && ['click', 'fill', 'type', 'fill_pick'].includes(d.action)) {
+    const { role, name } = axMap[d.i]
+    const loc = page.getByRole(role, { name, exact: false }).first()
+    if (d.action === 'click') { try { await loc.scrollIntoViewIfNeeded().catch(() => {}); await loc.click({ timeout: 6000 }); return `clicked "${name}" (accessibility)` } catch { return `couldn't click "${name}" via accessibility` } }
+    let value = String(d.value ?? d.text ?? ''), isSecret = false
+    const ph = value.trim().match(/^\{\{[A-Z_]+\}\}$/); if (ph && secrets && ph[0] in secrets) { value = String(secrets[ph[0]]); isSecret = true }
+    if (!isSecret && secrets && secrets['{{PASSWORD}}'] && /passw|passcode/i.test(name)) { value = String(secrets['{{PASSWORD}}']); isSecret = true }   // login mode: password field → vault password
+    if (!isSecret && SENSITIVE.test(name)) return 'refused: sensitive field (needs your approval)'
+    try { await loc.click().catch(() => {}); await loc.fill(value); return isSecret ? `filled "${name}" (secret ✓)` : `filled "${name}" = ${value.slice(0, 30)}` } catch { return `couldn't fill "${name}" via accessibility` }
+  }
   if (d.action === 'fill' || d.action === 'type' || d.action === 'select' || d.action === 'select_option') {
     const el = snap.els[d.i]
     if (!el) return 'no such element'
-    if (SENSITIVE.test(el.label) || SENSITIVE.test(String(d.value || ''))) return 'refused: sensitive field (needs your approval)'
+    let value = String(d.value ?? d.text ?? '')
+    // AUTHORISED SECRET INJECTION — for login, gemma emits a {{PLACEHOLDER}} (it never sees the real
+    // value); we substitute the vault secret HERE, so gemma handles ANY login UI and the password/OTP
+    // never enters the model or the logs. Only known placeholders are honoured.
+    let isSecret = false
+    const ph = value.trim().match(/^\{\{[A-Z_]+\}\}$/)
+    if (ph && secrets && ph[0] in secrets) { value = String(secrets[ph[0]]); isSecret = true }
+    // LOGIN mode: the model must NEVER handle the password. If it targets a password field, fill the vault
+    // {{PASSWORD}} deterministically — whatever the model typed (a placeholder it forgot, or a wrong literal
+    // like the username) is overridden. Refusing here just stalls every login; this is the reliable path.
+    if (!isSecret && secrets && secrets['{{PASSWORD}}'] && (el.type === 'password' || /passw|passcode/i.test(el.label || ''))) { value = String(secrets['{{PASSWORD}}']); isSecret = true }
+    if (!isSecret && (SENSITIVE.test(el.label) || SENSITIVE.test(value))) return 'refused: sensitive field (needs your approval)'
     const loc = byIdx(d.i)
-    const value = String(d.value ?? d.text ?? '')
     if (el.tag === 'select') { await loc.selectOption({ label: value }).catch(async () => { await loc.selectOption(value).catch(() => {}) }); return `selected "${value}" in ${el.label}` }
     await loc.click().catch(() => {})
     await loc.fill(value).catch(async () => { await page.keyboard.type(value, { delay: 40 }) })
-    return `filled "${el.label}" = ${value.slice(0, 30)}`
+    return isSecret ? `filled "${el.label}" (secret ✓)` : `filled "${el.label}" = ${value.slice(0, 30)}`
   }
   if (d.action === 'fill_pick' || d.action === 'search_select') {
     // Fill an autocomplete field AND select its first suggestion — the reliable pattern for address /
@@ -344,16 +447,164 @@ async function act(page, d, snap, usedCodes, otpState, hint, log) {
 
 // ── The loop ──────────────────────────────────────────────────────────────────
 export async function launchBrowser() { return launch() }   // for session recovery (reopen the product)
+
+// GEMMA-DRIVEN LOGIN — one AUTONOMOUS task. gemma looks at whatever login UI the site shows and drives the
+// WHOLE thing itself (id/phone → continue → password OR "sign in with OTP" → read+enter OTP → submit). No
+// staging, no deterministic fills, no scaffolding (Manvir: "let it do it itself"). The ONLY injected help is
+// the {{SECRET}} placeholder, which exists purely so gemma never sees the password/number — a security
+// requirement, not hand-holding. Prefers phone+OTP where offered (Manvir: "try via my number + otp").
+export async function gemmaLogin(page, domain, { onLog = () => {} } = {}) {
+  const { getLogin, hasLogin } = await import('../tools/keychain.js')
+  const creds = (await hasLogin(domain)) ? await getLogin(domain) : null
+  const ctx = page.context()
+  let phone = ''
+  try { const { getProfile } = await import('../profile.js'); phone = String(getProfile()?.phone || '').replace(/[^\d]/g, '').slice(-10) } catch {}
+  const email = creds?.account || creds?.username || ''
+  const secrets = {}
+  if (email) secrets['{{EMAIL}}'] = email
+  if (phone) secrets['{{PHONE}}'] = phone
+  if (creds?.password) secrets['{{PASSWORD}}'] = creds.password
+  if (!Object.keys(secrets).length) return { ok: false, status: 'no_creds', message: `No login details saved for ${domain}.` }
+
+  const isLoggedIn = () => page.evaluate(() => {
+    const noSecret = !document.querySelector('input[type=password]:not([type=hidden])') && !/enter (the )?otp|one[-\s]?time password/i.test(document.body.innerText.slice(0, 2500))
+    const signal = /sign\s?out|log\s?out|my orders|hello,|your account|account &|my account/i.test(document.body.innerText.slice(0, 4000))
+    return noSecret && signal
+  }).catch(() => false)
+
+  // Login is a PLANNER task: gemma adapts the seeded "login" plan (id → continue → password OR OTP →
+  // submit → OTP) to whatever this site shows, executes it in STAGES (so Amazon's reveal-password-after-
+  // continue works), and VERIFIES it's actually signed in (not gemma's hallucinated "done"). Secrets flow
+  // through so gemma fills the fields via {{PLACEHOLDER}} without ever seeing them.
+  const { runPlan } = await import('./planner.js')
+  const r = await runPlan(`sign into ${domain}`, page, { key: 'login', secrets, verify: isLoggedIn, maxStages: 6, allow: ['fill', 'click', 'press', 'otp'], onLog })
+  const ok = await isLoggedIn()
+  return { ok, status: ok ? 'logged_in' : (r?.status || 'incomplete'), message: ok ? `Signed into ${domain}.` : `Couldn't confirm sign-in — may need a manual captcha step. ${r?.message || ''}` }
+}
+
+// Collect a platform's products in its OWN throwaway browser — parallel-safe (browsing needs no login, so
+// several of these run at once, unlike the single logged-in profile). Manvir: "explore sites in parallel."
+// The logged-in profile is reserved for the actual PURCHASE later.
+export async function collectPlatformParallel(domain, query, goal) {
+  const { PLATFORMS } = await import('./platforms.js')
+  const cfg = PLATFORMS[domain] || null
+  const pw = await import('playwright')
+  const chromium = pw.chromium || (pw.default && pw.default.chromium)
+
+  const attempt = async (headless) => {
+    let browser
+    try {
+      browser = await chromium.launch({ headless, args: ['--disable-blink-features=AutomationControlled'] })
+      const ctx = await browser.newContext({ viewport: { width: 1366, height: 900 }, locale: 'en-IN', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36' })
+      const page = await ctx.newPage()
+      const term = coreQuery(goal) || query, c = parseConstraints(goal)
+      // Manvir: "don't use hardcoded links — they can change in real time." NOTHING here depends solely on
+      // a stored link: the registry's searchUrl is only a FAST-PATH HINT (0 results → the site's OWN live
+      // search box); an unknown domain's home is resolved in real time (resolveSiteUrl → web search); and
+      // even a STORED home that dies (like ebay.in did) re-resolves live before giving up.
+      const resolveLive = async () => { try { const { resolveSiteUrl } = await import('../tools/resolveSite.js'); return await resolveSiteUrl(domain.replace(/\.(com|in|co\.\w+)$/, '')) } catch { return null } }
+      let home = cfg?.home
+      if (!home) home = (await resolveLive()) || `https://www.${domain}`
+      const gotoHome = async () => {
+        try { await page.goto(home, { waitUntil: 'domcontentloaded', timeout: 30000 }); await sleep(1500) } catch { home = (await resolveLive()) || home; try { await page.goto(home, { waitUntil: 'domcontentloaded', timeout: 30000 }); await sleep(1500) } catch {} }
+        // stored home loads but is dead/parked (like ebay.in's export portal) → re-resolve in real time
+        const t = await page.evaluate(() => (document.body?.innerText || '').slice(0, 200)).catch(() => '')
+        if (/not found|doesn'?t exist|page unavailable|domain (for sale|parked)/i.test(t)) { const fresh = await resolveLive(); if (fresh && fresh !== home) { home = fresh; try { await page.goto(home, { waitUntil: 'domcontentloaded', timeout: 30000 }); await sleep(1500) } catch {} } }
+      }
+      if (cfg?.homeFirst) await gotoHome()
+      let landed = false
+      if (cfg?.searchUrl) { try { await page.goto(cfg.searchUrl(term, c), { waitUntil: 'domcontentloaded', timeout: 30000 }); await sleep(3500); landed = true } catch {} }
+      // Akamai & co. serve "Access Denied" to HEADLESS browsers (meesho/croma/ajio) — detect it so the
+      // caller can retry headful (which those sites accept). Also catches thin/error pages.
+      const body = await page.evaluate(() => (document.body?.innerText || '').slice(0, 300)).catch(() => '')
+      if (/access denied|something went wrong|captcha|are you a robot|pardon our interruption/i.test(body) || (landed && body.length < 120)) {
+        await browser.close(); return { blocked: true, got: [] }
+      }
+      const liveSearch = async () => {   // the REAL-TIME path: site's own search box, driven by the agent
+        try { await gotoHome(); await runWebTask(`Search for "${term}": type it into the search box and press Enter. Done once results show.`, { ctx, page, keepOpen: true, maxSteps: 6, allow: ['fill', 'fill_pick', 'press', 'click'] }); await sleep(1500) } catch {}
+      }
+      if (!landed) await liveSearch()
+      await sleep(700)
+      let got = await collectProducts(page, goal, { platform: cfg, maxBatches: 2 })
+      // Fast-path URL loaded but nothing extracted → the hardcoded pattern may have ROTTED (site changed).
+      // Retry through the live search box before giving up.
+      if (!got.length && landed) { console.log(`[shop] ‖ ${domain}: fast-path URL gave 0 — retrying via live search box`); await liveSearch(); got = await collectProducts(page, goal, { platform: cfg, maxBatches: 2 }) }
+      await browser.close()
+      return { blocked: false, got }
+    } catch (e) { try { await browser?.close() } catch {}; return { blocked: false, got: [], err: e.message?.slice(0, 50) } }
+  }
+
+  // headless first (fast, parallel-friendly); if bot-blocked or empty, ONE headful retry (those sites allow it).
+  let r = await attempt(true)
+  if (r.blocked || !r.got.length) {
+    const why = r.blocked ? 'bot-blocked headless' : 'empty'
+    console.log(`[shop] ‖ ${domain}: ${why} → retrying headful`)
+    r = await attempt(false)
+  }
+  console.log(`[shop] ‖ ${domain}: ${r.got.length} products${r.err ? ` (${r.err})` : ''}`)
+  return r.got
+}
 async function launch() {
   const pw = await import('playwright')
   const chromium = pw.chromium || (pw.default && pw.default.chromium)
   fs.mkdirSync(PROFILE_DIR, { recursive: true })
-  const opts = { headless: false, viewport: { width: 1440, height: 900 }, args: ['--disable-blink-features=AutomationControlled'] }
+  const opts = {
+    headless: false, viewport: { width: 1440, height: 900 },
+    // Look like a normal Chrome, not an automated one — so Cloudflare/anti-bot show the friendly clickable
+    // check (or auto-pass) instead of a hard block. This is legit for the user's OWN assistant/shopping.
+    args: ['--disable-blink-features=AutomationControlled', '--disable-features=IsolateOrigins', '--no-default-browser-check', '--disable-infobars'],
+  }
   try {
     const w = JSON.parse(fs.readFileSync(path.join(homedir(), '.junior', 'world_state.json'), 'utf8'))
     if (w.location?.lat && w.location?.lon) { opts.geolocation = { latitude: w.location.lat, longitude: w.location.lon }; opts.permissions = ['geolocation'] }
   } catch {}
-  return chromium.launchPersistentContext(PROFILE_DIR, opts)
+  const ctx = await chromium.launchPersistentContext(PROFILE_DIR, opts)
+  // STEALTH: hide the automation fingerprints Cloudflare/PerimeterX/DataDome key on (navigator.webdriver, the
+  // missing chrome object, headless plugin/language quirks). Standard for legitimate first-party automation.
+  await ctx.addInitScript(() => {
+    try {
+      Object.defineProperty(navigator, 'webdriver', { get: () => undefined })
+      window.chrome = window.chrome || { runtime: {}, app: {}, csi: () => {}, loadTimes: () => {} }
+      Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] })
+      Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] })
+      const q = navigator.permissions && navigator.permissions.query
+      if (q) navigator.permissions.query = (p) => (p && p.name === 'notifications') ? Promise.resolve({ state: Notification.permission }) : q.call(navigator.permissions, p)
+      const gp = WebGLRenderingContext.prototype.getParameter
+      WebGLRenderingContext.prototype.getParameter = function (p) { if (p === 37445) return 'Intel Inc.'; if (p === 37446) return 'Intel Iris OpenGL Engine'; return gp.call(this, p) }
+    } catch {}
+  }).catch(() => {})
+  return ctx
+}
+
+// ── THE RELIABLE WEB ENGINE (Manvir 2026-07-14: "wire the reliable engine into the live path + reuse my
+// logged-in Chrome session so anyone can run it — local, free, 4B, on an average machine"). ──
+// Launch a stealth browser, REUSE the user's own Chrome session for the site (no login form, no OTP, and the
+// real cookies walk past the anti-bot that blocks a fresh guest browser), then run the goal through the
+// plan-once-then-walk engine (runPlan/groundedStep) — the one MEASURED 9/9 on cold multi-step flows and that
+// added-to-cart on real Amazon from one command. Payment stays GATED: runPlan refuses card/CVV/OTP fields, so
+// it stops one step before pay by construction. Per-user session by design → this is the "anyone can use it"
+// path. Returns runPlan's result plus { session } (what the Chrome-session reuse did) and the live page.
+export async function runReliableTask(goal, { startUrl = null, onLog = () => {}, secrets = null, verify = null, maxStages = 8, hints = '', keepOpen = false, useChromeSession = true, stopBeforePay = true, maxTotal = 0, ctx = null } = {}) {
+  const { runPlan } = await import('./planner.js')
+  const log = m => { try { onLog(m) } catch {}; console.log(`[reliable] ${m}`) }
+  const ownCtx = !ctx
+  if (!ctx) ctx = await launch()
+  let page = ctx.pages().find(p => !p.isClosed()) || await ctx.newPage()
+  let session = null
+  try {
+    if (startUrl) {
+      // Inject the user's logged-in Chrome cookies for this site BEFORE navigating — the login/OTP/anti-bot
+      // shortcut. Silent no-op if access wasn't granted or they're not signed in there.
+      if (useChromeSession) { try { const { injectChromeSession } = await import('../tools/chromePasswords.js'); session = await injectChromeSession(ctx, startUrl, log) } catch (e) { log('session reuse skipped: ' + String(e.message).slice(0, 50)) } }
+      await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(e => log('goto: ' + String(e.message).slice(0, 50)))
+      await sleep(2500)
+    }
+    const r = await runPlan(goal, page, { onLog: log, secrets, verify, maxStages, hints, stopBeforePay, maxTotal })
+    if (r.page && r.page !== page) page = r.page
+    return { ...r, session, page: keepOpen ? page : null }
+  } finally {
+    if (ownCtx && !keepOpen) { await ctx.close().catch(() => {}) }
+  }
 }
 
 // Run a goal on a site. Returns { ok, status, message, steps }.
@@ -362,9 +613,16 @@ async function launch() {
 //   otpHint   — biases OTP reading toward the right sender (e.g. "uber")
 //   maxSteps  — safety bound
 //   ctx/page  — optionally reuse an existing browser (else one is launched+closed)
-export async function runWebTask(goal, { startUrl = null, otpHint = '', maxSteps = 22, onLog = () => {}, ctx = null, page = null, keepOpen = false, allow = null } = {}) {
+export async function runWebTask(goal, { startUrl = null, otpHint = '', maxSteps = 22, onLog = () => {}, ctx = null, page = null, keepOpen = false, allow = null, secrets = null, atomic = false } = {}) {
   const log = (s) => { onLog(s); console.log(`[webagent] ${s}`) }
   const profile = getProfile()
+  // ATOMIC mode (used by the planner): each planner step IS a single action ("type X", "click Y"), so the
+  // executor must do that one thing and STOP — not run an open-ended agent loop that over-fills adjacent
+  // fields, oscillates, then hallucinates "done". Cap = 1 action, or 2 for a "type … and press Enter"-style
+  // step. As soon as the action(s) land, return ok. This is Manvir's "atomic = reliable" made literal.
+  const isMultiAction = /\b(and|then|press|enter|submit|search)\b/i.test(goal) || goal.includes(',')
+  const atomicCap = atomic ? (isMultiAction ? 2 : 1) : Infinity
+  let goodActions = 0
   let ownCtx = false
   if (!page) {
     try { ctx = await launch(); ownCtx = true } catch { return { ok: false, status: 'browser_busy', message: `My browser's busy — try again in a minute.` } }
@@ -419,17 +677,29 @@ export async function runWebTask(goal, { startUrl = null, otpHint = '', maxSteps
         if (chk.done) { closeSoon(); return { ok: true, status: 'done', message: chk.why || `Done: ${goal}`, steps: step + 1 } }
         if (oscillating) {
           oscStreak++
-          if (oscStreak >= 2) {
+          // RECOVER, don't quit (Manvir: "let it do it itself"). Escalate: (1) nudge to try something
+          // different, (2) generically un-stick by submitting the form (Enter) — many stuck forms just
+          // need a submit, (3) only after several failed recoveries, give up.
+          if (oscStreak === 1) {
+            history.push(`(You are REPEATING the same action and nothing changed. Do something DIFFERENT: click a Continue / Next / Submit / Sign-in button, press Enter to submit, or scroll — do NOT repeat the last click.)`)
+          } else if (oscStreak === 2 && (!allow || allow.includes('press'))) {
+            log('oscillation — recovering by pressing Enter to submit')
+            await page.keyboard.press('Enter').catch(() => {}); await sleep(2600)
+            history.push(`(Pressed Enter to submit the form — look again at what changed and continue.)`)
+            recentSigs.length = 0
+            continue
+          } else if (oscStreak >= 4) {
             closeSoon()
             return { ok: false, status: 'stuck', steps: step + 1,
-              message: `I kept going back and forth between the same controls on "${(snap.heading || snap.title || '').slice(0, 50)}" without getting anywhere, so I stopped instead of looping. The window's open — tell me the exact next step and I'll do it.` }
+              message: `I kept going back and forth on "${(snap.heading || snap.title || '').slice(0, 50)}" and my recovery attempts didn't move it, so I stopped. The window's open — tell me the exact next step.` }
           }
         }
       }
       if (!oscillating) oscStreak = 0
 
       const rendered = renderEls(snap.els)
-      let d = await decide(goal, profile, history, snap, otpState, allow, rendered.view, userCtx)
+      const axMap = await axAugment(page, rendered)   // AX safety net: never miss a real button, whatever its styling
+      let d = await decide(goal, profile, history, snap, otpState, allow, rendered.view, userCtx, !!secrets)
       // Enforce the step's allow-list: if the model reaches for a disallowed action-type (e.g. tries to
       // fill on a click-only step), don't do it — tell it and let it choose again. This is what makes
       // a constrained atomic step actually safe with a small model.
@@ -447,6 +717,9 @@ export async function runWebTask(goal, { startUrl = null, otpHint = '', maxSteps
       }
       // Repeat-guard: same action on the same element that already did nothing → don't waste a step
       // re-clicking it; tell the model it was a no-op so it picks something else next time.
+      // Mask any secret value in logs/history/sigs (defense-in-depth beyond the snapshot masking).
+      const _secretVals = secrets ? new Set(Object.values(secrets).map(String).filter(Boolean)) : new Set()
+      const maskVal = v => { const s = String(v ?? ''); if (!s) return ''; if (/^\{\{[A-Z_]+\}\}$/.test(s.trim())) return s.trim(); return _secretVals.has(s) ? '••••' : s.slice(0, 24) }
       const sig = `${d.action}:${d.i}:${d.value || ''}`
       recentSigs.push(sig); if (recentSigs.length > 6) recentSigs.shift()
       if (sig === lastSig && noProgress >= 1 && (d.action === 'click' || d.action === 'fill')) {
@@ -455,7 +728,7 @@ export async function runWebTask(goal, { startUrl = null, otpHint = '', maxSteps
         continue
       }
       lastSig = sig
-      log(`step ${step + 1}: ${d.action}${d.i != null ? ` #${d.i}` : ''}${d.value ? ` "${String(d.value).slice(0, 24)}"` : ''}${d.why ? ` — ${d.why}` : ''}`)
+      log(`step ${step + 1}: ${d.action}${d.i != null ? ` #${d.i}` : ''}${d.value ? ` "${maskVal(d.value)}"` : ''}${d.why ? ` — ${d.why}` : ''}`)
 
       if (d.action === 'done') {
         // Guard against a hallucinated "done": re-read the page and make the model justify completion
@@ -475,8 +748,20 @@ export async function runWebTask(goal, { startUrl = null, otpHint = '', maxSteps
           message: `I stopped on "${goal}" rather than click something I wasn't sure about — the page shows "${(snap.heading || snap.title || '').slice(0, 60)}" and ${d.why || 'the next step wasn\'t clear'}. The window's open; tell me the next step or take it and say "continue".` }
       }
 
-      const outcome = await act(page, d, snap, usedCodes, otpState, otpHint, log)
-      history.push(`${d.action}${d.i != null ? ` "${snap.els[d.i]?.label || d.i}"` : ''}${d.value ? `="${String(d.value).slice(0, 24)}"` : ''} → ${outcome}`)
+      const outcome = await act(page, d, snap, usedCodes, otpState, otpHint, log, secrets, axMap)
+      history.push(`${d.action}${d.i != null ? ` "${snap.els[d.i]?.label || d.i}"` : ''}${d.value ? `="${maskVal(d.value)}"` : ''} → ${outcome}`)
+      // ATOMIC: the step's one action landed → return NOW, before the post-navigation waiting below. A click
+      // that submits a form may land on a JSON / blank / redirecting page with 0 elements, which the loop's
+      // "empty = still loading" guard would misread as stuck. Do the action, confirm it landed, stop.
+      if (atomic) {
+        const acted = /^(filled|clicked|selected|pressed|entered)/.test(outcome)
+        if (acted) goodActions++
+        if (goodActions >= atomicCap) {
+          await sleep(900)   // let a click's navigation / new tab begin
+          try { const pgs = page.context().pages(); const nw = pgs[pgs.length - 1]; if (pgs.length > 1 && nw !== page && d.action === 'click') { await nw.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {}); page = nw } } catch {}
+          closeSoon(); return { ok: true, status: 'done', message: `did: ${goal}`, steps: step + 1 }
+        }
+      }
       await sleep(d.action === 'otp' ? 3500 : 1400)
       // FOLLOW A NEW TAB: e-commerce product links often open in a new tab. If a click spawned one,
       // switch to it — otherwise the agent keeps staring at the unchanged page and "loops". BUT don't
@@ -529,7 +814,7 @@ async function extractProducts(page, resultSel = null) {
     if (containers.length < 3) containers = [...document.querySelectorAll('[data-component-type="s-search-result"]')]
     if (containers.length < 3) {
       const isCarousel = c => c.closest('.a-carousel, [data-a-carousel-options], #similarities_feature_div, #sims-consolidated, [cel_widget_id*="similarities" i], [id*="sponsoredProducts" i], [data-cel-widget*="carousel" i], [class*="carousel" i], [class*="related" i], [class*="recommend" i]')
-      const looksProductLink = a => a && /\/(dp|gp\/product|p|product|item|itm|itemdp|buy)\/|\/[A-Za-z0-9-]+\/p\//i.test(a.getAttribute('href') || '')
+      const looksProductLink = a => a && /\/(dp|gp\/product|p|product|item|itm|itemdp|buy)\/|\/[A-Za-z0-9-]+\/p\/|\/p-[a-z0-9]|\/(prod|pd|sku)[-\/]/i.test(a.getAttribute('href') || '')
       containers = [...document.querySelectorAll('div[data-asin]:not([data-asin=""]), [data-id], li, article, div')].filter(c => {
         if (isCarousel(c)) return false
         const t = c.innerText || ''; return priceRe.test(t) && t.length < 700 && [...c.querySelectorAll('a[href]')].some(looksProductLink)
@@ -540,19 +825,29 @@ async function extractProducts(page, resultSel = null) {
       // The clickable product link — Amazon's /dp/ if present, else ANY product-looking link (works on
       // Flipkart /p/, generic /product/ /item/ storefronts). Require a PRICE so we only take real cards.
       const dpLink = c.querySelector('a[href*="/dp/"]')                 // the clean Amazon link, if present
-      const prodLink = dpLink || [...c.querySelectorAll('a[href]')].find(a => /\/(dp|gp\/product|p|product|item|itm|buy)\/|\/[A-Za-z0-9-]+\/p\//i.test(a.getAttribute('href') || ''))
+      const prodLink = dpLink || [...c.querySelectorAll('a[href]')].find(a => /\/(dp|gp\/product|p|product|item|itm|buy)\/|\/[A-Za-z0-9-]+\/p\/|\/p-[a-z0-9]|\/(prod|pd|sku)[-\/]/i.test(a.getAttribute('href') || ''))
       const link = prodLink || c.querySelector('a.a-link-normal[href]') || c.querySelector('a[href]')
       const priceEl = c.querySelector('.a-price .a-offscreen') || c.querySelector('.a-price-whole') || c.querySelector('[class*="price" i]')
       const txt = c.innerText || ''
-      const price = clean(priceEl && priceEl.innerText) || (txt.match(priceRe) || [''])[0]
+      // Extract the FIRST price value only — many cards show "₹202 ₹248 19% off" (sale + MRP); we want ₹202.
+      const price = ((clean(priceEl && priceEl.innerText) || txt).match(priceRe) || [''])[0]
       if (!link || !price) continue
-      // TITLE: the card's text BEFORE the rating/price (brand + model). Strip the swatch-count chrome
-      // Amazon prepends ("+8 other colors/patterns") and sponsored/choice badges.
-      let title = clean(txt.split(/[\d.]+\s*out of 5|₹|Rs\.?\s?\d/i)[0])
-      if (title.replace(/^\+?\s*\d*\s*other colou?rs?\s*\/?\s*patterns?/i, '').trim().length < 5) title = clean((c.querySelector('h2') || {}).innerText)
-      title = title.replace(/^\+?\s*\d*\s*other colou?rs?\s*\/?\s*patterns?/i, '').replace(/\b(sponsored|best seller|amazon'?s choice)\b/gi, '').replace(/^[\s|·—-]+/, '').trim()
+      // TITLE: prefer a real title node (SPA cards hide the name in an img alt / a[title] / h2..h4), else
+      // the card text before the rating/price. Strip SPA chrome: countdown timers ("03h:10m:09s"), discount
+      // badges ("19% off"), swatch-count ("+8 other colors"), sponsored/choice.
+      const stripJunk = t => clean(t)
+        .replace(/\b\d{1,2}\s*[hH]\s*:?\s*\d{1,2}\s*[mM]\s*:?\s*\d{1,2}\s*[sS]\b/g, '')
+        .replace(/\b\d{1,2}\s*:\s*\d{2}\s*:\s*\d{2}\b/g, '')
+        .replace(/\b\d+\s*%\s*off\b/gi, '').replace(/\bfree delivery\b/gi, '')
+        .replace(/^\+?\s*\d*\s*other colou?rs?\s*\/?\s*patterns?/i, '')
+        .replace(/\b(sponsored|best seller|amazon'?s choice)\b/gi, '').replace(/^[\s|·—₹,.:-]+/, '').trim()
+      let title = stripJunk((c.querySelector('h2, h3, h4') || {}).innerText || '')
+      if (title.length < 5) title = stripJunk((link && (link.getAttribute('title') || link.getAttribute('aria-label'))) || (c.querySelector('img[alt]') || {}).alt || '')
+      if (title.length < 5) title = stripJunk((txt.split(/[\d.]+\s*out of 5|₹|Rs\.?\s?\d/i)[0]))
       title = title.slice(0, 90)
       if (!title || seen.has(title)) continue
+      // promo/junk cards that aren't products ("Shop on eBay", "Explore more", category tiles)
+      if (/^(shop on|explore|see more|view all|browse|more like this|advertisement|sponsored$)/i.test(title)) continue
       seen.add(title)
       link.setAttribute('data-shopidx', String(k))                 // self-tag so we can click the winner
       const ratingEl = c.querySelector('[aria-label*="out of 5" i], .a-icon-alt')
@@ -588,6 +883,23 @@ async function extractProducts(page, resultSel = null) {
     return out
   }, resultSel)
 }
+
+// Read the PRODUCT PAGE's real details — feature bullets + spec table + title — so Junior can CONFIRM a
+// spec the results-card didn't show (Manvir: "doesn't junior have to open the product?"). Structure-
+// agnostic: tries known spec/detail containers, then any tables, on Amazon/Flipkart/any storefront.
+export async function readProductDetails(page, url) {
+  try { await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }); await sleep(2500) } catch { return { text: '', ok: false } }
+  return await page.evaluate(() => {
+    const clean = s => (s || '').replace(/\s+/g, ' ').trim()
+    const parts = []
+    const SELS = ['h1', '#feature-bullets', '#productDescription', '#detailBullets_feature_div', '[id*="productDetails" i]', '#technicalSpecifications_section_1', '[id*="techSpec" i]', '.a-keyvalue', '[class*="specification" i]', '[class*="highlight" i]', '[class*="_1mXcCf" i]', '[class*="_3k-BhJ" i]']   // last two: flipkart desc/specs
+    for (const sel of SELS) { const el = document.querySelector(sel); if (el && clean(el.innerText)) parts.push(clean(el.innerText)) }
+    for (const t of [...document.querySelectorAll('table')].slice(0, 5)) parts.push(clean(t.innerText))
+    return { text: [...new Set(parts)].join('  |  ').slice(0, 5000), ok: true }
+  })
+}
+// Public spec test on ANY text blob (title or full PDP details).
+export function specMeets(text, spec) { return specCheck(text, spec).meets }
 
 // Does a product meet a numeric SPEC (e.g. ≥500 bytes)? Reads the value from its TITLE, incl. known NFC
 // chip families (NTAG213=144B, 215=504B, 216=888B…). Returns { meets, known, found } — "known:false" means
@@ -860,6 +1172,9 @@ export async function collectProducts(page, goal, { maxBatches = 4, platform = n
   const domain = (() => { try { return new URL(baseUrl).hostname.replace(/^www\./, '') } catch { return '' } })()
   const out = []; const seen = new Set()
   for (let b = 0; b < maxBatches; b++) {
+    // Hydrate lazy SPAs (Myntra/Meesho render prices only when scrolled into view): scroll a few screens
+    // down then back — the cards keep their hydrated content.
+    try { for (let s = 0; s < 3; s++) { await page.evaluate(() => window.scrollBy(0, window.innerHeight * 1.5)); await sleep(600) } await page.evaluate(() => window.scrollTo(0, 0)); await sleep(400) } catch {}
     const batch = await extractProducts(page, platform?.resultSel || null)
     if (!batch.length) break
     let added = 0
@@ -1043,10 +1358,12 @@ export async function extractVariants(page) {
       return opts
     }
 
-    // The ONLY reliable variant sources: modern inline-twister dimension rows and classic #variation_*
-    // swatch containers. A dimension with no real picker (a single fixed colour) has <2 swatches and is
-    // dropped — so Junior never asks "Which Colour?" about a product that has one colour. No section
-    // fallback: that was what scraped whole product sections and hallucinated garbage options.
+    // Reliable variant sources, tried in order:
+    //  1) Amazon's twister rows / #variation_* (id names the dimension).
+    //  2) GENERIC (Flipkart/Myntra/any store): a container whose HEADING says "Size"/"Color" with a tight
+    //     row of small swatch buttons under it — the label list must LOOK like sizes/colours (short tokens).
+    // A dimension with <2 real swatches is dropped (single colourway ⇒ no colour question). No loose
+    // section-scrape: that hallucinated "Which Colour? Share, EMI…" garbage before.
     const groups = []; const seen = new Set()
     for (const c of document.querySelectorAll('[id^="inline-twister-row-"], [id^="variation_"]')) {
       if (c.offsetParent === null) continue
@@ -1054,6 +1371,36 @@ export async function extractVariants(page) {
       if (!nm || seen.has(nm)) continue
       const opts = readSwatches(c)
       if (opts.length >= 2) { seen.add(nm); groups.push({ name: cap(nm), options: opts.slice(0, 24) }) }
+    }
+    if (!groups.length) {
+      // GENERIC: find a heading whose text is exactly "Size"/"Colour"/…, take the nearest following
+      // cluster of ≥2 SHORT clickable tokens (a, button, li) as its options.
+      const SIZE_TOKEN = /^(\d{1,2}(\.\d)?|[3-9]\d?\s*(uk|us|eu)|(uk|us|eu)\s*\d{1,2}(\.\d)?|xxs|xs|s|m|l|xl|xxl|3xl|4xl|onesize|free size|\d{2,3}\s*cm)$/i
+      for (const h of document.querySelectorAll('h1,h2,h3,h4,h5,div,span,p,label')) {
+        if (h.offsetParent === null) continue
+        const ht = clean(h.innerText).toLowerCase().replace(/[:*]|\bselect\b|\bchoose\b|\bavailable\b/g, '').trim()
+        const nm = (ht.match(/^(size|colou?r)s?$/) || [])[1]
+        if (!nm || seen.has(nm)) continue
+        // the options live in a nearby container: try the heading's parent and next siblings
+        for (const cont of [h.nextElementSibling, h.parentElement, h.parentElement?.nextElementSibling]) {
+          if (!cont) continue
+          const els = [...cont.querySelectorAll('a, button, li, [role=button], label')].filter(e => e.offsetParent !== null)
+          const vals = []
+          // review-aspect chips ("Comfort", "Material Quality") masquerade near a "Color" heading — never options
+          const ASPECT = /^(comfort|material quality|light ?weight|true to specs?|value for money|breathab|durab|grip|quality|design|colou?rs?)$/i
+          for (const e of els) {
+            const v = clean(e.innerText || e.getAttribute('aria-label') || '').replace(/\b(selected|select)\b/gi, '').trim()
+            if (!v || v.length > 22 || CHROME.test(v) || ASPECT.test(v)) continue
+            if (nm === 'size' && !SIZE_TOKEN.test(v)) continue                       // sizes must LOOK like sizes
+            if (/colou?r/.test(nm) && (v.split(/\s+/).length > 3 || /\d/.test(v))) continue   // colour names are short words
+            const disabled = e.getAttribute('aria-disabled') === 'true' || /disabled|out.?of.?stock|sold.?out|strike/i.test(e.className || '')
+            if (!vals.some(x => x.value.toLowerCase() === v.toLowerCase())) vals.push({ value: v.slice(0, 22), selected: /selected|active|checked/i.test(e.className || ''), disabled })
+          }
+          // Manvir: "what if the size isn't available?" — offer only IN-STOCK options.
+          const inStock = vals.filter(v => !v.disabled)
+          if (inStock.length >= 2) { seen.add(nm); groups.push({ name: cap(nm === 'color' ? 'color' : nm), options: inStock.slice(0, 24) }); break }
+        }
+      }
     }
     return groups
   })

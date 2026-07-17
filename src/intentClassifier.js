@@ -1,5 +1,7 @@
 import { MODELS } from './constants.js'
 import { OLLAMA_URL } from './constants.js'
+import { readFileSync as _readFileSync } from 'fs'
+import { homedir as _homedir } from 'os'
 export const INTENTS = {
   CHAT:      'chat',
   EMAIL:     'email',
@@ -327,8 +329,42 @@ async function t3(msg) {
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
+// People Junior knows by name (confirmed family + tracked relationships) — cached 10 min.
+let _knownPeople = { at: 0, names: [] }
+function knownPeopleNames() {
+  if (Date.now() - _knownPeople.at < 10 * 60000) return _knownPeople.names
+  const names = []
+  try {
+    const rels = JSON.parse(_readFileSync(_homedir() + '/.junior/memory/facts/relationships.json', 'utf8'))
+    for (const r of Object.values(rels)) {
+      const n = (r?.displayName || '').toLowerCase().trim()
+      if (n && n.length >= 3 && r?.confirmed_by_user) names.push(n)
+      // first word too ("asees", "harmander") — people get asked about by first name
+      const first = n.split(/\s+/)[0]
+      if (first && first.length >= 4 && r?.confirmed_by_user && !names.includes(first)) names.push(first)
+    }
+  } catch {}
+  _knownPeople = { at: Date.now(), names }
+  return names
+}
+
 export async function classifyIntent(message) {
   if (!message?.trim()) return { intent: 'chat', tier: 'T1', latencyMs: 0 }
+
+  // SELF-QUESTION OVERRIDE — before any T1 keyword matching. "what's my favourite song these
+  // days" contains song/favourite so T1 called it a MUSIC COMMAND and Junior started PLAYING
+  // a song instead of answering. A question about HIS OWN taste/habits/stats is memory, not an
+  // action — unless it carries an actual action verb (play/add/queue…), which stays a command.
+  const _m = message.trim()
+  const selfRef   = /\b(my|mera|meri|mere|do i|am i|have i|did i|i (usually|mostly|often|talk|listen|watch|sleep|wake))\b/i.test(_m)
+  const questiony = /\?|\b(what|whats|which|who|when|where|how (much|many|often|old|long)|tell me|kya|kaunsa|kaun|kihda|kinna|kithe|kadon|kiddan)\b/i.test(_m)
+  const actionVerb = /\b(play|laga|lagao|chala|chalao|baja|bajao|suna|sunao|pause|stop|skip|next|queue|add|save|rate|shuffle|repeat|resume|open|send|call|message|remind|set|volume|mute)\b/i.test(_m)
+  // A question naming someone Junior KNOWS (confirmed family / tracked person) is a memory
+  // question even without "my" — "how old is Asees?" must hit the facts, not general chat.
+  const mentionsKnownPerson = questiony && knownPeopleNames().some(n => _m.toLowerCase().includes(n))
+  if ((selfRef || mentionsKnownPerson) && questiony && !actionVerb) {
+    return { intent: 'memory', tier: 'T1', latencyMs: 0 }
+  }
 
   const r1 = t1(message)
   if (r1) return r1

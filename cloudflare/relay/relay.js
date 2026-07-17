@@ -87,7 +87,45 @@ export class Room {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === "/health") return new Response("ok");
+    // This Worker is served on the route juniordesign.uk/relay* AND the workers.dev subdomain, so a request
+    // path can arrive as "/apns" OR "/relay/apns". Normalise by stripping the optional /relay prefix.
+    const path = url.pathname.replace(/^\/relay(?=\/|$)/, "") || "/";
+    if (path === "/health") return new Response("ok");
+
+    // APNs PROXY (added 2026-07-16). The Mac's own network BLOCKS Apple's push servers (proven: every APNs
+    // endpoint ETIMEDOUT), so background notifications never left the Mac — while the phone receives other
+    // apps' pushes fine, because those are sent from CLOUD servers. This gives Junior the same path: the Mac
+    // SIGNS the push (its .p8 key never leaves the Mac) and POSTs it here; this Worker forwards it to APNs
+    // from Cloudflare's (unblocked) network. Gated by the shared RELAY_SECRET. No message content is stored.
+    if (path === "/apns" && request.method === "POST") {
+      if (env.RELAY_SECRET && request.headers.get("x-relay-secret") !== env.RELAY_SECRET)
+        return new Response("unauthorized", { status: 401 });
+      let body;
+      try { body = await request.json(); } catch { return new Response("bad json", { status: 400 }); }
+      const { token, production, topic, jwt, payload } = body || {};
+      if (!token || !jwt || !topic || !payload) return new Response("missing fields", { status: 400 });
+      const host = production ? "https://api.push.apple.com" : "https://api.sandbox.push.apple.com";
+      try {
+        const r = await fetch(`${host}/3/device/${token}`, {
+          method: "POST",
+          headers: {
+            authorization: `bearer ${jwt}`,
+            "apns-topic": topic,
+            "apns-push-type": "alert",
+            "apns-priority": "10",
+            "content-type": "application/json",
+          },
+          body: typeof payload === "string" ? payload : JSON.stringify(payload),
+        });
+        const text = await r.text();
+        let reason = "ok";
+        if (r.status !== 200) { try { reason = JSON.parse(text).reason || text; } catch { reason = text || ("status " + r.status); } }
+        return new Response(JSON.stringify({ status: r.status, reason }), { headers: { "content-type": "application/json" } });
+      } catch (e) {
+        return new Response(JSON.stringify({ status: 0, reason: "worker-fetch: " + e.message }), { status: 502, headers: { "content-type": "application/json" } });
+      }
+    }
+
     const room = url.searchParams.get("room");
     if (!room) return new Response("missing ?room", { status: 400 });
     // Signed-handshake gate (no-op until RELAY_SECRET is set — see the header note).

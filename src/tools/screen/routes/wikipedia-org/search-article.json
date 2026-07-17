@@ -1,0 +1,18 @@
+{
+  "host": "wikipedia.org",
+  "name": "search-article",
+  "goalTemplate": "Open the Wikipedia article about {topic}",
+  "startUrl": "https://en.wikipedia.org/wiki/Main_Page",
+  "steps": [
+    {
+      "action": "fill",
+      "role": "AXTextField",
+      "label": "Search Wikipedia",
+      "text": "Eiffel Tower",
+      "submit": true,
+      "url": "https://www.wikipedia.org/"
+    }
+  ],
+  "recordedAt": null,
+  "version": 1
+}

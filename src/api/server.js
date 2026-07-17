@@ -277,10 +277,15 @@ function appendChat(role, content, meta = {}) {
   // triggered from the other phone) — no refresh, no polling. SSE is a held-open TCP stream:
   // the server pushes, the client renders. sendToPhone no-ops when no client is connected.
   try { sendToPhone('chat', entry) } catch {}
-  // When Junior speaks, open a short follow-up window so the user's next reply isn't gated as
-  // "ambient" — this is what lets a back-and-forth conversation actually work.
+  // Follow-up window opens ONLY when Junior's reply invites one (a question back to the user).
+  // It used to open on EVERY reply — so "Junior, play music" → "Playing X" opened the wakeless
+  // window and the SONG'S LYRICS became the next command (Manvir's exact bug). An action
+  // confirmation is the END of the exchange: wake word required for whatever comes next.
   if (role === 'assistant' && content?.trim()) {
-    import('../voice/conversationWindow.js').then(m => m.markJuniorSpoke()).catch(() => {})
+    const invitesReply = /\?\s*$|\?\s*["')\]]*\s*$/m.test(content.trim()) || content.includes('?')
+    import('../voice/conversationWindow.js')
+      .then(m => invitesReply ? m.markJuniorSpoke() : m.closeConversation())
+      .catch(() => {})
   }
 }
 
@@ -333,6 +338,22 @@ app.post('/command', auth, async (req, res) => {
   // so NOTHING any client sends can put it back (2026-07-05, after 3 partial fixes).
   if (/^(latency report|speed report|how fast are you|response times?)\.?$/i.test(message.trim())) {
     return res.json({ reply: '', ignored: true, reason: 'diagnostic — see /hud/latency' })
+  }
+
+  // MULTI-DEVICE DEDUP — two phones in the same room both hear one spoken command, both
+  // transcribe it, both POST it here → double execution ("both phones spoke", music fired on
+  // a second device). Manvir's rule: linked devices coordinate, otherwise ONE device owns a
+  // command. Near-identical text arriving within a short window = the SAME utterance: first
+  // device wins, the rest get a silent ignore (their app speaks nothing).
+  {
+    const norm = message.trim().toLowerCase().replace(/[^\p{L}\p{N} ]/gu, '').replace(/\s+/g, ' ')
+    const now = Date.now()
+    const prev = global._lastVoiceCmd
+    if (prev && now - prev.at < 4000 && prev.norm === norm && prev.device !== sourceDevice) {
+      console.log(`[command] duplicate utterance from ${sourceDevice} (first: ${prev.device}) — dropped`)
+      return res.json({ reply: '', ignored: true, reason: 'duplicate_device_utterance' })
+    }
+    global._lastVoiceCmd = { norm, at: now, device: sourceDevice }
   }
 
   // Latency trace — every command's server time lands in latency_log.jsonl so "where do
@@ -393,6 +414,13 @@ app.post('/command', auth, async (req, res) => {
     }
     message_ = gate.transcript
 
+    // A REAL command (wake-word / ptt / verified) ANCHORS the follow-up window; a window-accepted
+    // follow-up must not — otherwise each follow-up re-anchors and the mic never closes (the
+    // "keeps hearing after executing" chain).
+    if (gate.reason !== 'conversation follow-up') {
+      try { const { markWakeAnchor } = await import('../voice/conversationWindow.js'); markWakeAnchor() } catch {}
+    }
+
     // Leading wake-word remnant: STT sometimes mangles the spoken "Junior" into the transcript
     // ("Union de Panjab Toh Sohna…") — strip junior-like lead tokens so gates see the command.
     message_ = message_.replace(/^(?:junior|juniya|juniar|junier|junia|union)[,.!? ]+(?:de |da )?/i, '')
@@ -406,7 +434,10 @@ app.post('/command', auth, async (req, res) => {
     const CMD_VERB = /\b(play|player|laga|lagao|chala|chalao|band|rok|pause|stop|next|agla|pichla|volume|search|labh|remind|yaad|message|bhej|send|email|call|open|close|set|timer|alarm|check|dass|batao|dikha|dikhao|karo|kinni|kinna|kitna|mausam|weather|battery|brief|news|order|book|note|likh|save|delete|cancel|resume|shuffle|repeat|mute|suna|sunao|baja|bajao|show|display|buy|kharid|add|select|pick|choose|chun|compare|get|find|dhundh|tell|list|want|chahida|need|help)\b/i
     // Speech DIRECTED at an assistant ("can you…", "show me…", "I want…", "please…") is never TV/
     // broadcast noise — a monologue doesn't address you. Never drop these, even without "junior".
-    const DIRECTED = /\b(can|could|would|will) (you|we)\b|\b(show|tell|give|get|find|bring|order|buy|book|send) me\b|\bi (want|need|would like|wanna)\b|\bplease\b|\bfor me\b|\bhelp me\b|\bmy \w/i
+    // Self-referential questions ("who do I talk to…", "when do I wake up…") are directed at the
+    // assistant by definition — broadcast speech doesn't ask about YOUR life. Without this the
+    // guard silently ate legit personal questions from the phone (7+ words, no command verb).
+    const DIRECTED = /\b(can|could|would|will) (you|we)\b|\b(show|tell|give|get|find|bring|order|buy|book|send) me\b|\bi (want|need|would like|wanna)\b|\bplease\b|\bfor me\b|\bhelp me\b|\bmy \w|\b(who|what|when|where|which|how|why)\b.{0,40}\b(i|my|me|am i|do i)\b/i
     const wordCount = message_.trim().split(/\s+/).length
     if (!/junior/i.test(message_) && wordCount >= 7 && !CMD_VERB.test(message_) && !DIRECTED.test(message_)) {
       console.log(`[voice-gate] broadcast-like, dropped: "${message_.slice(0, 70)}"`)
@@ -1451,8 +1482,12 @@ export function nudgeDevice(deviceId) {
 export function sendToPhone(event, payload) {
   if (sseClients.size === 0) return false
   const line = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`
-  for (const res of sseClients) { try { res.write(line) } catch {} }
-  return true
+  let delivered = 0
+  for (const res of sseClients) {
+    try { res.write(line); delivered++ }
+    catch { try { sseClients.delete(res) } catch {} }   // reap the dead socket so presence stops lying
+  }
+  return delivered > 0   // false when every client was a zombie → caller falls back to the lock-screen push
 }
 
 // ── Spoken proactivity goes to ONE device, never a chorus ────────────────────
@@ -1461,7 +1496,17 @@ export function sendToPhone(event, payload) {
 // (the X is usually offline when he's out). Clients identify via /stream?deviceId=.
 let lastActiveDevice = null
 export function noteDeviceActivity(deviceId) {
-  if (deviceId && deviceId !== 'unknown') lastActiveDevice = deviceId
+  if (deviceId && deviceId !== 'unknown') {
+    lastActiveDevice = deviceId
+    // Persist (throttled) so OTHER processes — the events/scheduler proactive push sender —
+    // can target the device he's actually using instead of broadcasting to every phone.
+    if (noteDeviceActivity._last !== deviceId || Date.now() - (noteDeviceActivity._at || 0) > 60000) {
+      noteDeviceActivity._last = deviceId
+      noteDeviceActivity._at = Date.now()
+      fs.writeFile(path.join(JUNIOR_HOME, 'last_active_device.json'),
+        JSON.stringify({ deviceId, at: new Date().toISOString() })).catch(() => {})
+    }
+  }
 }
 export function speakOnBestDevice(text) {
   if (sseClients.size === 0 || !text) return false
@@ -1584,6 +1629,108 @@ app.get('/stream', auth, async (req, res) => {
 })
 
 // ── Proactive feed ────────────────────────────────────────────────────────────
+// ── Live task card — what Junior is doing RIGHT NOW, with inline Approve/Deny ─
+app.get('/livetask/current', auth, async (req, res) => {
+  try {
+    const { currentTask } = await import('../agent/liveTask.js')
+    res.json({ task: currentTask() })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.post('/livetask/respond', auth, async (req, res) => {
+  try {
+    const verdict = String(req.body?.verdict) === 'deny' ? 'deny' : 'approve'
+    // One decision, both ledgers: the card itself AND the approval gate engines poll on.
+    const lt = await import('../agent/liveTask.js')
+    const t = lt.currentTask()
+    if (t?.approval && !t.approval.verdict) lt.resolveApproval(t.id, verdict)
+    const { resolveApproval: gateResolve } = await import('../tools/screen/approvalGate.js')
+    const r = gateResolve({ decision: verdict })
+    res.json({ ok: true, verdict, gate: r.ok })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Face labeling — name the Photos face clusters from the app ────────────────
+// GET /faces/review → clusters awaiting names (+ sample refs). GET .../sample → the image.
+// POST /faces/label { cluster, personKey } → enroll every sample as that person.
+app.get('/faces/review', auth, async (req, res) => {
+  try {
+    const base = path.join(JUNIOR_HOME, 'faces', 'review')
+    const dirs = (await fs.readdir(base).catch(() => []))
+      .filter(d => d.startsWith('cluster_'))
+    const clusters = []
+    for (const d of dirs) {
+      const files = (await fs.readdir(path.join(base, d)).catch(() => []))
+        .filter(f => /\.(jpe?g|png|heic)$/i.test(f))
+      if (files.length) clusters.push({ cluster: d, samples: files })
+    }
+    res.json({ clusters })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+app.get('/faces/review/:cluster/:sample', auth, async (req, res) => {
+  try {
+    const cluster = path.basename(req.params.cluster)   // basename() = no traversal
+    const sample = path.basename(req.params.sample)
+    const p = path.join(JUNIOR_HOME, 'faces', 'review', cluster, sample)
+    // read directly — express sendFile() denies paths crossing dot-directories (~/.junior)
+    const buf = await fs.readFile(p)
+    res.type(path.extname(sample).slice(1) || 'jpeg').send(buf)
+  } catch (e) { res.status(404).json({ error: e.message }) }
+})
+
+// Direct enrollment from the phone's photo picker — the user picks photos of a person in the
+// app (Apple exposes no People-album API, so hand-picking is THE reliable path).
+app.post('/faces/upload', auth, async (req, res) => {
+  try {
+    const personKey = String(req.body?.personKey || '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
+    const b64 = String(req.body?.imageBase64 || '')
+    if (!personKey || !b64) return res.status(400).json({ error: 'personKey and imageBase64 required' })
+    const dir = path.join(JUNIOR_HOME, 'faces', 'uploads', personKey)
+    await fs.mkdir(dir, { recursive: true })
+    const p = path.join(dir, `pick_${Date.now()}.jpg`)
+    await fs.writeFile(p, Buffer.from(b64, 'base64'))
+    const { enrollFace } = await import('../family/faceID.js')
+    const r = enrollFace(personKey, p)
+    console.log(`[faces] phone-pick enrolled ${personKey} (samples now ${r.samples})`)
+    res.json({ ok: true, samples: r.samples })
+  } catch (e) {
+    // no face in the picked photo etc. — tell the app honestly
+    res.status(422).json({ error: String(e.message).split('\n')[0] })
+  }
+})
+
+app.post('/faces/label', auth, async (req, res) => {
+  try {
+    const cluster = path.basename(String(req.body?.cluster || ''))
+    const personKey = String(req.body?.personKey || '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
+    if (!cluster || !personKey) return res.status(400).json({ error: 'cluster and personKey required' })
+    const dir = path.join(JUNIOR_HOME, 'faces', 'review', cluster)
+    const files = (await fs.readdir(dir).catch(() => [])).filter(f => /\.(jpe?g|png|heic)$/i.test(f))
+    if (!files.length) return res.status(404).json({ error: 'cluster empty' })
+    const { enrollFace } = await import('../family/faceID.js')
+    let enrolled = 0
+    for (const f of files) {
+      try { enrollFace(personKey, path.join(dir, f)); enrolled++ } catch {}
+    }
+    // labeled → move the cluster out of review so it doesn't get asked again
+    const doneDir = path.join(JUNIOR_HOME, 'faces', 'labeled', `${personKey}_${cluster}`)
+    await fs.mkdir(path.dirname(doneDir), { recursive: true })
+    await fs.rename(dir, doneDir).catch(() => {})
+    console.log(`[faces] labeled ${cluster} as ${personKey} — ${enrolled}/${files.length} enrolled`)
+    res.json({ ok: true, enrolled, of: files.length })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Butler page — the "knows the house" dashboard. Cards computed fresh per request; the app
+// renders whatever arrives, so new cards ship without an app build.
+app.get('/butler', auth, async (req, res) => {
+  try {
+    const { buildButlerCards } = await import('./butlerCards.js')
+    res.json({ cards: await buildButlerCards(), at: new Date().toISOString() })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 app.get('/feed', auth, async (req, res) => {
   try {
     const chatFile      = FILES.MOBILE_CHAT
@@ -1602,14 +1749,68 @@ app.get('/feed', auth, async (req, res) => {
       .map(m => {
         const content  = m.content || ''
         const lower    = content.toLowerCase()
-        const cat      = (m.category || m.topic || '').toLowerCase()
-        const domain   = /email|mail|inbox|reply|draft/.test(lower) || cat === 'email'      ? 'EMAIL'
-          : /health|heart|hrv|sleep|step|calori|workout|bpm/.test(lower) || cat === 'health' ? 'HEALTH'
-          : /meeting|standup|schedule|calendar|event/.test(lower) || cat === 'calendar'      ? 'CALENDAR'
-          : /music|song|track|playlist|artist/.test(lower) || cat === 'music'                ? 'MUSIC'
-          : /focus|deep work|distract|productiv/.test(lower) || cat === 'focus'              ? 'FOCUS'
+        const cat      = (m.category || m.topic || '').toLowerCase().trim()
+        // TAG — 4th rewrite, and the reason the first three failed: coarse REGEXES over rich topics
+        // ("system health" matched /health/ → tagged as body-HEALTH; "market momentum" matched
+        // /market/ → NEWS; morning_brief had no mapping so its CONTENT sniffed as NEWS). Junior's
+        // producers use a FINITE topic vocabulary — so map it exactly, topic-first, never guess
+        // when the producer already told us. Sniffing exists only for genuinely unlabelled items.
+        const TOPIC_DOMAIN = {
+          'morning_brief': 'BRIEF', 'world brief': 'BRIEF', 'morning briefing': 'BRIEF', 'evening_recap': 'BRIEF',
+          'system health': 'SYSTEM', 'self-heal': 'SYSTEM', 'junior api error': 'SYSTEM', 'auto-explore': 'SYSTEM', 'battery': 'SYSTEM',
+          'health': 'HEALTH', 'health/recovery': 'HEALTH', 'recovery strategy': 'HEALTH', 'focus/recovery': 'HEALTH', 'hydration': 'HEALTH', 'workout': 'HEALTH',
+          'social': 'SOCIAL', 'social connection': 'SOCIAL', 'social contact': 'SOCIAL', 'social check-in': 'SOCIAL',
+          // NOTE: reasoner-invented topics like "Unreplied Messages" are NOT in this table —
+          // exact entries outrank the vitals-in-content check, and an HRV nudge mislabelled
+          // "Unreplied Messages" must land in HEALTH. Keyword fallback still catches pure
+          // social items.
+          'owed reply': 'SOCIAL', 'commitment': 'SOCIAL', 'commitment check': 'SOCIAL', 'family': 'FAMILY',
+          'focus': 'FOCUS', 'deep_work': 'FOCUS', 'deep work': 'FOCUS', 'focus boost': 'FOCUS',
+          'market momentum': 'MONEY', 'money': 'MONEY', 'spend': 'MONEY', 'subscription': 'MONEY',
+          'career opportunity': 'CAREER', 'job opportunities': 'CAREER', 'job market': 'CAREER',
+          'web task': 'TASK', 'action': 'TASK', 'order': 'TASK', 'task price-watch': 'TASK', 'approval': 'TASK',
+          'email': 'EMAIL', 'email notification': 'EMAIL',
+          'music': 'MUSIC', 'weather': 'WEATHER', 'news': 'NEWS',
+        }
+        // 1) exact producer topic  2) topic keywords (reasoner invents free-text topics like
+        // "Recovery/Physical Check")  3) content sniff, HEALTH ranked above EMAIL (an HRV nudge
+        // that mentions replies is a health item, not mail — the exact mis-tag Manvir hit).
+        const byTable = TOPIC_DOMAIN[cat] ?? null
+        const byTopicWords = !cat ? null
+          : /recovery|hrv|sleep|hydrat|workout|physical|wellness/.test(cat) ? 'HEALTH'
+          : /repl(y|ied)|social|contact|friend|family|relation/.test(cat)   ? 'SOCIAL'
+          : /brief|recap|digest/.test(cat)                                  ? 'BRIEF'
+          : /system|heal|pipeline|repair|error/.test(cat)                   ? 'SYSTEM'
+          : /market|invest|trading|nifty|portfolio|price|spend|money/.test(cat) ? 'MONEY'
+          : /job|career|intern|placement/.test(cat)                         ? 'CAREER'
+          : /news|world|geopolit|politic|conflict/.test(cat)                ? 'NEWS'
+          : /focus|productiv/.test(cat)                                     ? 'FOCUS'
+          : /calendar|schedule|meeting/.test(cat)                           ? 'CALENDAR'
+          : /task|web|order|approval/.test(cat)                             ? 'TASK'
+          : /mail/.test(cat)                                                ? 'EMAIL'
+          : /music|song/.test(cat)                                          ? 'MUSIC'
+          : /weather|temperature|rain/.test(cat)                            ? 'WEATHER'
+          : null
+        const bySniff =
+            /\b(heart rate|hrv|sleep|steps|bpm|calorie|workout|resting|hydrat)\b/.test(lower)            ? 'HEALTH'
+          : /\b(draft|your inbox|unread email)\b/.test(lower)                                            ? 'EMAIL'
+          : /\b(meeting|stand-?up|on your calendar|your \d{1,2}(?::\d\d)?\s?(am|pm)|agenda)\b/.test(lower)? 'CALENDAR'
+          : /\b(reuters|bbc|breaking|announced|election|ceasefire|launched|reportedly|according to|billion|minister|court)\b/.test(lower) ? 'NEWS'
+          : /\b(now playing|playlist|album)\b/.test(lower)                                               ? 'MUSIC'
+          : /\b(deep work|distracted|focus block)\b/.test(lower)                                         ? 'FOCUS'
           : 'GENERAL'
-        const icon = { EMAIL: 'envelope', HEALTH: 'heart', CALENDAR: 'calendar', MUSIC: 'music.note', FOCUS: 'brain.head.profile', GENERAL: 'bolt' }[domain]
+        // Body vitals in the CONTENT outrank a fuzzy topic-keyword guess (the reasoner titled an
+        // HRV nudge "Unreplied Messages" — it's a health item that mentions replies, not social).
+        // An exact producer topic still always wins.
+        const vitalsInContent = /\b(hrv|heart rate|bpm|resting hr|sleep (was|is|hours)|blood pressure|spo2)\b/.test(lower)
+        const domain = byTable || (vitalsInContent ? 'HEALTH' : null) || byTopicWords || bySniff
+        // icon + domain drive the phone's per-tag buttons (JuniorDesignV2 feedActions(for domain:)).
+        const icon = {
+          EMAIL: 'envelope', HEALTH: 'heart', CALENDAR: 'calendar', MUSIC: 'music.note', NEWS: 'newspaper',
+          FOCUS: 'brain.head.profile', BRIEF: 'sun.max', SYSTEM: 'wrench.and.screwdriver', SOCIAL: 'person.2',
+          FAMILY: 'house', MONEY: 'indianrupeesign.circle', CAREER: 'briefcase', TASK: 'checklist',
+          WEATHER: 'cloud.sun', GENERAL: 'bolt',
+        }[domain]
         const parts = content.split(/(?<=[.!?])\s+/)
         const title = (parts[0] || content.slice(0, 100)).replace(/[.!?]+$/, '')
         const body  = parts.slice(1).join(' ').trim()
@@ -1779,7 +1980,7 @@ app.post('/device/presence', auth, async (req, res) => {
   try {
     const b = req.body || {}
     const { reportPresence } = await import('../observer/devicePresence.js')
-    reportPresence(b.deviceId || b.sourceDevice, { locked: b.locked, foregroundApp: b.foregroundApp, lastInteractionMs: b.lastInteractionMs })
+    reportPresence(b.deviceId || b.sourceDevice, { locked: b.locked, foregroundApp: b.foregroundApp, lastInteractionMs: b.lastInteractionMs, onCall: b.onCall })
     res.json({ ok: true })
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
@@ -2195,8 +2396,10 @@ app.get('/memory-browser', auth, async (req, res) => {
       }
       const topSongs = (prof.topSongs || []).slice(0, 8)
       if (topSongs.length) music.most_played_songs = {
-        value: topSongs.map(s => `${s.title} — ${s.artist} (${s.plays}×)`).join(' · '),
-        source: 'observed listening',
+        // topSongs is recency-ranked now; surface lastPlayed so "favourite" reads as CURRENT
+        // taste ("Coffee, last played yesterday") instead of a months-dead binge.
+        value: topSongs.map(s => `${s.title} — ${s.artist} (${s.plays}×${s.lastPlayed ? `, last ${s.lastPlayed}` : ''})`).join(' · '),
+        source: 'observed listening (recency-weighted)',
       }
       const sig = prof.moodSignals || {}
       const domMood = obj => Object.entries(obj || {}).filter(([k]) => k !== '_untagged')
@@ -3140,6 +3343,14 @@ app.post('/iphone/sensor', auth, async (req, res) => {
       battery: battery ?? null, sampledAt: sampledAt ?? now, ts: now }
     await fs.appendFile(path.join(JUNIOR_HOME, 'mobile_events.jsonl'), JSON.stringify(entry) + '\n')
 
+    // Feed place-learning — this live stream is the ONLY GPS source now (legacy shortcut
+    // pings are dead), and without this call known_places/location routine never learn.
+    if (location) {
+      import('../observer/mobileEvents.js')
+        .then(m => m.ingestSensorLocation(entry))
+        .catch(() => {})
+    }
+
     console.log(`[api] POST /iphone/sensor [${deviceId}] — HR:${health?.heartRate ?? '?'} steps:${health?.steps ?? '?'} loc:${location?.area ?? '?'}${heartbeat ? ' heartbeat' : ''}`)
     res.json({ ok: true })
   } catch (e) { res.status(500).json({ error: e.message }) }
@@ -3528,7 +3739,13 @@ app.get('/voice/training-prompts', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
-app.get('/health', (req, res) => res.json({ status: 'ok', ts: new Date().toISOString() }))
+// health carries the Mac's hardware address so the phone can Wake-on-LAN it later
+// (phone stores it while the Mac is awake; uses it when the Mac goes dark).
+let _macAddr = null
+import('child_process').then(cp => {
+  try { _macAddr = cp.execSync("ifconfig en0 | awk '/ether/{print $2}'", { encoding: 'utf8' }).trim() || null } catch {}
+}).catch(() => {})
+app.get('/health', (req, res) => res.json({ status: 'ok', ts: new Date().toISOString(), macAddress: _macAddr }))
 
 // ── Upload / request error handler ──────────────────────────────────────────────
 // Multipart uploads (voice PTT, image/file attachments) ride a flaky phone↔cloudflared

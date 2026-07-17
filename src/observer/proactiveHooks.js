@@ -85,40 +85,11 @@ export async function onSystemStateUpdate(prev, curr) {
   if (!curr) return
   const state = readState()
 
-  // ── Mac battery threshold crossings ──────────────────────────────────────
-  const pct      = curr.batteryLevel != null ? Math.round(curr.batteryLevel * 100) : null
-  const charging = curr.charging
-
-  if (pct != null && !charging) {
-    // Cooldown is persisted BEFORE delivering: deliver() used to kill this whole process
-    // (server.js import → security-gate exit(1)) before markFired ever ran, so every pm2
-    // restart re-fired the same alert — 82 "battery at 18%" messages. Marking first means a
-    // crash mid-delivery costs one missed alert, never a spam loop.
-    // Crossed below 10% → critical
-    if (pct <= 10 && (prev?.batteryLevel == null || Math.round(prev.batteryLevel * 100) > 10) && canFire(state, 'mac_critical')) {
-      markFired(state, 'mac_critical')
-      writeState(state)
-      const raw = execSync('pmset -g batt', { encoding: 'utf8', timeout: 2000 })
-      const timeLeft = raw.match(/(\d+:\d+) remaining/)
-      const note = timeLeft ? ` (${timeLeft[1]} left)` : ''
-      await deliver(`Mac battery critical: ${pct}%${note}. Plug in now.`, { topic: 'battery', title: 'Battery' })
-    }
-    // Crossed below 25% → low (check calendar context)
-    else if (pct <= 25 && (prev?.batteryLevel == null || Math.round(prev.batteryLevel * 100) > 25) && canFire(state, 'mac_low')) {
-      markFired(state, 'mac_low')
-      writeState(state)
-      const events = getUpcomingEvents(2)
-      if (events.length) {
-        const ev = events[0]
-        await deliver(
-          `Mac at ${pct}% and you have "${ev.title}" in ${ev.minsAway} min. Charge or grab your power bank.`,
-          { topic: 'battery', title: 'Battery' }
-        )
-      } else {
-        await deliver(`Mac battery at ${pct}%. Consider plugging in.`, { topic: 'battery', title: 'Battery' })
-      }
-    }
-  }
+  // ── Mac battery ───────────────────────────────────────────────────────────
+  // REMOVED: batteryWatcher.js is the ONE owner of battery alerts (richer: BT devices, event
+  // context, once-per-discharge arming). Two systems both alerting here is how "consider
+  // plugging in" reached ~100 sends — the same message from two writers, each within its own
+  // cooldown. Never re-add battery messaging here.
 
   // ── WiFi dropped → try to reconnect automatically ────────────────────────
   const hadWifi  = prev?.wifiNetwork

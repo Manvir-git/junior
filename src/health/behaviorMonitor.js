@@ -145,6 +145,10 @@ const SIG_LINE = /(Error|Exception|ECONN|ETIMEDOUT|ENOENT|EPIPE|Unhandled|Cannot
 // endlessly whenever the network blips — real to see, pointless to escalate (a code fix can't
 // stop a network blip, and each escalation burns Claude budget). Detect → warn, never critical.
 const NOISY_LOGS = new Set(['junior-tunnel-error.log', 'junior-ollama-error.log'])
+// BENIGN lines — not even worth counting. "context canceled" / proxy-drop is a CLIENT hanging
+// up mid-request (phone backgrounded, network switch): routine with mobile clients, not a fault.
+// These were the "same error every day" alerts Manvir kept receiving — noise, never actionable.
+const BENIGN_RE = /context canceled|Failed to proxy HTTP|broken pipe|connection reset by peer|client disconnected|ECONNRESET.*(sse|stream)|websocket: close/i
 function signatureOf(line) {
   return line.replace(/\/[^\s:]+/g, '<path>').replace(/0x[0-9a-f]+/gi, '<hex>').replace(/\d+/g, '<n>')
     .replace(/\s+/g, ' ').trim().slice(0, 160)
@@ -179,15 +183,23 @@ function checkErrorBursts(state) {
     const counts = {}
     for (const line of chunk.split('\n')) {
       if (!SIG_LINE.test(line) || /DeprecationWarning|ExperimentalWarning/.test(line)) continue
+      if (BENIGN_RE.test(line)) continue
       const sig = signatureOf(line)
       counts[sig] = (counts[sig] || 0) + 1
     }
-    for (const [sig, n] of Object.entries(counts)) {
-      if (n < 5 || !meaningfulSig(sig)) continue
-      issues.push({ key: `error-burst:${f}:${sig.slice(0, 40)}`,
+    // ONE issue per file per run, keyed per FILE — the tunnel logs several near-identical
+    // signature VARIANTS, and per-signature keys minted a fresh alert for each (4 alerts in one
+    // run, again the next day). Variants are detail, not separate problems.
+    const bursts = Object.entries(counts)
+      .filter(([sig, n]) => n >= 5 && meaningfulSig(sig))
+      .sort((a, b) => b[1] - a[1])
+    if (bursts.length) {
+      const [topSig, topN] = bursts[0]
+      const total = bursts.reduce((s, [, n]) => s + n, 0)
+      issues.push({ key: `error-burst:${f}`,
         severity: NOISY_LOGS.has(f) ? 'warn' : 'critical',
-        summary: `${f.replace('-error.log', '')} logged the same error ${n}× since last check: ${sig.slice(0, 90)}`,
-        detail: `Process: ${f.replace('-error.log', '')}\nSignature (${n}×): ${sig}\nLog: ${p}` })
+        summary: `${f.replace('-error.log', '')} logged repeating errors (${total}× across ${bursts.length} signature${bursts.length > 1 ? 's' : ''}) since last check: ${topSig.slice(0, 90)}`,
+        detail: `Process: ${f.replace('-error.log', '')}\nTop signature (${topN}×): ${topSig}\nAll signatures:\n${bursts.map(([s, n]) => `  ${n}× ${s.slice(0, 120)}`).join('\n')}\nLog: ${p}` })
     }
   }
   return issues

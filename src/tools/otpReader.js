@@ -57,7 +57,7 @@ function appleTimeCutoff(maxAgeSec) {
 // Modern macOS (Ventura+) stores the message body in `attributedBody` (an NSAttributedString
 // typedstream blob) and leaves `text` NULL — so reading `text` alone finds NOTHING. Decode the
 // blob: the plain text follows the "NSString" class marker, after a '+' and a length byte.
-function textFromAttributedBody(hex) {
+export function textFromAttributedBody(hex) {
   if (!hex) return ''
   try {
     const buf = Buffer.from(hex, 'hex')
@@ -79,20 +79,20 @@ function textFromAttributedBody(hex) {
 function otpFromMessages(maxAgeSec, hint) {
   try {
     const cutoff = appleTimeCutoff(maxAgeSec)
-    // Pull text AND the attributedBody blob (received messages only). Read WAL too (mode=ro URI).
-    const sql = `SELECT COALESCE(text,''), COALESCE(hex(attributedBody),'') FROM message WHERE date > ${cutoff} AND is_from_me=0 ORDER BY date DESC LIMIT 30`
+    // Pull text AND the attributedBody blob (received messages only), WITH the arrival time (unix seconds) so
+    // the caller can tell a FRESH code (just arrived for THIS request) from a stale one still in the window.
+    const sql = `SELECT COALESCE(text,''), COALESCE(hex(attributedBody),''), CAST(date/1000000000 + 978307200 AS INTEGER) FROM message WHERE date > ${cutoff} AND is_from_me=0 ORDER BY date DESC LIMIT 30`
     const raw = execFileSync('sqlite3', ['-readonly', '-separator', '\x1f', IMESSAGE_DB, sql], { encoding: 'utf8', timeout: 6000 })
-    const bodies = raw.split('\n').filter(Boolean).map(line => {
-      const sep = line.indexOf('\x1f')
-      const text = sep >= 0 ? line.slice(0, sep) : line
-      const hexBody = sep >= 0 ? line.slice(sep + 1) : ''
-      return (text && text.trim()) ? text : textFromAttributedBody(hexBody)
-    }).filter(Boolean)
-    // hinted messages first, then any
-    const ranked = hint ? [...bodies].sort((a, b) => (b.toLowerCase().includes(hint) ? 1 : 0) - (a.toLowerCase().includes(hint) ? 1 : 0)) : bodies
-    for (const body of ranked) {
-      const hit = extractCode(body, hint)
-      if (hit) return { code: hit.code, source: 'sms', text: hit.text }
+    const rows = raw.split('\n').filter(Boolean).map(line => {
+      const parts = line.split('\x1f')
+      const text = (parts[0] && parts[0].trim()) ? parts[0] : textFromAttributedBody(parts[1] || '')
+      return { text, ts: parseInt(parts[2] || '0', 10) }
+    }).filter(r => r.text)
+    // hinted messages first (stable → keeps newest-first within the hinted set)
+    const ranked = hint ? [...rows].sort((a, b) => (b.text.toLowerCase().includes(hint) ? 1 : 0) - (a.text.toLowerCase().includes(hint) ? 1 : 0)) : rows
+    for (const r of ranked) {
+      const hit = extractCode(r.text, hint)
+      if (hit) return { code: hit.code, source: 'sms', text: hit.text, ts: r.ts }
     }
   } catch (e) { /* Full Disk Access or locked — fall through to Gmail */ }
   return null
@@ -103,6 +103,7 @@ function otpFromMessages(maxAgeSec, hint) {
 // subject-only reads found nothing (the "Junior isn't reading my GitHub email" bug, 2026-07-05).
 // Now: search recent code-mail → read Gmail's `snippet` (holds the first ~100 chars, usually the
 // code) → and if still nothing, fetch the FULL body of the top hits.
+const mailTs = m => { const d = (m && (m.internalDate || m.date || m.timestamp)); if (!d) return 0; const n = typeof d === 'number' ? d : Date.parse(d); return Number.isFinite(n) ? Math.floor(n > 1e12 ? n / 1000 : n) : 0 }
 async function otpFromGmail(maxAgeSec, hint) {
   try {
     const email = await import('./email.js').catch(() => ({}))
@@ -114,7 +115,7 @@ async function otpFromGmail(maxAgeSec, hint) {
     // 1) subject + snippet first (instant — snippet usually already contains the code)
     for (const mail of mails) {
       const hit = extractCode(`${mail.subject || ''} ${mail.snippet || ''}`, hint)
-      if (hit) return { code: hit.code, source: 'gmail', text: (mail.subject || mail.snippet || '').slice(0, 120) }
+      if (hit) return { code: hit.code, source: 'gmail', text: (mail.subject || mail.snippet || '').slice(0, 120), ts: mailTs(mail) }
     }
     // 2) fetch the FULL body of the top few — GitHub/Overleaf/Uber put the code in the BODY, not the
     // subject. Strip HTML first (raw email body is markup) so the matcher reads the visible text, not
@@ -124,7 +125,7 @@ async function otpFromGmail(maxAgeSec, hint) {
         try {
           const full = await email.fetchEmail({ messageId: mail.id })
           const hit = extractCode(`${full.subject || ''} ${htmlToText(full.body || full.snippet || '')}`, hint)
-          if (hit) return { code: hit.code, source: 'gmail', text: (full.subject || '').slice(0, 120) }
+          if (hit) return { code: hit.code, source: 'gmail', text: (full.subject || '').slice(0, 120), ts: mailTs(full) || mailTs(mail) }
         } catch { /* next */ }
       }
     }
@@ -143,7 +144,7 @@ async function otpFromWhatsapp(maxAgeSec, hint) {
     clearTimeout(t)
     if (!r?.ok) return null
     const j = await r.json().catch(() => ({}))
-    if (j?.code) return { code: String(j.code), source: 'whatsapp', text: j.text || '' }
+    if (j?.code) return { code: String(j.code), source: 'whatsapp', text: j.text || '', ts: j.ts ? Math.floor(j.ts > 1e12 ? j.ts / 1000 : j.ts) : 0 }
   } catch { /* WhatsApp process down or not connected — fall through */ }
   return null
 }
@@ -151,16 +152,17 @@ async function otpFromWhatsapp(maxAgeSec, hint) {
 // Poll for a fresh OTP across ALL of Junior's senses — SMS/iMessage, Gmail, AND WhatsApp — retrying
 // for up to `waitSec` (codes take a few seconds to arrive). hint (e.g. "uber") biases toward the
 // right message. Whichever channel the code lands on, the login completes.
-export async function waitForOTP({ waitSec = 40, maxAgeSec = 180, hint = '' } = {}) {
+export async function waitForOTP({ waitSec = 40, maxAgeSec = 180, hint = '', notBeforeTs = 0 } = {}) {
   const h = String(hint || '').toLowerCase().split(/\s+/)[0] || ''
+  // When anchored (notBeforeTs set), ONLY accept a code that ARRIVED at/after the request — this is what stops
+  // Junior grabbing a stale code already sitting in the inbox, entering it, failing, and bailing right before
+  // the real one lands. A source with no timestamp is treated as NOT fresh while anchored (so a fresh SMS wins).
+  const fresh = r => r && r.code && (!notBeforeTs || (r.ts && r.ts >= notBeforeTs))
   const deadline = Date.now() + waitSec * 1000
   while (Date.now() < deadline) {
-    const sms = otpFromMessages(maxAgeSec, h)
-    if (sms) return sms
-    const wa = await otpFromWhatsapp(maxAgeSec, h)
-    if (wa) return wa
-    const mail = await otpFromGmail(maxAgeSec, h)
-    if (mail) return mail
+    const sms = otpFromMessages(maxAgeSec, h); if (fresh(sms)) return sms
+    const wa = await otpFromWhatsapp(maxAgeSec, h); if (fresh(wa)) return wa
+    const mail = await otpFromGmail(maxAgeSec, h); if (fresh(mail)) return mail
     await new Promise(r => setTimeout(r, 3000))
   }
   return null

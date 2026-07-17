@@ -659,6 +659,39 @@ app.post('/api/chat/send', async (req, res) => {
 
 // ── GET /api/feed — recent proactive messages + life facts (last 24h) ────────
 
+// Map any category (internal snake_case OR a raw topic) to a clean display bucket, deriving from the
+// text when the category is missing/generic — so a card's bucket ALWAYS matches what it actually says.
+// This is the fix for "feed cards show the wrong category": stale topics + internal keys + placeholder
+// text all collapse to one honest, text-consistent vocabulary.
+const FEED_BUCKETS = ['health', 'work', 'shopping', 'travel', 'finance', 'social', 'food', 'learning', 'general']
+function feedBucketFromText(text = '') {
+  const t = String(text).toLowerCase()
+  if (/\b(sleep|steps?|heart|hydrat|water|break|rest|workout|exercise|walk|run|calorie|health|stress|breathe|posture|desk ?hours?|screen ?time|fatigue)\b/.test(t)) return 'health'
+  if (/\b(focus|deep work|meeting|deadline|task|assignment|coding|work|productiv|standup|deploy|bug|ship)\b/.test(t)) return 'work'
+  if (/\b(buy|order|cart|price|deal|discount|sale|purchase|amazon|flipkart|shop|delivery)\b/.test(t)) return 'shopping'
+  if (/\b(trip|travel|flight|hotel|book|visit|uber|ride|drive|route|directions)\b/.test(t)) return 'travel'
+  if (/\b(pay|bill|money|rupees?|₹|budget|spend|invest|stock|trade|emi|subscription|renew)\b/.test(t)) return 'finance'
+  if (/\b(message|call|whatsapp|reply|reach out|birthday|anniversary|friend|meet|catch up)\b/.test(t)) return 'social'
+  if (/\b(food|eat|lunch|dinner|breakfast|hungry|meal|coffee|snack|order in)\b/.test(t)) return 'food'
+  if (/\b(learn|study|read|course|research|explain|understand|revise|exam)\b/.test(t)) return 'learning'
+  return 'general'
+}
+const CAT_MAP = {
+  social_commitment: 'social', message: 'social', messages: 'social', people: 'social',
+  purchase_interest: 'shopping', purchase: 'shopping', price_watch: 'shopping', order: 'shopping',
+  trip_plan: 'travel', trip: 'travel', ride: 'travel',
+  workout: 'health', fitness: 'health', hydration: 'health', sleep: 'health',
+  focus: 'work', productivity: 'work', deadline: 'work', task: 'work',
+  money: 'finance', bill: 'finance', stock: 'finance', trade: 'finance', tradebot: 'finance',
+  meal: 'food',
+}
+function feedBucket(rawCat, text) {
+  const c = String(rawCat || '').toLowerCase()
+  if (CAT_MAP[c]) return CAT_MAP[c]
+  if (FEED_BUCKETS.includes(c)) return c
+  return feedBucketFromText(text)   // unknown/internal/generic → classify from the actual words
+}
+
 app.get('/api/feed', (req, res) => {
   const items = []
   const cutoff = Date.now() - 24 * 3600000
@@ -670,26 +703,28 @@ app.get('/api/feed', (req, res) => {
       try {
         const e = JSON.parse(l)
         if (new Date(e.ts).getTime() < cutoff) continue
-        items.push({ type: 'life_fact', category: e.category, text: e.text, ts: e.ts })
+        items.push({ type: 'life_fact', category: e.category, bucket: feedBucket(e.category, e.text), text: e.text, ts: e.ts })
       } catch {}
     }
   } catch {}
 
-  // Proactive messages from recommendations_fired.json
+  // Proactive messages from recommendations_fired.json — show the REAL message, not "X check fired".
   try {
     const fired = readJSON(path.join(JUNIOR_DIR, 'recommendations_fired.json'), {})
     for (const [cat, v] of Object.entries(fired)) {
       if (!v.lastFired || new Date(v.lastFired).getTime() < cutoff) continue
-      items.push({ type: 'recommendation', category: cat, text: cat + ' check fired', ts: v.lastFired })
+      const text = v.lastMessage || `${cat} reminder`   // was the placeholder "cat + ' check fired'"
+      items.push({ type: 'recommendation', category: cat, bucket: feedBucket(cat, text), text, ts: v.lastFired })
     }
   } catch {}
 
-  // Recent proactive message from junior state
+  // Recent proactive message from junior state — bucket derived from the MESSAGE (lastTopic can be stale).
   try {
     const state = readJSON(path.join(JUNIOR_DIR, 'current_state.json'), {})
     if (state.junior?.lastMessage && state.junior?.lastSpokenAt) {
       if (new Date(state.junior.lastSpokenAt).getTime() > cutoff) {
-        items.push({ type: 'proactive', category: state.junior.lastTopic ?? 'general', text: state.junior.lastMessage, ts: state.junior.lastSpokenAt })
+        const text = state.junior.lastMessage
+        items.push({ type: 'proactive', category: state.junior.lastTopic ?? 'general', bucket: feedBucketFromText(text), text, ts: state.junior.lastSpokenAt })
       }
     }
   } catch {}
@@ -783,6 +818,11 @@ app.get('/', (req, res) => {
 // ── Start ─────────────────────────────────────────────────────────────────────
 
 const PORT = process.env.PORT || 3848
-app.listen(PORT, () => {
-  console.log(`[dashboard] running on http://localhost:${PORT}`)
+// Bind LOOPBACK only by default — the dashboard has no auth and exposes real orders/memory/permissions,
+// so listening on all interfaces let any device on the WiFi drive it. deliver()/notifyApp hit it over
+// localhost, so this doesn't change local behaviour. Intentional LAN exposure must be opted into
+// explicitly (DASHBOARD_HOST=0.0.0.0) AND fronted by auth/a tunnel — never the silent default.
+const HOST = process.env.DASHBOARD_HOST || '127.0.0.1'
+app.listen(PORT, HOST, () => {
+  console.log(`[dashboard] running on http://${HOST}:${PORT}${HOST === '127.0.0.1' ? ' (loopback only)' : ''}`)
 })

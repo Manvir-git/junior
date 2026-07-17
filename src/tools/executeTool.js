@@ -73,6 +73,20 @@ async function executeTool(toolCall, userId) {
     try { args = JSON.parse(args) } catch { args = {} }
   }
 
+  // GUEST MODE: the prompt already hides the owner's data, but tools can re-fetch it —
+  // loadContext leaked family names to a guest during testing. Allowlist, not blocklist:
+  // in a guest session only clearly-generic tools run; everything else is the owner's.
+  try {
+    const { getControl } = await import('../config/controls.js')
+    if (getControl('privacy.guestMode')) {
+      const GUEST_SAFE = new Set(['webSearch', 'getWeather', 'getForecast', 'deepResearch'])
+      if (!GUEST_SAFE.has(name)) {
+        console.warn(`[privacy] guest mode blocked tool "${name}"`)
+        return "That information belongs to the owner and is private. I can help with general questions, web searches, and the weather."
+      }
+    }
+  } catch {}
+
   // Firewall: an untrusted-source turn cannot invoke a dangerous tool. Refused BEFORE any
   // dispatch/MCP routing so it also covers MCP tools that could shell out.
   if (isUntrustedSource(userId) && (DANGEROUS_TOOLS.has(name) || (typeof name === 'string' && name.startsWith('mcp__')))) {
@@ -371,6 +385,15 @@ async function dispatchTool(name, args, userId) {
 
     case 'controlMusic':
       return await controlMusic(args)
+
+    case 'callContact': {
+      const { callContact } = await import('./callContact.js')
+      const r = await callContact(args.who)
+      if (!r.ok) return `Couldn't find "${args.who}" in contacts.`
+      return r.placed === true
+        ? `Calling ${r.name} (${r.number}) now.`
+        : `Opened the call to ${r.name} (${r.number}) — the FaceTime confirm is on screen.`
+    }
 
     case 'setVolume':
       return await setVolume(args)

@@ -37,23 +37,38 @@ function sanitiseMessages(messages) {
 
 // keepAlive '10m' (was -1=forever) so an idle local model unloads and frees ~5.5GB RAM
 // instead of sitting resident permanently. ~1-2s reload cost on the next call is fine.
-async function callOllamaModel(model, messages, tools = null, temperature = 0, keepAlive = '10m', maxTokens = null) {
+async function callOllamaModel(model, messages, tools = null, temperature = 0, keepAlive = '10m', maxTokens = null, think = undefined) {
   const clean = sanitiseMessages(messages)
   const options = { temperature }
   if (maxTokens) options.num_predict = maxTokens   // hard cap for classifier-shaped calls
   const body = { model, messages: clean, stream: false, keep_alive: keepAlive, options }
+  // think:false disables the model's hidden thinking channel. CRITICAL with num_predict: the E4B brain
+  // otherwise spends the ENTIRE capped budget inside its thinking channel and returns EMPTY content
+  // (found live 2026-07-16: toolSelector rerank silently no-op'd every turn, DM compose empty). So a
+  // capped call DEFAULTS to no-thinking — a small-answer call never wants CoT. opts.think overrides.
+  if (think === false || (maxTokens && think !== true)) body.think = false
   if (tools?.length > 0) body.tools = tools
 
   console.log(`[ollama] model: ${model} | tools: ${tools?.length ?? 0}`)
 
   _ollamaInFlight++
   try {
-    const res = await fetch(OLLAMA_URL + '/api/chat', {
+    let res = await fetch(OLLAMA_URL + '/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(120000),
     })
+    if (!res.ok && body.think !== undefined) {
+      // A configured brain that predates/rejects the think param → strip it and retry once.
+      const errText = await res.text().catch(() => '')
+      if (/think/i.test(errText)) {
+        delete body.think
+        res = await fetch(OLLAMA_URL + '/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(120000) })
+      } else {
+        throw new Error(`Ollama error: ${res.status}${errText ? ` — ${errText.slice(0, 120)}` : ''}`)
+      }
+    }
     if (!res.ok) {
       const errText = await res.text().catch(() => '')
       throw new Error(`Ollama error: ${res.status}${errText ? ` — ${errText.slice(0, 120)}` : ''}`)
@@ -183,7 +198,7 @@ async function callLLM(messages, tools = null, model = MODELS.GEMMA, temperature
   if (onChunk) {
     return callOllamaStream(model, messages, tools, onChunk, temperature)
   }
-  return callOllamaModel(model, messages, tools, temperature, '10m', opts.maxTokens)
+  return callOllamaModel(model, messages, tools, temperature, '10m', opts.maxTokens, opts.think)
 }
 
 export { callLLM, callOllamaStream }

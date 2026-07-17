@@ -405,7 +405,7 @@ async function isAuthWall(page) {
   } catch { return false }
 }
 
-async function maybeLogin(page, log) {
+export async function maybeLogin(page, log = () => {}) {
   if (!(await isAuthWall(page))) return 'no_wall'
   const d = domainOf(page.url())
   if (!(await hasLogin(d))) { log(`login wall on ${d}, no stored creds`); return 'no_creds' }
@@ -745,6 +745,10 @@ export async function runWebTask(goal, { startUrl = null, onLog = () => {} } = {
 
     const entryUrl = startUrl || book?.startUrl
     if (!entryUrl) return { ok: false, status: 'no_url', message: `I don't know which site to open for "${goal}". Tell me the URL once and I'll remember.` }
+    // REUSE the user's OWN logged-in Chrome session for this site (injected before any navigation): no login
+    // form, no OTP, and the real cookies walk past anti-bot that blocks a fresh browser. Silent no-op if the
+    // one-time access grant isn't set or they're not signed in there → the flow just falls back to maybeLogin.
+    try { const { injectChromeSession } = await import('../tools/chromePasswords.js'); await injectChromeSession(ctx, entryUrl, log) } catch {}
 
     // ── FAST PATH: replay a known playbook (INFO goals; TAUGHT routes always — he showed us
     // the exact hands, so the replay IS the task, action or not) ──
@@ -807,6 +811,21 @@ export async function runWebTask(goal, { startUrl = null, onLog = () => {} } = {
         const { deliver } = await import('../utils/deliver.js')
         deliver(`Heads-up: my fast route for ${ottSite.domain} didn't match the page (site may have changed) — switching to careful mode for this one. If this repeats, tell me and I'll re-learn the site.`, { topic: 'web task', title: '🌐 Junior' }).catch(() => {})
       } catch {}
+    }
+
+    // ── ACTION goals → the RELIABLE ENGINE (plan-once-then-walk / groundedStep) ──────────────────
+    // buy / order / add-to-cart / checkout / fill-a-form: drive with runPlan — measured 9/9 on cold
+    // multi-step flows, self-heals form errors, follows new tabs, handles modals. It's on the real Chrome
+    // profile here (already logged in via the injected session), so login/OTP/anti-bot are handled. Payment
+    // stays HARD-GATED: stopBeforePay stops one click before any pay/place-order button and hands back.
+    // INFO/search goals keep exploreLoop (its answer-extraction is tuned for reads).
+    if (isActionGoal) {
+      const { runPlan } = await import('./planner.js')
+      log('using the reliable engine (plan-once-then-walk) for this action')
+      const r = await runPlan(goal, page, { onLog: log, maxStages: 10, stopBeforePay: true })
+      if (r.needsApproval) return { ok: false, status: 'awaiting_payment', total: null, leftBrowserOpen: true, keepOpen: true, message: `${r.message} (Everything's filled and on screen — one click to confirm; I don't charge without your OK.)` }
+      if (r.ok) return { ok: true, status: 'done', keepOpen: true, recorded: false, message: `Done — ${goal} ✓ (${r.steps} steps, on screen).` }
+      return { ok: false, status: 'incomplete', leftBrowserOpen: true, message: r.message || `I got part-way through "${goal}" but couldn't confirm it finished — it's on screen for you.` }
     }
 
     return await exploreLoop(page, { ctx, goal, entryUrl, recorded, started, key, book, log })
@@ -1675,6 +1694,120 @@ export async function startWebTask(goal, { startUrl = null } = {}) {
     } else {
       await deliver(r.message, { topic: 'web task', title: '🌐 Junior' })
     }
+  })
+  drain()
+  return { started: true }
+}
+
+// ── LEARN-BY-WATCHING FAST PATH ────────────────────────────────────────────────────────────────────
+// Consult the recorded lessons (the SCREEN-CONTROL routes — real Chrome + AX re-grounding) BEFORE any
+// reactive reasoning. Manvir: "I'll always give just a command" — so a command Junior was shown once is
+// REPLAYED deterministically, parameterized to the values in the words. This is the wiring that was
+// missing: the lesson used to sit on disk unconsulted. tryLearnedTask() = cheap match check (regex-first,
+// gemma only when a lesson is plausible); startLearnedTask() = run the matched replay async + report.
+export async function tryLearnedTask(goal) {
+  try {
+    const { matchAnyCommand } = await import('../tools/screen/routeRouter.js')
+    const hit = await matchAnyCommand(goal)
+    if (hit) return hit
+    // UNIVERSAL SECTION COMMAND — no lesson, never-seen site: "open <section> on <site>". The reasoned
+    // leaf is site-agnostic (read the page → find what MEANS the section → deep-explore → verify), so a
+    // one-step ad-hoc route covers any site: resolve the real URL, let the leaf do the rest. This is what
+    // makes it "just a command" even where Junior was never taught anything.
+    const m = String(goal).match(/^\s*(?:open|show(?:\s+me)?|go\s*to|goto|find)\s+(?:the\s+)?(.{2,40}?)\s*(?:section|tab|page)?\s+(?:on|of|in|from)\s+(?:the\s+)?([a-z0-9][a-z0-9 .&'-]{1,25}?)\s*(?:website|site)?\s*$/i)
+    if (!m) return null
+    const section = m[1].trim(), siteW = m[2].trim()
+    if (!section || !siteW || /^(mac|phone|my|this|it)$/i.test(siteW)) return null
+    const { resolveSiteUrl } = await import('../tools/resolveSite.js')
+    const startUrl = await resolveSiteUrl(siteW)
+    if (!startUrl) return null
+    const host = (() => { try { return new URL(startUrl).hostname.replace(/^www\./, '') } catch { return siteW } })()
+    const origin = (() => { try { return new URL(startUrl).origin } catch { return startUrl } })()
+    // KNOWN DESTINATION → direct URL jump (instant + 100% reliable, the reliability+latency fix). Only when
+    // the section maps to a stable url; in-place panels (IG notifications/search) return null → reasoned leaf.
+    const { directSectionUrl } = await import('../tools/screen/siteMap.js')
+    const direct = directSectionUrl(host, section, origin)
+    if (direct && typeof direct === 'string') {
+      const route = { host, name: `goto-${section.replace(/\s+/g, '-').toLowerCase()}`, goalTemplate: '', startUrl: direct, endUrl: direct, steps: [], recordedAt: null, version: 2 }
+      return { host, route, slots: { section }, subs: {}, newRoute: route, source: 'direct', directUrl: direct }
+    }
+    if (direct && direct.needHandle) return { host, needHandle: true, section, source: 'need-handle' }
+    const route = { host, name: `find-${section.replace(/\s+/g, '-').toLowerCase()}`, goalTemplate: '', startUrl, endUrl: '', steps: [{ action: 'open_section', sectionSlot: 'section', example: section, explore: true }] }
+    return { host, route, slots: { section }, subs: {}, newRoute: route, source: 'universal' }
+  } catch { return null }
+}
+// ── ASK-WHEN-STUCK CHANNEL (mirrors the credential-parking pattern above) — a replay that can't ground
+// a step no longer dead-ends: Junior SENDS the question to the chat/phone and parks; the user's next
+// message answers it (name the control / "skip" / "stop" / describe it better → retarget). Bounded by a
+// timeout so an unanswered question degrades to today's honest stuck, never a hang.
+const ASK_TIMEOUT_MS = 4 * 60 * 1000
+let _pendingAsk = null
+export function hasPendingAsk() { return !!_pendingAsk }
+// Turn the user's reply into a replay instruction. Exported for tests.
+export function parseAskAnswer(text, elements = []) {
+  const t = String(text || '').trim()
+  if (/^(stop|cancel|abort|leave it|chhod|rehne de)\b/i.test(t)) return { abort: true }
+  if (/^(skip|move on|ignore|leave)\b/i.test(t)) return { skip: true }
+  // DIRECTIONAL HINT — "idk, explore under Settings" / "look in the account menu" / "it's under the
+  // hamburger" / "try the More menu". Not an exact control, a place to GO LOOK. Junior opens that
+  // container and deep-explores from inside it (and remembers the opener). This is what makes "I don't
+  // know exactly, but check over there" work.
+  const hint = t.match(/\b(?:explore|look|search|check|try|find it|it'?s|its|maybe|dekh|dhoond)\b.*?\b(?:under|inside|in|within|below|behind|through|via)\s+(?:the\s+)?["']?([a-z0-9][\w &'-]{1,40}?)["']?\s*(?:menu|drawer|tab|section|panel|dropdown|button)?\s*$/i)
+    || t.match(/^\s*(?:under|inside|in|behind|through)\s+(?:the\s+)?["']?([a-z0-9][\w &'-]{1,40}?)["']?\s*(?:menu|drawer|tab|section|panel|dropdown)?\s*$/i)
+    || t.match(/\b(?:explore|look|search|check|try|open)\s+(?:at\s+|in\s+)?(?:the\s+)?["']?([a-z0-9][\w &'-]{1,40}?)["']?\s+(?:menu|drawer|panel|dropdown|section|tab)\b/i)
+  if (hint && hint[1] && !/^(there|here|it|that|this)$/i.test(hint[1].trim())) return { exploreUnder: hint[1].trim() }
+  // A long message or a fresh command is NOT an answer — pass it through to normal handling.
+  if (t.length > 60 || /^(play|open|send|what|whats|how|kya|check|search|stop the|pause)\b/i.test(t)) return { passthrough: true }
+  const n = t.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim()
+  let best = null, bl = Infinity
+  for (const e of elements || []) {
+    const l = String(e.label || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim()
+    if (!l) continue
+    if (l === n || l.includes(n) || n.includes(l)) { if (l.length < bl) { bl = l.length; best = e } }
+  }
+  if (best) return { el: best }
+  return { retarget: t }   // treat the reply as a better description of what to look for
+}
+export async function answerPendingAsk(text) {
+  const p = _pendingAsk
+  if (!p) return { ok: false }
+  const ans = parseAskAnswer(text, p.elements)
+  if (ans.passthrough) return { ok: false, passthrough: true }   // not an answer — leave the question pending
+  _pendingAsk = null; clearTimeout(p.timer)
+  p.resolve(ans)
+  return { ok: true, action: ans.abort ? 'stopping' : ans.skip ? 'skipping that step' : ans.el ? `clicking "${ans.el.label}"` : `looking for "${ans.retarget}"` }
+}
+
+export function startLearnedTask(goal, hit) {
+  const action = `learned web task: ${goal}`
+  ;(async () => { try { const { loadWC, saveWC, recordPromise } = await import('./workingContext.js'); const wc = loadWC(); recordPromise(wc, { text: `replaying: ${hit.route.name}`, action, topic: goal, taskId: `learned_${Date.now()}` }); saveWC(wc) } catch {} })()
+
+  // INTERACTIVE HOOKS through the APP (Manvir: "ask me things via app"). Both the "where is it?" pointer
+  // question and the "approve this commit?" gate go through approvalGate — which pushes an APNs Approve/Deny
+  // (or text-reply) prompt to the phone + an in-app block, and WAITS. The reply comes back through the MAIN
+  // conversation loop (voice or chat "approve"/"skip"/"explore under Settings"), the app buttons, or
+  // /screen/approve — all resolve the same pending item. No separate web UI.
+  const ask = async (step, elements) => {
+    const what = step.action === 'open_section' ? `the "${step.label}" section` : `"${step.label}" to ${step.action}`
+    const { requestApproval } = await import('../tools/screen/approvalGate.js')
+    const r = await requestApproval({ kind: 'ask', waitSec: 300, prompt: `On ${hit.route.host} for "${goal}" I can't find ${what}. Tell me what to tap, where to look ("explore under Settings"), or say "skip" / "stop".` })
+    if (r.timedOut) return null
+    if (r.value != null && String(r.value).trim()) return parseAskAnswer(String(r.value), elements)
+    return r.approved ? { skip: true } : { abort: true }
+  }
+  // Commit gate: a "Pay" / "Place order" / "Submit" pauses for an explicit yes from the app or voice.
+  const approve = async ({ label, reason }) => {
+    const { requestApproval } = await import('../tools/screen/approvalGate.js')
+    const r = await requestApproval({ kind: 'commit', waitSec: 300, prompt: `Junior wants to press "${String(label).slice(0, 40)}" — ${reason}. Approve? (reply "approve" or "deny")` })
+    return r.approved
+  }
+
+  _queue.push(async () => {
+    const { replayRoute } = await import('../tools/screen/routeReplay.js')
+    const r = await replayRoute(hit.newRoute, { subs: hit.subs, slots: hit.slots, ask, approve, onLog: s => console.log(`[learned] ${goal}: ${s}`) })
+    const { deliver } = await import('../utils/deliver.js')
+    try { if (r.ok) { const { loadWC, saveWC, recordResult } = await import('./workingContext.js'); const wc = loadWC(); recordResult(wc, { topic: goal, action, summary: r.message }); saveWC(wc) } } catch {}
+    await deliver(r.message || (r.ok ? `Done — ${goal} ✓` : `I couldn't finish "${goal}".`), { topic: 'web task', title: '🌐 Junior' })
   })
   drain()
   return { started: true }

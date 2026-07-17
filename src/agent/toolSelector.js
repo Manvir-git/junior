@@ -147,8 +147,9 @@ async function llmRerank(query, candidates, core) {
       // thinking tokens (6+ seconds per agent iteration, measured 2026-07-06).
     ], null, MODELS.GEMMA, 0.1, null, { maxTokens: 48 })
     const text = typeof out === 'string' ? out : (out?.content || '')
-    const names = JSON.parse((text.match(/\[[\s\S]*\]/) || ['[]'])[0])
+    let names = JSON.parse((text.match(/\[[\s\S]*\]/) || ['[]'])[0])
     if (!Array.isArray(names) || !names.length) return null
+    names = names.map(n => String(n).split(':')[0].trim())   // model sometimes echoes "name: description"
     const keep = new Set([...names, ...core])
     const filtered = candidates.filter(t => keep.has(t.function.name))
     return filtered.length ? filtered : null

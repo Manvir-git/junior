@@ -19,6 +19,8 @@
 
 import fs from 'fs'
 import { FILES, MEMORY_FILES, FIELDS, TIMING } from '../constants.js'
+import { ownerName } from '../profile.js'
+import { fmtDuration } from '../utils/duration.js'
 
 function readJson(p) {
   try { return JSON.parse(fs.readFileSync(p, 'utf8')) } catch { return null }
@@ -40,16 +42,17 @@ function val(fact) {
 
 // ── Identity ──────────────────────────────────────────────────────────────────
 
+// Identity comes from the profile config + stated facts ONLY — no hardcoded person, no
+// invented defaults (a wrong "age 22" for a new user is worse than no age at all).
 function buildIdentity(personal) {
-  if (!personal) return {}
+  if (!personal) return { name: ownerName() }
+  const eduBits = [personal.education?.field_of_study, personal.education?.university].filter(Boolean)
   return {
-    name:      'Manvir Singh',
-    age:       val(personal.age) ?? 22,
+    name:      ownerName(),
+    age:       val(personal.age) ?? null,
     location:  personal.location?.city ?? personal.location?.current ?? null,
     hometown:  personal.location?.home_village ?? null,
-    education: personal.education
-      ? `${personal.education.field_of_study ?? 'CSE'} at ${personal.education.university ?? 'LPU'}`
-      : null,
+    education: eduBits.length ? eduBits.join(' at ') : null,
     employer:  val(personal.employer) ?? null,
     linkedin:  val(personal.linkedin) ?? null,
   }
@@ -104,15 +107,58 @@ function buildPreferences(prefs, behaviour, technology, workEnv) {
     }
   } catch {}
 
-  // Observed watching (Netflix/YouTube sessions captured on the Mac)
+  // Observed watching (Netflix/Hotstar/Prime/YouTube sessions captured on the Mac).
+  // Keeps platform + time-of-day, not just titles — "which platform does he watch on / have"
+  // is answerable ONLY from here. Sessions are recency-weighted (half-life 21d) so last month's
+  // binge doesn't outrank what he watches now. Dedup: the watcher often flushes a session twice
+  // (same title + same start) — count once.
   let observedWatching = null
   try {
     const lines = fs.readFileSync(FILES.WATCH_HISTORY, 'utf8').trim().split('\n')
       .map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
-    const byTitle = {}
-    for (const w of lines) if (w.title) byTitle[w.title] = (byTitle[w.title] || 0) + (w.minutes || 0)
+    const seen = new Set()
+    const byTitle = {}, byPlatform = {}, hourCounts = {}, lastSeen = {}
+    const nowMs = Date.now()
+    // Non-titles the watcher logs when it only saw the platform's homepage/banner
+    const JUNK_TITLE = /watch tv shows|^(netflix|prime video|jiohotstar|hotstar|youtube)\b.*(home|browse)?$/i
+    // Series-normalize: "Asur S1 Episode 4 on JioHotstar" and "…Episode 5…" are ONE show.
+    // Without this, per-episode titles split a binge across keys and the show he's watching
+    // RIGHT NOW never ranks (Asur, 3-4 days running, was invisible under FROM's one-key total).
+    const seriesOf = t => t
+      .replace(/\s+on\s+(JioHotstar|Hotstar|Netflix|Prime Video|SonyLIV|Zee5)\s*$/i, '')
+      .replace(/[\s:—-]*(S\d+\s*)?(Episode|Ep\.?|E)\s*\d+.*$/i, '')
+      .replace(/[\s:—-]*Season\s*\d+.*$/i, '')
+      .replace(/^(Prime Video|Netflix|JioHotstar|Hotstar):\s*/i, '')
+      .trim()
+    for (const w of lines) {
+      if (!w.title || JUNK_TITLE.test(w.title)) continue
+      const series = seriesOf(w.title) || w.title
+      const k = `${series}::${w.startedAt ?? w.ts ?? ''}`
+      if (seen.has(k)) continue
+      seen.add(k)
+      const ts = new Date(w.endedAt ?? w.startedAt ?? w.ts ?? 0).getTime()
+      const ageDays = ts ? Math.max(0, (nowMs - ts) / 86400000) : 60
+      const wgt = Math.pow(0.5, ageDays / 21) * (w.minutes || 10)
+      byTitle[series] = (byTitle[series] || 0) + wgt
+      if (ts && (!lastSeen[series] || ts > lastSeen[series])) lastSeen[series] = ts
+      const plat = (w.platform === 'Anime/Series' ? 'Anime sites' : w.platform) || 'unknown'
+      byPlatform[plat] = (byPlatform[plat] || 0) + (w.minutes || 10)
+      if (ts) {
+        const h = Number(new Date(ts).toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', hour12: false }))
+        hourCounts[h] = (hourCounts[h] ?? 0) + 1
+      }
+    }
     const top = Object.entries(byTitle).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([t]) => t)
-    if (top.length) observedWatching = { recentTitles: top, sessions: lines.length }
+    // "Watching these days" = shows he touched in the last 10 days, newest first — a 4-day
+    // Asur binge must beat FROM's months-old 2000-minute total when he asks what he's watching.
+    const current = Object.entries(lastSeen)
+      .filter(([, ts]) => nowMs - ts < 10 * 86400000)
+      .sort((a, b) => b[1] - a[1]).slice(0, 4).map(([t]) => t)
+    const platforms = Object.entries(byPlatform).filter(([p]) => p !== 'unknown')
+      .sort((a, b) => b[1] - a[1]).slice(0, 5).map(([p]) => p)
+    const peakHours = Object.entries(hourCounts).sort((a, b) => b[1] - a[1]).slice(0, 2)
+      .map(([h]) => `${((+h % 12) || 12)}${+h < 12 ? 'am' : 'pm'}`)
+    if (top.length || current.length) observedWatching = { currentlyWatching: current, recentTitles: top, platforms, peakHours, sessions: seen.size }
   } catch {}
 
   return {
@@ -219,9 +265,13 @@ function buildRecentSummary(weeklyFocus, behavModel) {
   if (weeklyFocus?.weeks?.length) {
     const latest = weeklyFocus.weeks[weeklyFocus.weeks.length - 1]
     if (latest) {
-      lines.push(`Last week: ${latest.totalDeepWorkMinutes ?? 0}min deep work`)
+      lines.push(`Last week: ${fmtDuration(latest.totalDeepWorkMinutes ?? 0)} of deep work`)
       if (latest.topApps?.length) lines.push(`top apps: ${latest.topApps.join(', ')}`)
-      if (latest.mainProjects?.length) lines.push(`projects: ${latest.mainProjects.join(', ')}`)
+      // mainProjects comes from raw window titles — drop system-window noise
+      // (loginwindow, about:blank, truncated fragments) before presenting as "projects"
+      const projects = (latest.mainProjects ?? []).filter(p =>
+        p && p.length > 2 && !/^(loginwindow|about:blank|untitled|new tab|window)$/i.test(p) && !/['’]s$/.test(p))
+      if (projects.length) lines.push(`projects: ${projects.join(', ')}`)
     }
   }
 
@@ -235,7 +285,7 @@ function buildRecentSummary(weeklyFocus, behavModel) {
   // Work patterns
   const work = behavModel?.work
   if (work?.avgSessionLengthMinutes) {
-    lines.push(`avg session ${work.avgSessionLengthMinutes}min`)
+    lines.push(`avg session ${fmtDuration(work.avgSessionLengthMinutes)}`)
   }
   if (work?.productiveApps?.length) {
     lines.push(`most productive in: ${work.productiveApps.slice(0, 3).join(', ')}`)
@@ -271,6 +321,20 @@ export async function synthesizeMemory() {
   }
 
   writeJson(FILES.JUNIOR_MEMORY, memory)
+
+  // Mirror observed watching into the facts store so the MEMORY answer path (loadContext →
+  // facts/preferences.json) can answer "what shows do I watch / on which platform" — that path
+  // previously had only hobbies:['watching movies'] while the real answer sat here unread.
+  try {
+    const w = memory.preferences?.watching
+    if (w?.recentTitles?.length) {
+      const { writeFact } = await import('../memory/factMemory.js')
+      writeFact('preferences', 'watching_lately',
+        `${w.recentTitles.slice(0, 5).join(', ')}${w.platforms?.length ? ` — watches on ${w.platforms.join(', ')}` : ''}`,
+        { source: 'observed', confidence: 0.9, ttl_days: 21 })
+    }
+  } catch {}
+
   console.log(`[memorySynthesizer] done — ${memory.people.length} people, ${memory.goals.length} goals, ${memory.openItems.length} open items`)
   return memory
 }

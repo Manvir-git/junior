@@ -36,9 +36,10 @@ function gemmaText(prompt) {
 }
 
 // Junior speaks (proactive). Transactional topic so the value-bar/fatigue gates don't eat a question.
-async function speak(text) {
+// `blocks` attaches tap-buttons / a form / a dropdown so Manvir replies without typing a format.
+async function speak(text, blocks = null) {
   S.appendThread('junior', text)
-  try { const { deliver } = await import('../utils/deliver.js'); await deliver(text, { topic: 'order', transactional: true, title: '🛒 Junior' }) }
+  try { const { deliver } = await import('../utils/deliver.js'); await deliver(text, { topic: 'order', transactional: true, title: '🛒 Junior', blocks }) }
   catch { console.log('[shop] (speak)', text) }
   return text
 }
@@ -51,16 +52,30 @@ export async function startConversationalShop(query, goal) {
   const web = await import('./webAgent.js')
   S.closeSession()
   const s0 = S.startSession({ goal: goal || query, query })
+  // Live task card — the shopping run shows step-by-step in the app from this moment.
+  try {
+    const { startTask, stepTask } = await import('./liveTask.js')
+    startTask(s0.id, `Shopping: ${query}`, ['Open browser', 'Search & rank options', 'Pick with you', 'Checkout (needs your OK)'])
+    stepTask(s0.id, 'Open browser', { done: false })
+  } catch {}
   await speak(`On it — hunting for the best ${query}. One sec…`)
 
   let ctx, page
   try { ctx = await web.launchBrowser(); page = ctx.pages()[0] || await ctx.newPage() }
-  catch { S.closeSession(); return await speak(`My browser's busy right now — try again in a minute.`) }
+  catch {
+    S.closeSession()
+    try { const { endTask } = await import('./liveTask.js'); endTask(s0.id, { ok: false, note: 'browser busy' }) } catch {}
+    return await speak(`My browser's busy right now — try again in a minute.`)
+  }
   S.setLive(s0.id, { ctx, page })
+  try { const { stepTask } = await import('./liveTask.js'); stepTask(s0.id, 'Open browser', { done: true }) } catch {}
 
   try {
-    return await searchRankPresent(s0.id, query, goal || query)
+    const r = await searchRankPresent(s0.id, query, goal || query)
+    try { const { stepTask } = await import('./liveTask.js'); stepTask(s0.id, 'Search & rank options', { done: true }) } catch {}
+    return r
   } catch (e) {
+    try { const { endTask } = await import('./liveTask.js'); endTask(s0.id, { ok: false, note: (e.message || '').slice(0, 50) }) } catch {}
     return await speak(`Hit a snag setting that up: ${(e.message || '').slice(0, 60)}. Want me to retry?`)
   }
 }
@@ -77,26 +92,18 @@ async function searchRankPresent(sid, query, goal, { skipClarify = false } = {})
   // Resolve WHERE to shop. If Manvir NAMED a store ("from flipkart") → just that one. Otherwise EXPLORE
   // several (amazon + flipkart), collect from each, and compare ACROSS them — his ask: "explore many sites,
   // pick the best; if nothing good, tell the truth + give alternatives."
-  const { resolvePlatform, PLATFORMS, DEFAULT_EXPLORE } = await import('./platforms.js')
+  const { resolvePlatform, DEFAULT_EXPLORE } = await import('./platforms.js')
   const plat = resolvePlatform(goal)
-  const c = web.parseConstraints(goal)
   const searchTerm = web.coreQuery(goal) || query
   const domains = plat.explicit ? [plat.domain] : DEFAULT_EXPLORE
 
-  // Collect from each platform on the SAME browser (sequential = reliable with one logged-in profile).
-  const merged = []
-  for (const domain of domains) {
-    const cfg = PLATFORMS[domain] || null
-    try {
-      let landed = false
-      if (cfg?.searchUrl) { try { await page.goto(cfg.searchUrl(searchTerm, c), { waitUntil: 'domcontentloaded', timeout: 30000 }); await sleep(3000); landed = true } catch {} }
-      if (!landed) { await page.goto(cfg?.home || `https://www.${domain}`, { waitUntil: 'domcontentloaded', timeout: 30000 }); await sleep(2500); await web.runWebTask(`Search for "${searchTerm}": type it into the search box and press Enter. Done once results show.`, { ctx, page, keepOpen: true, maxSteps: 6, allow: ['fill', 'fill_pick', 'press', 'click'] }) }
-      await sleep(800)
-      const got = await web.collectProducts(page, goal, { platform: cfg, maxBatches: domains.length > 1 ? 2 : 4 })
-      merged.push(...got)
-    } catch (e) { console.error(`[shop] ${domain} collect failed:`, e.message?.slice(0, 60)) }
-  }
-  if (!merged.length) return await speak(`I searched "${searchTerm}"${domains.length > 1 ? ' on Amazon and Flipkart' : ''} but couldn't read any products — want me to try a different search?`)
+  // ALL collection goes through the resilient real-time path (fast-URL hint → live search box → live
+  // re-resolve of a dead home), one throwaway browser per store, in PARALLEL. No hardcoded link is ever
+  // the only way (Manvir's rule). The logged-in persistent profile is used later, for the PURCHASE, by
+  // navigating it to the chosen product's live URL.
+  const results = await Promise.all(domains.map(d => web.collectPlatformParallel(d, query, goal)))
+  const merged = results.flat()
+  if (!merged.length) return await speak(`I searched "${searchTerm}"${domains.length > 1 ? ' across a few stores' : ''} but couldn't read any products — want me to try a different search?`)
 
   const rank = await web.rankList(merged, goal, { clarify: !skipClarify })
 
@@ -109,7 +116,13 @@ async function searchRankPresent(sid, query, goal, { skipClarify = false } = {})
     if (rank.clarify.axis) parts.push(`${rank.clarify.axis.ask} (options: ${rank.clarify.axis.options.join(', ')})`)
     S.setPhase('awaiting_clarify'); S.setPending({ field: 'clarify', question: parts.join(' and ') + '?', options: [] })
     const cap = t => t[0].toUpperCase() + t.slice(1)
-    return await speak(`Quick check before I pick — these run ₹${rank.priceLow}–₹${rank.priceHigh}. ${parts.map(cap).join(', and ')}?`)
+    // A little FORM: budget box + an axis dropdown → Manvir taps instead of typing a formatted reply.
+    const { form } = await import('./uiBlocks.js')
+    const fields = []
+    if (rank.clarify.budget) fields.push({ name: 'budget', label: `Budget (₹, up to ~${rank.priceHigh})`, type: 'number', placeholder: 'max ₹', inputmode: 'numeric' })
+    if (rank.clarify.axis) { const ax = rank.clarify.axis; const opts = ax.key === 'quantity' ? ax.options.map(o => ({ label: `${o} pcs`, value: `${o} pcs` })) : ax.options.map(o => ({ label: o, value: o })); fields.push({ name: 'axis', label: ax.ask, type: 'select', options: opts }) }
+    const fmt = [rank.clarify.budget ? 'under {budget}' : '', rank.clarify.axis ? '{axis}' : ''].filter(Boolean).join(' ')
+    return await speak(`Quick check before I pick — these run ₹${rank.priceLow}–₹${rank.priceHigh}. ${parts.map(cap).join(', and ')}?`, form(fields, { submit: 'Find it', format: fmt }))
   }
   if (rank.overBudget) { S.setPhase('chose_product'); return await speak(`Heads up — I couldn't find ${rank.brand ? rank.brand + ' ' : ''}${query} ${rank.band}. The nearest is ${rank.cheapest.title.slice(0, 50)} at ${rank.cheapest.price}. Want me to stretch the range, or look elsewhere?`) }
   if (!rank.ok || !rank.choices?.length) return await speak(`I searched "${searchTerm}" but couldn't read the products to compare — want me to try a different search?`)
@@ -128,12 +141,32 @@ async function searchRankPresent(sid, query, goal, { skipClarify = false } = {})
   if (rank.unverifiedLeader) {
     const c0 = rank.choices[0]
     S.setPhase('awaiting_proceed_or_explore'); S.setPending({ field: 'proceed', question: `Go with it, or explore more?`, options: ['proceed', 'explore'] })
-    return await speak(`Found a solid match${plt(c0)}: ${c0.product.title} — ${c0.product.price}${c0.product.rating ? `, ${c0.product.rating}★` : ''}.${c0.worth ? ` ${c0.worth}.` : ''} It fits what you asked, but it has no reviews yet — go ahead with it, or explore more options?`)
+    const { choice } = await import('./uiBlocks.js')
+    return await speak(`Found a solid match${plt(c0)}: ${c0.product.title} — ${c0.product.price}${c0.product.rating ? `, ${c0.product.rating}★` : ''}.${c0.worth ? ` ${c0.worth}.` : ''} It fits what you asked, but it has no reviews yet — go with it, or explore more?`, choice([{ label: '✅ Go ahead', value: 'proceed' }, { label: '🔍 Explore more', value: 'explore' }]))
   }
-  if (!rank.confident && rank.choices.length > 1) {
-    const caveat = rank.specUnconfirmed ? `Heads up — I couldn't confirm ${(rank.specNote || 'the spec').replace(/^couldn'?t confirm /, '')} from the listings, so I'd verify on the page before buying.\n\n` : ''
-    return await presentProductOptions(searchTerm + src, caveat)
+  // SPEC couldn't be read off the cards → OPEN the top listings and read their real detail pages to
+  // CONFIRM (Manvir: "doesn't junior have to open the product?"). Yes — for specs not on the outer page.
+  if (rank.specUnconfirmed && c.specs?.length) {
+    const specStr = c.specs.map(s => s.raw).join(' & ')
+    await speak(`The listings don't all show ${specStr}, so I'm opening the top few to check on the actual pages…`)
+    const confirmed = []
+    for (const ch of rank.choices.slice(0, 5)) {
+      if (!ch.product.url) continue
+      const d = await web.readProductDetails(page, ch.product.url)
+      const meets = c.specs.every(sp => web.specMeets(ch.product.title, sp) || web.specMeets(d.text, sp))
+      console.log(`[shop] PDP check "${ch.product.title.slice(0, 34)}": ${meets ? 'MEETS ✓' : 'no'}`)
+      if (meets) confirmed.push(ch)
+      if (confirmed.length >= 3) break
+    }
+    if (confirmed.length) {
+      S.update({ productChoices: confirmed.map(c2 => ({ title: c2.product.title, url: c2.product.url, price: c2.product.price, priceNum: c2.product.priceNum, rating: c2.product.rating, pros: c2.pros, cons: c2.cons, worth: c2.worth, delivery: c2.delivery, spec: c2.spec, platform: c2.platform })) })
+      return await presentProductOptions(searchTerm + src, `Opened the pages — ${confirmed.length} genuinely have ${specStr} ✓:\n\n`)
+    }
+    // Opened them and NONE actually have it → the honest truth + closest alternatives.
+    S.setPhase('awaiting_product_choice'); S.setPending({ field: 'product', question: `pick an alternative (1/2/3), or relax`, options: rank.choices.map((_, i) => String(i + 1)) })
+    return await speak(`Straight up — I opened the top listings and none of them actually have ${specStr}${src}. Here's the closest I found:\n\n${optionLines(rank.choices)}\n\nWant one of these anyway, or should I relax that requirement / try another site?`)
   }
+  if (!rank.confident && rank.choices.length > 1) return await presentProductOptions(searchTerm + src)
 
   const c0 = rank.choices[0]
   await speak(`Best pick${plt(c0)}: ${c0.product.title} — ${c0.product.price}${c0.product.rating ? `, ${c0.product.rating}★` : ''}.${c0.worth ? ` ${c0.worth}.` : ''} ✓ ${c0.pros.slice(0, 2).join('; ')}`)
@@ -156,7 +189,10 @@ async function presentProductOptions(query = 'options', caveat = '') {
   const choices = s.productChoices || []
   S.setPhase('awaiting_product_choice')
   S.setPending({ field: 'product', question: `Which one — 1, 2 or 3?`, options: choices.map((_, i) => String(i + 1)) })
-  return await speak(`${caveat}Here are the best ${query} for what you asked — it's your call:\n\n${optionLines(choices)}\n\nWhich one? (1/2/3 — or "cheapest" / "top rated")`)
+  const { choice } = await import('./uiBlocks.js')
+  const btns = choices.map((c, i) => ({ label: `${i + 1}. ${c.title.slice(0, 32)} — ${c.price}`, value: String(i + 1) }))
+  btns.push({ label: '💸 Cheapest', value: 'cheapest' }, { label: '⭐ Top rated', value: 'top rated' })
+  return await speak(`${caveat}Here are the best ${query} for what you asked — tap your pick:\n\n${optionLines(choices)}`, choice(btns))
 }
 
 // Open a chosen product (navigate the LIVE page to its URL, reusing the same browser context so we never
@@ -194,15 +230,15 @@ async function askNextVariantOrProceed() {
   if (next) {
     S.setPhase('awaiting_variant')
     S.setPending({ field: next.name, question: `Which ${next.name} do you want?`, options: next.options })
-    // Junior REMEMBERS a usual size but never picks it blindly — it SUGGESTS it and lets Manvir confirm or
-    // change (his steer: "don't select the same size/colour each time — ask me; be a smart agent, not a bot").
-    let hint = ' just tell me'
+    const { choice } = await import('./uiBlocks.js')
+    let hint = ' — tap one (or ask to see it first)'
+    const opts = [...next.options]
     if (/size/i.test(next.name)) {
       const known = S.getPrefs().shoeSize
       const match = known && matchOption(known, next.options)
-      if (match) hint = ` your usual is ${match} — say "usual" for that, or pick another`
+      if (match) { hint = ` — your usual ${match} is first; tap another to change`; opts.sort((a, b) => (a === match ? -1 : b === match ? 1 : 0)) }
     }
-    return await speak(`Which ${next.name}? ${next.options.slice(0, 8).join(', ')}${next.options.length > 8 ? '…' : ''} —${hint} (you can also ask to see any of them first).`)
+    return await speak(`Which ${next.name}?${hint}`, choice(opts.slice(0, 12)))
   }
   // all variants chosen → cart → order approval
   return await proceedToOrderApproval()
@@ -219,7 +255,8 @@ async function proceedToOrderApproval() {
   S.update({ cart: true }); S.setPhase('awaiting_order_ok')
   const vstr = Object.entries(s.variants.chosen).map(([k, v]) => `${k} ${v}`).join(', ')
   S.setPending({ field: 'order', question: `Order it for ${s.product.price}?`, options: ['approve', 'deny'] })
-  return await speak(`Added to cart: ${s.product.title}${vstr ? ` (${vstr})` : ''}, ${s.product.price}. Want me to order it? (approve / not yet)`)
+  const { choice } = await import('./uiBlocks.js')
+  return await speak(`Added to cart: ${s.product.title}${vstr ? ` (${vstr})` : ''}, ${s.product.price}. Order it?`, choice([{ label: `🛒 Order — ${s.product.price}`, value: 'approve' }, { label: 'Not yet', value: 'not yet' }]))
 }
 
 // ── HANDLE a user message during the session ─────────────────────────────────
@@ -229,6 +266,9 @@ const NEW_COMMAND = /^(play|pause|stop|skip|next song|open|close|launch|call|tex
 export async function handleShopMessage(message) {
   const s = S.getActive()
   if (!s) return { handled: false }
+  // While a payment is in flight, the ONLY thing that matters is the in-app approval (with CVV) — don't
+  // run the shop classifier over a stray message; just point Manvir at the app.
+  if (s.phase === 'paying') return { handled: true, reply: `I'm on the payment — approve it in the app (with your CVV) and I'll finish. Say "cancel" to stop.` }
   // Escape hatch: a clearly UNRELATED command (play music, book uber…) is NOT hijacked by the shop
   // session — it passes through to the normal brain, and the session stays alive for later.
   if (NEW_COMMAND.test(message.trim())) return { handled: false }
@@ -335,9 +375,9 @@ async function applyAnswer(cls, s) {
     S.clearPending(); S.setPhase('in_cart')
     return await speak(`No rush — it's in your cart whenever you want it.`)
   }
-  // PAY approval step
+  // PAY retry — if payment was parked (denied / no CVV / form not found), "pay"/"try again" re-runs it.
   if (p.field === 'pay') {
-    if (/^(approve|yes|ok|pay|go|do it|sure)/i.test(cls.value || '')) return await placeOrder()
+    if (/^(approve|yes|ok|pay|go|do it|sure|try again|retry)/i.test(cls.value || '')) return await proceedToPayApproval()
     S.clearPending()
     return await speak(`Held off on payment — it's sitting ready at checkout for whenever.`)
   }
@@ -409,24 +449,27 @@ async function runSubLoop(query, s) {
 }
 
 // ── Order / pay / place (approval-gated; never types CVV/OTP) ────────────────
+// Drive to the payment page, then PAY generically: the app approval (with CVV) is the gate, and Junior
+// fills the card + handles the bank OTP itself. Works on any store (Amazon/Flipkart/…) — no store-specific
+// pay code. Manvir: "generic paying system for all sites; ask my permission in the app and pay itself."
 async function proceedToPayApproval() {
   const s = S.getActive(); if (!s) return
   const web = await import('./webAgent.js')
-  const { page } = await S.ensureOnProduct(s, { selectVariant: web.selectVariant })
-  S.setPhase('awaiting_pay_ok')
-  if (page) await web.runWebTask(`Proceed toward checkout: click "Proceed to Buy" / "Place order" / "Buy now" to reach the order-review/payment page. Do NOT confirm payment. Done when the review/payment page shows.`, { ctx: S.getLive(s.id)?.ctx, page, keepOpen: true, maxSteps: 8, allow: ['click'] })
-  S.update({ order: true })
-  S.setPending({ field: 'pay', question: `Pay ${s.product.price} now?`, options: ['approve', 'deny'] })
-  return await speak(`Order's ready at checkout. Pay ${s.product.price}? I'll use your saved method — I never type your card/CVV/OTP, you confirm that bit. (approve / not yet)`)
-}
+  // Use the LIVE page as-is (it's on the cart after add-to-cart) — don't force back to the product page,
+  // which made ensureOnProduct think it drifted and rebuild into a profile-lock. Only rebuild if truly gone.
+  let { ctx, page } = S.getLive(s.id) || {}
+  if (!page || page.isClosed()) { const r = await S.ensureOnProduct(s, { selectVariant: web.selectVariant }); page = r.page; ctx = r.ctx || ctx; S.setLive(s.id, { ctx, page }) }
+  if (!page) return await speak(`Browser's tied up — say "continue" and I'll take it to checkout.`)
+  S.update({ order: true }); S.setPhase('paying'); S.clearPending()   // no chat 'approve' pending — the pay approval is the in-app gate
+  // Reach the order-review / payment page (don't submit).
+  await web.runWebTask(`Proceed to checkout: click "Proceed to Buy" / "Place order" / "Buy now" / "Continue" / "Checkout" until the ORDER REVIEW or PAYMENT page appears. Do NOT confirm payment.`, { ctx: S.getLive(s.id)?.ctx, page, keepOpen: true, maxSteps: 10, allow: ['click'] })
 
-async function placeOrder() {
-  const s = S.getActive(); if (!s) return
-  const web = await import('./webAgent.js')
-  const { page } = await S.ensureOnProduct(s, { selectVariant: web.selectVariant })
-  if (page) await web.runWebTask(`Place the order: click "Place order" / "Pay now" / "Confirm order". IMPORTANT: if it asks for a card CVV, OTP, or PIN, STOP and say done — do NOT type it. Done when placed OR a CVV/OTP/PIN is requested.`, { ctx: S.getLive(s.id)?.ctx, page, keepOpen: true, maxSteps: 6, allow: ['click'] })
-  S.setPhase('ordered'); S.clearPending()
-  const reply = await speak(`Done — order placed for ${s.product.title}, ${s.product.price}. If a card OTP/CVV pops up, enter it to finish; otherwise you're all set. 🎉`)
-  setTimeout(() => S.closeSession(), 5000)
-  return reply
+  const merchant = (() => { try { return new URL(s.product.url).hostname.replace(/^www\./, '').split('.')[0] } catch { return 'the store' } })()
+  await speak(`At the payment page for ${s.product.price}. I've asked for your OK in the app — approve with your card's CVV and I'll pay. (I never store the CVV.)`)
+
+  const { payGeneric } = await import('./payFlow.js')
+  const res = await payGeneric(page, { amount: s.product.price, amountNum: s.product.priceNum, merchant, item: (s.product.title || '').slice(0, 40), otpHint: merchant })
+  if (res.status === 'paid' || res.status === 'submitted_unconfirmed') { S.setPhase('ordered'); setTimeout(() => S.closeSession(), 6000) }
+  else S.setPhase('awaiting_pay_ok')   // denied / no-card / form-not-found / mismatch → stays parked, honest message
+  return await speak(res.message)
 }

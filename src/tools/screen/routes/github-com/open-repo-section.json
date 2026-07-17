@@ -1,0 +1,14 @@
+{
+  "host": "github.com",
+  "name": "open-repo-section",
+  "goalTemplate": "On GitHub, open the {section} section of the {repo} repository",
+  "startUrl": "https://github.com/",
+  "endUrl": "https://github.com/pytorch/pytorch/issues",
+  "steps": [
+    { "action": "fill", "slot": "repo", "role": "AXTextField", "label": "Search", "text": "pytorch/pytorch", "submit": true },
+    { "action": "click", "role": "AXLink", "label": "pytorch/pytorch", "url": "https://github.com/pytorch/pytorch" },
+    { "action": "open_section", "sectionSlot": "section", "example": "Issues", "explore": true }
+  ],
+  "recordedAt": null,
+  "version": 2
+}

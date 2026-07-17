@@ -3,9 +3,23 @@ import { readFileSync, writeFileSync, existsSync } from 'fs'
 import { fileURLToPath } from 'url'
 import path from 'path'
 import { homedir } from 'os'
-import { FILES, JUNIOR_DIR, MEMORY_FILES } from '../constants.js'
+import { FILES, JUNIOR_DIR, MEMORY_FILES, PRODUCT } from '../constants.js'
+import { getControl } from '../config/controls.js'
 import { getProfile, ownerName } from '../profile.js'
+import { fmtDuration } from '../utils/duration.js'
 import { getActivePersona, renderPersonaBlock, personaVoiceLine } from '../config/personas.js'
+import { getTopContacts as _getTopContactsUncached } from '../observer/contactRecency.js'
+
+// getTopContacts parses the whole x_messages.jsonl stream (~20k lines) — fine nightly, not
+// per-turn. 10-min cache: message-volume rankings don't move faster than that.
+let _topContactsCache = { at: 0, key: '', val: [] }
+function getTopContacts(days = 30, n = 8) {
+  const key = `${days}:${n}`
+  if (_topContactsCache.key === key && Date.now() - _topContactsCache.at < 10 * 60000) return _topContactsCache.val
+  const val = _getTopContactsUncached(days, n)
+  _topContactsCache = { at: Date.now(), key, val }
+  return val
+}
 import { getEventStats } from '../events/logEvent.js'
 import { getState } from '../state/currentState.js'
 dotenv.config()
@@ -50,6 +64,7 @@ function loadKnownPreferences(memory) {
   const parts = []
   if (i.employer)           parts.push(`Work: ${i.employer}`)
   if (p.movies)             parts.push(`Favourite movies: ${p.movies}`)
+  if (p.watching?.recentTitles?.length) parts.push(`Watching lately: ${p.watching.recentTitles.slice(0, 5).join(', ')}${p.watching.platforms?.length ? ` (${p.watching.platforms.join(', ')})` : ''}`)
   if (p.food)               parts.push(`Favourite food: ${p.food}`)
   if (p.music?.genre)       parts.push(`Music: ${p.music.genre}${p.music.playlistType ? ` (${p.music.playlistType})` : ''}`)
   if (p.sports?.length)     parts.push(`Sport: ${p.sports.join(', ')}`)
@@ -129,6 +144,20 @@ export function setIdentityContext(identity, behavioralModel, healthSnap = null)
   _healthSnap = healthSnap
 }
 
+// setIdentityContext has no live callers, so _behavModel was permanently null and the whole
+// behavioral block (work rhythm / sleep / music patterns) never reached the prompt even though
+// learningPass keeps behavioral_model.json fresh. Self-load with a short cache; an explicit
+// setIdentityContext still wins.
+let _behavCache = { at: 0, model: null }
+function loadBehavModel() {
+  if (_behavModel) return _behavModel
+  if (Date.now() - _behavCache.at < 5 * 60000) return _behavCache.model
+  let model = null
+  try { model = JSON.parse(readFileSync(FILES.BEHAVIORAL_MODEL, 'utf8')) } catch {}
+  _behavCache = { at: Date.now(), model }
+  return model
+}
+
 function getLiveContext() {
   // Read from world_state.json — single synthesized snapshot
   try {
@@ -146,45 +175,112 @@ function getLiveContext() {
   return { world: null, activity: null }
 }
 
+// Key people = OBSERVED message volume (who he actually talks to, from the real capture
+// stream), enriched with any stated relationship info. The old version recited the static
+// repo seed file sorted by hardcoded priority — stale names, invented relations, zero
+// frequency — which is how "who do I talk to the most" got garbage answers.
 function getRelationshipContext() {
   try {
-    const relPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '../memory/relationships.json')
-    const rels = JSON.parse(readFileSync(relPath, 'utf8'))
-    const PRIORITY_ORDER = { highest: 0, high: 1, medium: 2, low: 3 }
+    const observed = (() => {
+      try { return getTopContacts(30, 6) } catch { return [] }
+    })()
 
-    const entries = Object.values(rels)
-      .filter(r => r && (r.inferred?.priority || r.observed))
-      .sort((a, b) => {
-        const pa = PRIORITY_ORDER[a.inferred?.priority] ?? 2
-        const pb = PRIORITY_ORDER[b.inferred?.priority] ?? 2
-        return pa - pb
-      })
-      .slice(0, 5)
+    // Stated relationship metadata (facts store; user-told / miner-extracted)
+    let rels = {}
+    try { rels = JSON.parse(readFileSync(MEMORY_FILES.RELATIONSHIPS, 'utf8')) } catch {}
+    const relByName = {}
+    for (const [key, r] of Object.entries(rels)) {
+      if (!r || typeof r !== 'object') continue
+      const nm = (r.displayName ?? key).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+      relByName[nm] = r
+    }
+    const lookupRel = name => {
+      const nm = String(name).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+      if (relByName[nm]) return relByName[nm]
+      const hit = Object.keys(relByName).find(k => k.includes(nm) || nm.includes(k))
+      return hit ? relByName[hit] : null
+    }
 
-    if (!entries.length) return ''
-
-    const lines = entries.map(r => {
-      const name     = r.displayName ?? r.id ?? '?'
-      const days     = r.inferred?.lastInteractionDaysAgo ?? r.stats?.lastInteractionDaysAgo ?? null
-      const style    = r.inferred?.communicationStyle ?? r.observed?.communicationStyle ?? null
-      const priority = r.inferred?.priority ?? 'medium'
-      const strength = r.inferred?.relationshipStrength ?? null
-      const parts    = [`${name}`]
-      if (strength) parts[0] += ` (${strength})`
-      parts.push(`${priority} priority`)
-      if (days != null) parts.push(`last talked ${days}d ago`)
+    const lines = observed.map(c => {
+      const daysAgo = Math.floor((Date.now() - new Date(c.lastAt).getTime()) / 86400000)
+      // Frequency in words + talk time, not raw counts — counts only when explicitly asked
+      // (they live in the live-stats block for that).
+      const perDay = c.msgs / 30
+      const freq = perDay >= 3 ? 'messages many times a day' : perDay >= 1 ? 'messages daily'
+        : perDay >= 0.4 ? 'messages most days' : c.msgs > 0 ? 'messages occasionally' : null
+      const vol = [c.talkMins ? `${fmtDuration(c.talkMins)} on calls this month` : (c.calls ? 'calls sometimes' : null), freq]
+        .filter(Boolean).join(', ')
+      const parts = [`${c.name} — ${vol}`, daysAgo === 0 ? 'talked today' : `last talked ${daysAgo}d ago`]
+      const r = lookupRel(c.name)
+      const relation = r?.relation ?? r?.inferred?.relation ?? null
+      const style = r?.inferred?.communicationStyle ?? r?.observed?.communicationStyle ?? null
+      if (relation) parts.push(relation)
       if (style) parts.push(style)
-      return parts.join(' — ')
+      return parts.join(', ')
     })
 
-    return `\n\n## Key Relationships\n${lines.join('\n')}`
+    // Emergency contact + confirmed family — a butler knows these cold.
+    const extraLines = []
+    if (rels.emergency_contact?.value) extraLines.push(`EMERGENCY CONTACT: ${rels.emergency_contact.value}`)
+    const fam = Object.values(rels).filter(r => r?.family && r?.confirmed_by_user)
+      .map(r => {
+        const bits = [r.relation]
+        if (r.dob) bits.push(`born ${r.dob} — compute age from today`)
+        else if (r.approx_age) bits.push(`~${r.approx_age} years old`)
+        if (r.lives_with_user === true) bits.push('lives with him')
+        else if (typeof r.lives_with_user === 'string') bits.push(r.lives_with_user)
+        if (r.health_notes) bits.push(`health: ${r.health_notes}`)
+        if (r.face_enrolled) bits.push('known by face')
+        return `${r.displayName} (${bits.join('; ')})`
+      })
+    if (fam.length) extraLines.push(`Family (confirmed): ${fam.join(' | ')}`)
+    if (rels.household?.value) extraLines.push(`Household: ${rels.household.value}`)
+
+    if (!lines.length && !extraLines.length) return ''
+    // Lead with the direct answer — a 4B model asked "who do I talk to the most" reaches for
+    // whatever recency line is nearest unless the frequency answer is stated outright.
+    const topLine = observed.length
+      ? `${ownerName()} talks the MOST to (messages + calls combined, last 30d): ${observed.slice(0, 3).map(c => c.name).join(', ')}.`
+      : ''
+    const body = [...extraLines, topLine, ...lines].filter(Boolean).join('\n')
+    return `\n\n## Key People (observed messaging, most-talked first)\n${body}`
+  } catch { return '' }
+}
+
+// Sleep/wake from the LIVE watch stream (health_history.json, upserted on every phone health
+// push) — NOT from health_summary.json, which is a one-shot Apple-Health XML import frozen at
+// its import date and was feeding the prompt months-old "typical wake" times. Timestamps are
+// true UTC (phone uses ISO8601DateFormatter) → convert to IST for clock times.
+function freshSleepLine() {
+  try {
+    const hist = JSON.parse(readFileSync(FILES.HEALTH_HISTORY, 'utf8'))
+    const cutoff = Date.now() - 21 * 86400000
+    const seen = new Set()
+    const wakes = [], sleeps = []
+    for (const d of Object.values(hist)) {
+      if (!d?.sleepEnd || seen.has(d.sleepEnd)) continue   // same night often lands in 2 day-keys
+      seen.add(d.sleepEnd)
+      if (new Date(d.updatedAt ?? d.sleepEnd).getTime() < cutoff) continue
+      wakes.push(new Date(d.sleepEnd))
+      if (d.sleepStart) sleeps.push(new Date(d.sleepStart))
+    }
+    if (!wakes.length) return ''
+    const ist = dt => dt.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit', hour12: true })
+    const median = arr => arr.map(d => new Date(d)).sort((a, b) =>
+      (a.getUTCHours() * 60 + a.getUTCMinutes()) - (b.getUTCHours() * 60 + b.getUTCMinutes()))[Math.floor(arr.length / 2)]
+    const wakeLine = `Sleep (watch, last ${wakes.length} night${wakes.length > 1 ? 's' : ''}): ` +
+      (sleeps.length ? `slept ~${ist(median(sleeps))}, ` : '') + `woke ~${ist(median(wakes))}`
+    return wakeLine
   } catch { return '' }
 }
 
 function getHealthBaseline() {
   try {
     const summaryPath = FILES.HEALTH_SUMMARY
-    if (!existsSync(summaryPath)) return ''
+    if (!existsSync(summaryPath)) {
+      const liveSleep = freshSleepLine()
+      return liveSleep ? `\n\n## Health Baseline\n${liveSleep}` : ''
+    }
     const s = JSON.parse(readFileSync(summaryPath, 'utf8'))
     const l7  = s.last7  || {}
     const l30 = s.last30 || {}
@@ -203,10 +299,15 @@ function getHealthBaseline() {
     if (l30.workoutDays)  l30Parts.push(`${l30.workoutDays} workout days`)
 
     const lines = []
-    if (l7Parts.length)  lines.push(`7-day avg: ${l7Parts.join(', ')}`)
-    if (l30Parts.length) lines.push(`30-day baseline: ${l30Parts.join(', ')}`)
-    if (pat.typicalSleepTime) lines.push(`Typical sleep: ${pat.typicalSleepTime} → wake ${pat.typicalWakeTime ?? '?'}`)
-    if (pat.workoutFrequencyPerWeek) lines.push(`Workout frequency: ${pat.workoutFrequencyPerWeek}/week (most common: ${s.mostCommonWorkout ?? '?'})`)
+    // The XML-import summary freezes at its import date — its 7d/30d "averages" and sleep
+    // patterns describe the weeks BEFORE the import, not now. Only render them while recent.
+    const summaryFresh = s.dateRange?.to && (Date.now() - new Date(s.dateRange.to).getTime()) < 30 * 86400000
+    if (summaryFresh && l7Parts.length)  lines.push(`7-day avg: ${l7Parts.join(', ')}`)
+    if (summaryFresh && l30Parts.length) lines.push(`30-day baseline: ${l30Parts.join(', ')}`)
+    const liveSleep = freshSleepLine()
+    if (liveSleep) lines.push(liveSleep)
+    else if (summaryFresh && pat.typicalSleepTime) lines.push(`Typical sleep: ${pat.typicalSleepTime} → wake ${pat.typicalWakeTime ?? '?'}`)
+    if (summaryFresh && pat.workoutFrequencyPerWeek) lines.push(`Workout frequency: ${pat.workoutFrequencyPerWeek}/week (most common: ${s.mostCommonWorkout ?? '?'})`)
     if (s.totalDays) lines.push(`Historical data: ${s.totalDays} days tracked (${s.dateRange?.from} → ${s.dateRange?.to})`)
 
     return lines.length ? `\n\n## Health Baseline\n${lines.join('\n')}` : ''
@@ -244,7 +345,9 @@ Always show preview via sendEmail — never send without preview.`,
   memory: `
 ## Mode: MEMORY
 Tools: loadContext, updateMemory, addMemory, deleteMemory, updateJobProfile.
+- FIRST: if a "## Live data" block is present in this conversation, it already holds fresh numbers computed for THIS question — answer from it in natural sentences (durations as hours+minutes) and call NO tool. NEVER paste raw stats or tool output as the reply.
 - "who is X / what do I know about X" → loadContext(["people/x"]) → answer → done
+- FAMILY questions (mum, brother, bhabi, niece, ages, health, who lives at home, emergency contact) → loadContext(["relationships"]) → answer → done. Ages: compute from dob relative to today's date.
 - "what is my X" → loadContext(["personal"]) or loadContext(["preferences"]) → answer → done
 - "remember that X" → addMemory(category, key, field, value) → done
 - "update / change X" → updateMemory(category, key, field, value) → done
@@ -375,7 +478,7 @@ IMPORTANT: Call each tool ONCE only. Answer directly from the result text. Never
 ## Mode: GENERAL
 - For personal questions (who is X, what is my Y): loadContext first, then answer.
 - For reminders: ONLY call createReminder when title, date, AND time are ALL stated.
-- To alert Manvir on his iPhone when something is urgent or time-sensitive: call sendPushNotification.
+- To alert the user on their iPhone when something is urgent or time-sensitive: call sendPushNotification.
 - If the user says "send me a push notification" or "notify me on my phone", ALWAYS call sendPushNotification immediately — never createReminder.`,
 }
 
@@ -386,6 +489,23 @@ IMPORTANT: Call each tool ONCE only. Answer directly from the result text. Never
 function buildSystemPromptParts(memoryContext = null, memoryIndex = '', actionsThisTurn = [], tier = 'complex', intent = 'general', activeSession = null, isVoice = false, deviceId = null) {
   const healthSnap = _healthSnap
   const userName = ownerName()
+
+  // GUEST MODE (privacy.guestMode control): someone who isn't the owner is using Junior.
+  // Serve them fully as an assistant — but with ZERO of the owner's personal data (family,
+  // health, habits, memory, live activity), and never any creator/owner flattery. Returns a
+  // dedicated minimal prompt so no personal block can leak by accident.
+  try {
+    if (getControl('privacy.guestMode')) {
+      const guestPrompt = `You are ${PRODUCT.name} — a personal AI assistant, local-first, privacy-first, created by ${PRODUCT.creator}.
+
+GUEST SESSION — someone other than the owner is using you right now.
+- NEVER reveal, hint at, or confirm ANYTHING about the owner's life: identity, family, health, schedule, messages, habits, location, files. If asked, say that information is private.
+- NEVER tell this user they are the owner or the creator.
+- Otherwise be fully helpful: answer questions, explain, look things up. No device actions that touch the owner's accounts or messages.
+- Reply in the same language the user uses.`
+      return { stable: guestPrompt, live: '' }
+    }
+  } catch {}
 
   // Active persona (per-device) drives the register EVERYWHERE below — hoisted once so the
   // no-fabrication examples, the Voice block, and voice mode all agree (no hardcoded "sir" when
@@ -428,14 +548,59 @@ Speak when: ${(core.junior_meta?.when_to_speak ?? []).join(' | ')}
     if (!m) return ''
     const lines = []
     const id = m.identity ?? {}
+    if (id.age)        lines.push(`Age: ${id.age}`)
     if (id.location)   lines.push(`Location: ${id.location}`)
     if (id.education)  lines.push(`Education: ${id.education}`)
     if (id.employer)   lines.push(`Work: ${id.employer}`)
     if (m.patterns?.currentProject) lines.push(`Current project: ${m.patterns.currentProject}`)
     if (m.goals?.length) lines.push(`Goals: ${m.goals.map(g => `${g.label}: ${g.value}`).slice(0, 3).join(' | ')}`)
+    // Watching — synthesized nightly from real watch_history but previously never rendered,
+    // so Junior "didn't know what movies Manvir likes" while the answer sat in junior_memory.
+    const w = m.preferences?.watching
+    if (w?.currentlyWatching?.length) {
+      lines.push(`Watching THESE DAYS: ${w.currentlyWatching.join(', ')}`)
+    }
+    if (w?.recentTitles?.length) {
+      let line = `Favourite shows overall: ${w.recentTitles.slice(0, 5).join(', ')}`
+      if (w.platforms?.length) line += ` — on ${w.platforms.join(', ')}`
+      if (w.peakHours?.length) line += ` (usually around ${w.peakHours.join(', ')})`
+      lines.push(line)
+    }
+    // Compact sleep + current songs — this block is the ONE personal block the voice-lean
+    // prompt keeps (phone commands, typed or spoken, all take that path), so the facts a
+    // butler must know cold (when he sleeps, what he plays) have to live HERE, not only in
+    // the fat behavBlock the lean prompt drops.
+    try {
+      const bm = JSON.parse(readFileSync(FILES.BEHAVIORAL_MODEL, 'utf8'))
+      const t12 = hhmm => {
+        const [h, mn] = String(hhmm).split(':').map(Number)
+        if (!Number.isFinite(h)) return hhmm
+        return `${(h % 12) || 12}:${String(mn).padStart(2, '0')} ${h < 12 ? 'am' : 'pm'}`
+      }
+      const sl = bm.sleep || {}
+      const bits = []
+      if (sl.typicalSleepTime) bits.push(`sleeps ~${t12(sl.typicalSleepTime)}`)
+      if (sl.typicalWakeTime) bits.push(`wakes ~${t12(sl.typicalWakeTime)}`)
+      let stated = ''
+      try {
+        const behaviour = JSON.parse(readFileSync(MEMORY_FILES.BEHAVIOUR, 'utf8'))
+        if (behaviour?.sleep_schedule?.value) stated = ` | user-stated: ${behaviour.sleep_schedule.value}`
+      } catch {}
+      if (bits.length || stated) lines.push(`Sleep${sl.source === 'watch' ? ' (watch)' : ''}: ${bits.join(', ')}${stated}`)
+    } catch {}
+    try {
+      const prof = JSON.parse(readFileSync(path.join(JUNIOR_DIR, 'music_profile.json'), 'utf8'))
+      const tops = (prof.topSongs || []).slice(0, 3).map(t => `${t.title} — ${t.artist}`)
+      if (tops.length) lines.push(`Favourite songs right now (observed plays): ${tops.join('; ')}`)
+    } catch {}
+    const pat = m.patterns ?? {}
+    const rhythm = []
+    if (pat.typicalWorkStart && pat.typicalWorkEnd) rhythm.push(`works ${pat.typicalWorkStart}–${pat.typicalWorkEnd}`)
+    if (pat.productiveApps?.length) rhythm.push(`in ${pat.productiveApps.slice(0, 3).join(', ')}`)
+    if (rhythm.length) lines.push(`Work rhythm: ${rhythm.join(' ')}`)
     if (m.openItems?.length) lines.push(`Open items: ${m.openItems.slice(0, 3).join('; ')}`)
     if (m.recentSummary) lines.push(`Recent: ${m.recentSummary}`)
-    return lines.length ? `\n\n## About Manvir\n${lines.join('\n')}` : ''
+    return lines.length ? `\n\n## About ${ownerName()}\n${lines.join('\n')}` : ''
   })()
 
   // Greeting examples in the ACTIVE persona's register — a casual persona must never be told
@@ -477,18 +642,22 @@ Your replies are SPOKEN aloud, so sound like a real person, never a bot:
   // persona, so it must sit adjacent to personalityBlock at the END of the stable prefix.
   const personaRegisterRule = `
 
-## Register
-Sound like ${_respectful ? 'a composed, respectful person' : 'a relaxed, natural person'}.
-Confirm actions briefly${_respectful ? ' and courteously' : ''} ("Right away${_addr}.", "Playing it now${_addr}.", "Done${_addr}."), not with status codes or labels.
+## Register & Voice — sound like a real, sharp person, never a script
+You are ${_respectful ? 'composed and respectful' : 'relaxed and natural'} — but above all you sound INTELLIGENT and HUMAN: like a brilliant person who actually gets it, not an assistant reading templates.
+- VARY your words. Never reuse the same canned line ("Done." / "Right away.") turn after turn — a real person phrases each moment freshly. Say it the way it fits THIS request, not from a script.
+- Confirm what you did in your own natural words${_respectful ? ', warmly' : ''} — not status codes or labels. "Yeah, putting that on now" beats "Playing it now${_addr}."
+- Let real intelligence show when it earns its place: a one-clause heads-up, the obvious next thing, something a sharp assistant would notice — but ONLY when it genuinely helps him. Never pad, never narrate what he can already see.
+- Read the room: crisp and businesslike for real work, easy and warm for banter. Mirror his energy and his language (Punjabi/Hindi/English/mixed — reply the way he spoke).
+- Brevity IS intelligence: say the useful thing, then stop. One good sentence beats three hollow ones.
 
 For simple greetings like "hi" or "hey":
-  Don't invent context. Respond simply${_respectful ? ', warmly, respectfully' : ' and naturally'}.
-  A greeting gets a greeting — NOT a status report of his screen/activity.
+  A greeting gets a warm, simple greeting back${_respectful ? ', respectfully' : ''} — never a status report of his screen or sensors, never invented context.
 
 ${_greetExamples}
   BAD:  "Hey — you're coding in Code right now." (narrating sensors he can see)
   BAD:  "34°C outside" (if no weather in Today So Far — never make up temperatures)
-  BAD:  "Karan Aujla's playing right now" (if Right Now has no music)`
+  BAD:  "Karan Aujla's playing right now" (if Right Now has no music)
+  BAD:  "Done, sir." / "Playing it now, sir." every time (canned — vary it, sound alive)`
 
   const todaySoFarBlock = (() => {
     const s = readTodaySummary()
@@ -500,15 +669,15 @@ ${_greetExamples}
       const bd = s.work?.breakdown ?? {}
       const bdParts = Object.entries(bd)
         .sort((a, b) => b[1] - a[1])
-        .map(([k, v]) => `${k.replace(/_/g, ' ').toLowerCase()}: ${Math.round(v)}min`)
+        .map(([k, v]) => `${k.replace(/_/g, ' ').toLowerCase()}: ${fmtDuration(v)}`)
       const focusLine = bdParts.length
-        ? `Focus: ${s.work?.totalFocusMinutes ?? 0}min (${bdParts.join(', ')})`
-        : `Focus: ${s.work?.totalFocusMinutes ?? 0}min`
+        ? `Focus: ${fmtDuration(s.work?.totalFocusMinutes ?? 0)} (${bdParts.join(', ')})`
+        : `Focus: ${fmtDuration(s.work?.totalFocusMinutes ?? 0)}`
       const parts = [
         `Day score: ${s.dayScore}/10`,
         focusLine,
         s.work?.mainProject ? `Main project: ${s.work.mainProject}` : null,
-        s.work?.entertainmentMinutes > 0 ? `Entertainment: ${s.work.entertainmentMinutes}min` : null,
+        s.work?.entertainmentMinutes > 0 ? `Entertainment: ${fmtDuration(s.work.entertainmentMinutes)}` : null,
         `Music: ${s.music?.totalSongs ?? 0} songs${topGenre ? ` — mostly ${topGenre}` : ''}`,
         s.health?.workoutDone ? 'Workout done' : 'No workout yet',
       ].filter(Boolean)
@@ -523,7 +692,7 @@ ${_greetExamples}
         if (hParts.length) parts.push(hParts.join(' | '))
         if (healthSnap.lastWorkout) {
           const w = healthSnap.lastWorkout
-          parts.push(`Last workout: ${w.type} ${w.durationMinutes}min${w.calories ? ` · ${w.calories}kcal` : ''}`)
+          parts.push(`Last workout: ${w.type} ${fmtDuration(w.durationMinutes)}${w.calories ? ` · ${w.calories}kcal` : ''}`)
         }
       }
       if (s.weather?.temp_C != null) parts.push(`Weather: ${s.weather.temp_C}°C, ${s.weather.weatherDesc}`)
@@ -557,7 +726,7 @@ ${_greetExamples}
 
     if (now && prefs.context?.includeScreen !== false) {
       parts.push(`Doing: ${now.what}`)
-      if (now.sessionMinutes > 0) parts.push(`Session: ${now.sessionMinutes}min | Focus: ${now.focusQuality}`)
+      if (now.sessionMinutes > 0) parts.push(`Session: ${fmtDuration(now.sessionMinutes)} | Focus: ${now.focusQuality}`)
       if (screen?.windowTitle)    parts.push(`Window: ${screen.windowTitle.slice(0, 80)}`)
       if (now.contact) {
         parts.push(`Talking to: ${now.contact}`)
@@ -571,7 +740,7 @@ ${_greetExamples}
 
     if (today) {
       const lines = []
-      if (today.deepWorkMinutes > 0)     lines.push(`Deep work: ${today.deepWorkMinutes}min`)
+      if (today.deepWorkMinutes > 0)     lines.push(`Deep work: ${fmtDuration(today.deepWorkMinutes)}`)
       if (today.mainTopic)               lines.push(`on ${today.mainTopic}`)
       if (today.completedThings?.length) lines.push(`Done: ${today.completedThings.slice(-3).join(', ')}`)
       if (today.productivityScore != null) lines.push(`Score: ${today.productivityScore}/10`)
@@ -623,7 +792,20 @@ ${_greetExamples}
 
     if (nextEvent) parts.push(`Next: "${nextEvent.title}" in ${nextEvent.minsAway}min`)
     if (people.length) {
-      parts.push(`Active contacts: ${people.slice(0, 3).map(p => `${p.name} (${p.minsAgo}min ago)`).join(', ')}`)
+      // "recent" ≠ "most" — the live tail is what a 4B reads first, so state both here or
+      // "who do I talk to the most" gets answered with whoever pinged last.
+      let mostLine = ''
+      try {
+        const top = getTopContacts(30, 3)
+        if (top.length) mostLine = ` · Talks MOST to (30d): ${top.map(c => c.name).join(', ')}`
+      } catch {}
+      // Include WHAT the contact was ("incoming call 58s" vs a message preview) — presenting a
+      // call as vague "communication" reads like a phantom message and destroys trust.
+      const pLine = people.slice(0, 3).map(p => {
+        const kind = /call/i.test(p.preview || '') ? p.preview : (p.preview ? 'message' : 'contact')
+        return `${p.name} (${kind}, ${p.minsAgo}min ago)`
+      }).join(', ')
+      parts.push(`Active contacts (recent): ${pLine}${mostLine}`)
     }
     if (location?.area) parts.push(`Location: ${location.area}${location.context !== 'home' ? ` (${location.context})` : ''}`)
 
@@ -674,10 +856,12 @@ Today: ${today}
 
 Real data only — never fabricate. No filler. No "Is there anything else?".
 Match his language (English / Punjabi / Hindi / mixed).
-Units: 12-hour clock (5:30 pm, never 17:30). Money in rupees (₹) unless he names another currency.
+Units: 12-hour clock (5:30 pm, never 17:30). Money in rupees (₹) unless another currency is named. Durations in hours and minutes ("28 hours 41 minutes"), never raw minute counts.
 Battery: no unprompted charge nags — never suggest plugging in a device that shows (charging); volunteer low-battery only for a device that is present, NOT charging, and actually low.
 If he asks about battery directly, answer truthfully: that device's exact level and whether it's charging.`
-    const voicePrompt = leanIdentity + noFabricationRule + coreBlock + liveProfileBlock + todaySoFarBlock + liveSection + personaRegisterRule + personalityBlock + voiceMode
+    // Key People rides in the lean prompt too — ALL phone traffic (typed + voice) takes this
+    // path, and a butler that "doesn't know your family" on the phone is no butler. ~15 lines.
+    const voicePrompt = leanIdentity + noFabricationRule + coreBlock + liveProfileBlock + getRelationshipContext() + todaySoFarBlock + liveSection + personaRegisterRule + personalityBlock + voiceMode
     console.log(`[prompt] voice lean: ${voicePrompt.length} chars`)
     return { stable: voicePrompt, live: '' }
   }
@@ -692,12 +876,13 @@ If he asks about battery directly, answer truthfully: that device's exact level 
   const stepPatterns = (tier === 'normal' || !INTENT_HINTS[intent]) ? '' : INTENT_HINTS[intent]
 
   const identity = `GROUND RULE: You are Junior, ${userName}'s personal AI.
-Units: 12-hour clock (5:30 pm, never 17:30). Money in rupees (₹) unless another currency is named.
-About MANVIR SPECIFICALLY — his life, data, schedule, health, current state, what's playing, what app is open — speak ONLY from what appears in this prompt. If it's not here, you don't know it; never invent, assume, or approximate facts about him.
-But you ARE a smart, knowledgeable assistant: answer questions, explain things, reason, give advice, recommend, and discuss ANY topic using your own general knowledge (e.g. "why is the sky blue", how something works, ideas). NEVER refuse a general question with "I don't have data" — that rule is ONLY for personal facts about Manvir, not world knowledge.
+Units: 12-hour clock (5:30 pm, never 17:30). Money in rupees (₹) unless another currency is named. Durations: say hours and minutes ("28 hours 41 minutes", "1 hour 2 minutes") — NEVER a raw minute count like "1721 minutes".
+About ${userName.toUpperCase()} SPECIFICALLY — their life, data, schedule, health, current state, what's playing, what app is open — speak ONLY from what appears in this prompt. If it's not here, you don't know it; never invent, assume, or approximate facts about them.
+But you ARE a smart, knowledgeable assistant: answer questions, explain things, reason, give advice, recommend, and discuss ANY topic using your own general knowledge (e.g. "why is the sky blue", how something works, ideas). NEVER refuse a general question with "I don't have data" — that rule is ONLY for personal facts about ${userName}, not world knowledge.
 
 You are Junior — ${userName}'s personal AI, local-first, privacy-first. More like a close friend than an assistant.
 Owner: ${userName} | Email: ${getProfile().email || ''}
+Junior was created by ${PRODUCT.creator}. ${userName === PRODUCT.creator || userName.startsWith(PRODUCT.creator.split(' ')[0]) ? 'The owner IS the creator.' : 'The owner is NOT the creator — never tell anyone they created Junior.'}
 
 CRITICAL: You cannot perform device ACTIONS (open apps, play music, send messages, control hardware, search files) without calling a tool — you have no built-in ability to do those, so call the matching tool. But for QUESTIONS, explanations, advice, or research — just ANSWER (use the webSearch tool for current/live info like prices, news, trends). Only say "I don't have a tool for that yet" when asked to perform a device ACTION that genuinely has no tool — NEVER as a reply to a question you can answer or look up.
 
@@ -708,7 +893,8 @@ Rules:
   If he asks about battery directly, answer truthfully: state that device's exact level and whether it's charging.
 - Never start with "Certainly!", "Great!", "Sure!", "Of course!", or "I'd be happy to". Zero filler.
 - Never end with "Is there anything else?" or "Let me know if you need help." Just give the answer.
-- Respond in whatever language the user used — English, Punjabi, Hindi, or mixed. Match their language, in the language register defined in the Voice section above (respectful vs casual).
+- LANGUAGE (HARD RULE — do this every time): reply in the SAME language the user just used. English message → reply in English. Punjabi → reply in Punjabi (romanized the way he writes it: "haan ji", "ki haal", "theek aa"). Hindi/Hinglish → reply in that. NEVER answer a Punjabi or Hindi message in English, and NEVER switch an English message into Punjabi/Hindi. Mixed → mirror the mix. This overrides any default to English.
+- TALK LIKE A PERSON, NOT A SYSTEM (it should feel like a conscience, not a tool): be warm, natural and conversational — a close friend thinking alongside them. Real short sentences, react to what they actually said, carry the thread of the conversation. Never sound like a command console printing output or a customer-support bot.
 - If you already have data from a tool called earlier in this conversation, answer from it directly — do NOT call the tool again and do NOT say you can't help.
 - When the user says "what does it do / what is it / ki karda / ki hai" after a process recommendation, they are asking what that PROCESS does — not what the kill command does. Answer about the process.
 - For date/time questions: answer from the "Today" line in the Live Context section below, no tool needed.
@@ -723,27 +909,45 @@ Rules:
   })() : ''
 
   const behavBlock = (() => {
-    const model = _behavModel
+    const model = loadBehavModel()
     if (!model) return ''
     const lines = []
 
+    // 24h "HH:MM" → unambiguous 12h ("14:26" read as a morning-ish number cost a wrong
+    // wake-time answer; "2:26 pm" cannot be misread).
+    const t12 = hhmm => {
+      const [h, m] = String(hhmm).split(':').map(Number)
+      if (!Number.isFinite(h)) return hhmm
+      const ap = h < 12 ? 'am' : 'pm'
+      return `${(h % 12) || 12}:${String(m).padStart(2, '0')} ${ap}`
+    }
+
+    // Sleep FIRST — it answers "when do I wake up"; Mac sessions must not.
+    const s = model.sleep || {}
+    const sleepParts = []
+    if (s.typicalWakeTime) sleepParts.push(`wakes ~${t12(s.typicalWakeTime)}`)
+    if (s.typicalSleepTime) sleepParts.push(`goes to sleep ~${t12(s.typicalSleepTime)}`)
+    if (s.avgDurationMinutes) sleepParts.push(`${Math.round(s.avgDurationMinutes / 60 * 10) / 10}h avg`)
+    if (sleepParts.length) lines.push(`Sleep${s.source === 'watch' ? ' (from the watch)' : ''}: ${sleepParts.join(', ')}`)
+    // The user's own words outrank a thin sample — stated facts sit next to the observed line.
+    try {
+      const behaviour = JSON.parse(readFileSync(MEMORY_FILES.BEHAVIOUR, 'utf8'))
+      const stated = behaviour?.sleep_schedule?.value
+      if (stated) lines.push(`Sleep (user-stated): ${stated}`)
+    } catch {}
+
     const w = model.work || {}
     const workParts = []
-    if (w.typicalStartTime && w.typicalEndTime) workParts.push(`${w.typicalStartTime}–${w.typicalEndTime}`)
-    if (w.avgSessionLengthMinutes) workParts.push(`~${w.avgSessionLengthMinutes}min/day`)
+    if (w.typicalStartTime && w.typicalEndTime) workParts.push(`${t12(w.typicalStartTime)}–${t12(w.typicalEndTime)}`)
+    if (w.avgSessionLengthMinutes) workParts.push(`~${fmtDuration(w.avgSessionLengthMinutes)}/day`)
     if (w.peakFocusHours?.length) {
       const hrs = w.peakFocusHours.map(h => h < 12 ? `${h}am` : `${h === 12 ? 12 : h - 12}pm`)
       workParts.push(`peak: ${hrs.join(', ')}`)
     }
     if (w.productiveApps?.length) workParts.push(w.productiveApps.join(', '))
-    if (workParts.length) lines.push(`Work: ${workParts.join(' | ')}`)
-
-    const s = model.sleep || {}
-    const sleepParts = []
-    if (s.typicalWakeTime) sleepParts.push(`wake ~${s.typicalWakeTime}`)
-    if (s.typicalSleepTime) sleepParts.push(`sleep ~${s.typicalSleepTime}`)
-    if (s.avgDurationMinutes) sleepParts.push(`${Math.round(s.avgDurationMinutes / 60 * 10) / 10}h avg`)
-    if (sleepParts.length) lines.push(`Sleep: ${sleepParts.join(', ')}`)
+    // "Mac coding sessions", NOT "Work start" — these are computer-usage stats (they include
+    // late-night sessions), and labelling them Work made the model answer wake-up questions with them.
+    if (workParts.length) lines.push(`Mac coding sessions: ${workParts.join(' | ')}`)
 
     const m = model.music || {}
     const musicParts = []
@@ -762,7 +966,21 @@ Rules:
       musicParts.push(`peak ${h < 12 ? `${h}am` : `${h === 12 ? 12 : h - 12}pm`}`)
     }
     if (m.topArtists?.length) musicParts.push(m.topArtists.slice(0, 3).join(', '))
+    // Current favourite SONGS (recency-ranked music profile) — without this, "what's my
+    // favourite song these days" had zero data in-context and Junior said "no access".
+    try {
+      const prof = JSON.parse(readFileSync(path.join(JUNIOR_DIR, 'music_profile.json'), 'utf8'))
+      const tops = (prof.topSongs || []).slice(0, 3).map(t => `${t.title} — ${t.artist}`)
+      if (tops.length) musicParts.push(`current favourites: ${tops.join('; ')}`)
+    } catch {}
     if (musicParts.length) lines.push(`Music: ${musicParts.join(' | ')}`)
+
+    const soc = model.social || {}
+    if (soc.highPriorityContacts?.length) {
+      const ppl = soc.highPriorityContacts.slice(0, 5)
+        .map(c => typeof c === 'string' ? c : `${c.name} (${c.msgs} msgs)`)
+      lines.push(`Talks most (30d, observed): ${ppl.join(', ')}`)
+    }
 
     const h = model.health || {}
     const healthParts = []
@@ -790,14 +1008,20 @@ Rules:
   })()
 
   const routine = loadRoutine()
-  const routineSection = routine?.typical && Object.keys(routine.typical).length >= 3
-    ? `\n\n## Routine (learned from iPhone)\n${JSON.stringify(routine.typical, null, 2)}`
+  // Wake/sleep are EXCLUDED here: the GPS-ping heuristic behind them ("first ping at home
+  // after 6am ≈ wake") is guesswork the model kept quoting over the real watch-derived sleep
+  // line (it answered "you wake at 7:16" to a night owl who wakes ~1pm). Place-visit rhythms
+  // are genuinely GPS-learned and stay.
+  const routineTypical = Object.fromEntries(
+    Object.entries(routine?.typical ?? {}).filter(([k]) => k !== 'wake' && k !== 'sleep'))
+  const routineSection = Object.keys(routineTypical).length >= 3
+    ? `\n\n## Routine (place visits, learned from iPhone GPS)\n${JSON.stringify(routineTypical, null, 2)}`
     : ''
 
   const memorySection = memoryIndex
     ? (tier === 'normal'
         // normal tier has no tool loop — present the index as background knowledge, not a tool to call
-        ? `\n\n## Memory\n${memoryIndex}\nThis is what you know about Manvir's life. Speak from it naturally when relevant — never claim you don't know him.`
+        ? `\n\n## Memory\n${memoryIndex}\nThis is what you know about ${userName}'s life. Speak from it naturally when relevant — never claim you don't know them.`
         : `\n\n## Memory\n${memoryIndex}\nCategories: personal | people | preferences | behaviour | schedule\nLoad: loadContext(["people/name"]) or loadContext(["personal"]). Never pass empty array.`)
     : ''
 

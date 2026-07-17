@@ -104,6 +104,8 @@ export const REGISTRY = [
     aliases: ['screen memory', 'screen recall', 'screen history', 'screen text memory'] },
   { key: 'ambient.memory',       desc: 'Ambient conversation memory (room audio → searchable)', default: false,
     aliases: ['ambient memory', 'ambient recording', 'conversation memory', 'room memory', 'ambient mode'] },
+  { key: 'privacy.guestMode',    desc: 'Guest mode — Junior serves without ANY of the owner\'s personal data (family, habits, health, memory)', default: false,
+    aliases: ['guest mode', 'guest', 'privacy mode', 'private mode', 'someone else using'] },
   { key: 'proactive.priceWatch', desc: 'Price tracking on things you want to buy', default: true,
     aliases: ['price watch', 'price tracking', 'wishlist tracking', 'deal watch'] },
   { key: 'web.pilot',            desc: 'Junior driving a browser to do web tasks', default: true,

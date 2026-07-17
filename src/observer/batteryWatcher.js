@@ -151,7 +151,7 @@ function getBluetoothDeviceBatteries() {
 
 // ── Calendar: upcoming events in next N hours ─────────────────────────────────
 
-function getUpcomingEvents(withinHours = 3) {
+export function getUpcomingEvents(withinHours = 3) {
   try {
     const script = `
 tell application "Calendar"
@@ -203,11 +203,18 @@ async function check() {
 
   // ── Mac battery alerts ────────────────────────────────────────────────────
 
+  // ONCE PER DISCHARGE CYCLE, not per hour — the time-based cooldown re-nagged every hour of a
+  // long unplugged session (Manvir received ~100 "consider plugging in" messages). Seeing the
+  // Mac charging re-arms the alerts; until then, one "low" and one "critical" per discharge.
+  const _armedBefore = `${state.mac_low_armed}|${state.mac_critical_armed}`
+  if (mac?.charging) { state.mac_low_armed = true; state.mac_critical_armed = true }
   if (mac && !mac.charging) {
-    if (mac.level <= 10 && canFire(state, 'mac_critical', COOLDOWNS.mac_critical)) {
+    if (mac.level <= 10 && state.mac_critical_armed !== false && canFire(state, 'mac_critical', COOLDOWNS.mac_critical)) {
+      state.mac_critical_armed = false
       const timeNote = mac.timeRemaining ? ` (${mac.timeRemaining} left)` : ''
       alerts.push({ key: 'mac_critical', msg: `Mac battery critical: ${mac.level}%${timeNote}. Plug in now.` })
-    } else if (mac.level <= 25 && canFire(state, 'mac_low', COOLDOWNS.mac_low)) {
+    } else if (mac.level <= 25 && state.mac_low_armed !== false && canFire(state, 'mac_low', COOLDOWNS.mac_low)) {
+      state.mac_low_armed = false
       if (goingOutSoon) {
         const eventName = events[0]?.title || 'upcoming event'
         alerts.push({
@@ -275,7 +282,7 @@ async function check() {
     console.log(`[batteryWatcher] alert: ${alert.msg}`)
   }
 
-  if (alerts.length) writeState(state)
+  if (alerts.length || `${state.mac_low_armed}|${state.mac_critical_armed}` !== _armedBefore) writeState(state)
 
   // log current state for debugging
   const deviceSummary = btDevices.map(d => `${d.name}:${d.level}%`).join(', ')

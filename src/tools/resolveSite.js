@@ -21,6 +21,15 @@ const ALIASES = {
   chaupal: 'chaupal.com', 'chaupal tv': 'chaupal.com',   // chaupal.tv 301s to chaupal.com
   youtube: 'youtube.com', yt: 'youtube.com',
   amazon: 'amazon.in', flipkart: 'flipkart.com', myntra: 'myntra.com',
+  // SOCIAL — without these, "instagram" web-searched and resolved to meta.com (wrong site). Instant + exact.
+  instagram: 'instagram.com', insta: 'instagram.com', ig: 'instagram.com',
+  twitter: 'twitter.com', x: 'x.com', 'x.com': 'x.com',
+  facebook: 'facebook.com', fb: 'facebook.com', meta: 'meta.com',
+  threads: 'threads.net', reddit: 'reddit.com', linkedin: 'linkedin.com',
+  tiktok: 'tiktok.com', snapchat: 'snapchat.com', snap: 'snapchat.com',
+  pinterest: 'pinterest.com', quora: 'quora.com', discord: 'discord.com',
+  telegram: 'web.telegram.org', whatsapp: 'web.whatsapp.com',
+  github: 'github.com', gitlab: 'gitlab.com',
 }
 // Domains that are never the site the user meant (stores / socials / wikis / aggregators).
 const SKIP_HOST = /(?:play\.google|apps\.apple|itunes\.apple|wikipedia|fandom|facebook|instagram|twitter|x\.com|linkedin|reddit|justwatch|jiotv|imdb|youtube\.com\/watch)/i

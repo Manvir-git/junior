@@ -256,6 +256,13 @@ function analyseEvents(events) {
   const graph = {}
   // song key → count
   const songCounts = {}
+  // song key → recency-weighted score + last play. Raw all-time counts made "favourite song"
+  // immortal: a one-day binge months ago (Gudti, 13 plays on 2026-05-12, none since) permanently
+  // outranked what he actually plays now. Each play is worth 0.5^(ageDays/14) — a play today
+  // counts 1.0, two weeks old 0.5, two months old ~0.05 — so the crown follows his CURRENT taste.
+  const songScore = {}
+  const songLastPlay = {}
+  const nowMs = Date.now()
 
   const recentPlays = new Set()
   const recentSkips = new Set()
@@ -300,6 +307,9 @@ function analyseEvents(events) {
 
     // Song play counts
     songCounts[key] = (songCounts[key] || 0) + 1
+    const ageDays = Math.max(0, (nowMs - tsMs) / 86400000)
+    songScore[key] = (songScore[key] || 0) + Math.pow(0.5, ageDays / 14)
+    if (!songLastPlay[key] || tsMs > songLastPlay[key]) songLastPlay[key] = tsMs
 
     // Recency sets
     if (tsMs > cut48h) recentPlays.add(key)
@@ -404,14 +414,20 @@ function analyseEvents(events) {
   }
 
   // ── Top songs globally ─────────────────────────────────────────────────────
-  const topSongs = Object.entries(songCounts)
+  // Ranked by recency-weighted score (see songScore above), NOT raw all-time count.
+  const topSongs = Object.entries(songScore)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 40)
-    .map(([k, plays]) => {
+    .map(([k, score]) => {
       const sep   = k.indexOf('::')
       const title = k.slice(0, sep)
       const artist = k.slice(sep + 2)
-      return { title, artist, plays }
+      return {
+        title, artist,
+        plays: songCounts[k] ?? 0,
+        score: Math.round(score * 100) / 100,
+        lastPlayed: songLastPlay[k] ? new Date(songLastPlay[k]).toISOString().slice(0, 10) : null,
+      }
     })
 
   return {

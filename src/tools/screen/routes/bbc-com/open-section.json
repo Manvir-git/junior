@@ -1,0 +1,12 @@
+{
+  "host": "bbc.com",
+  "name": "open-section",
+  "goalTemplate": "On BBC, open the {section} section",
+  "startUrl": "https://www.bbc.com",
+  "endUrl": "https://www.bbc.com/news",
+  "steps": [
+    { "action": "open_section", "sectionSlot": "section", "example": "News", "explore": true }
+  ],
+  "recordedAt": null,
+  "version": 2
+}

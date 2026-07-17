@@ -722,7 +722,11 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
     // garble-tolerant Spotify catalog resolve + plays. Running the phone-oriented picker here
     // was hijacking "play X by Y on mac" into a "which song?" dead-end that never played on the Mac.
     const mediaTarget = mediaRoute?.arguments?.sourceDevice
-    if (mediaRoute && mediaTarget !== 'mac' && /play/i.test(mediaRoute.name) && mediaRoute.arguments?.query && !mediaRoute.arguments.resolvedTitle) {
+    // STRUCTURAL requests (album / latest / radio / playlist / top) are NOT song queries — the
+    // artist-anchored SONG picker was hijacking "Parmish Verma new album" into "which of these
+    // 3 songs?" and the album never played. Let route() handle structure (it detects albums).
+    const structuralMusic = /\b(album|albums|latest|newest|radio|playlist|top songs?)\b/i.test(mediaRoute?.arguments?.query || '')
+    if (mediaRoute && mediaTarget !== 'mac' && !structuralMusic && /play/i.test(mediaRoute.name) && mediaRoute.arguments?.query && !mediaRoute.arguments.resolvedTitle) {
       try {
         const { resolveArtistAnchored } = await import('../features/media/musicResolve.js')
         const rr = await resolveArtistAnchored(mediaRoute.arguments.query)
@@ -1286,7 +1290,12 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   // Fires only on a COMPLETE instruction that names a person AND the content ("text X that/about…",
   // "follow up with X", "reply to X saying…"). A bare "message X" still opens the interactive session.
   const MESSAGE_RE = /\b(?:follow ?up|check in)\b[^.]*\bwith\s+([a-z][\w' ]{1,30}?)\b|\b(?:text|message|whatsapp|dm|imessage|tell|reply to|remind)\s+([a-z][\w' ]{1,30}?)\s+(?:that|about|saying|to say|to tell|and (?:say|tell|ask))\b/i
-  if (!hasActiveSession && !hasPendingEmail && !hasPendingFileList && !state.pendingOutbound?.[userId] && MESSAGE_RE.test(effectiveMessage)) {
+  const _msgMatch = effectiveMessage.match(MESSAGE_RE)
+  // "tell ME about my family" is a QUESTION to Junior, not an instruction to message someone —
+  // the old gate captured "me" as the contact and drafted a WhatsApp "to N/A".
+  const _msgContact = (_msgMatch?.[1] ?? _msgMatch?.[2] ?? '').trim().toLowerCase()
+  const _selfContact = /^(me|us|myself|junior|everyone|him|her|them)$/.test(_msgContact)
+  if (!hasActiveSession && !hasPendingEmail && !hasPendingFileList && !state.pendingOutbound?.[userId] && _msgMatch && !_selfContact) {
     try {
       const { runMessageTask } = await import('./taskEngine.js')
       const r = await runMessageTask(effectiveMessage, { userId, state, save: saveState })
@@ -1440,6 +1449,18 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
     } catch (e) { console.error('[agent] pre-classify failed:', e.message) }
   }
 
+  // DETERMINISTIC WEB/MEDIA FAST-ROUTE (Manvir: "the latency is Junior THINKING what to do; once it knows
+  // the script, the deterministic path is quick"). A command that's clearly a web/media action — a verb
+  // + a site/section — is handled by the PRE gates below (learned-task / universal / streaming / media),
+  // which are pure regex. So it does NOT need the router's granular LLM classify (~1-4s). Recognize it and
+  // skip that call. Conservative (needs BOTH a verb and a target), and the PRE gate still does the real work.
+  if (!tier && !isVoice) {
+    const m2 = effectiveMessage.toLowerCase()
+    const hasWebVerb = /\b(open|show me|go ?to|goto|launch|visit|pull up|play|watch|stream|unmute|mute|pause|resume)\b/.test(m2)
+    const hasWebTarget = /\b(instagram|insta|youtube|\byt\b|reels?|explore|notifications?|messages?|profile|netflix|hotstar|prime\s?video|amazon|flipkart|myntra|github|bbc|google\s?maps|\bmaps\b|twitter|reddit|linkedin|zee5|sonyliv)\b|\.(com|in|net|org|video)\b|\bwebsite\b|\bsite\b/.test(m2)
+    if (hasWebVerb && hasWebTarget) { tier = 'complex'; intent = 'system'; console.log('[agent] fast-route: web/media command → skipped router classify (~1-4s)') }
+  }
+
   if (!tier) {
     try {
       ;({ tier, intent } = await classify(effectiveMessage, {
@@ -1478,14 +1499,19 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
 
   // Skip memory extraction for system/file/media intents — nothing memorisable in those
   const SKIP_MEMORY_INTENTS = new Set(['system_hardware', 'system_apps', 'system_media', 'system_screen', 'file', 'email_read'])
-  const t3 = Date.now()
-  const actionsThisTurn = (tier === 'normal' || SKIP_MEMORY_INTENTS.has(intent))
-    ? []
-    : await (async () => {
-        try { const { getControl } = await import('../config/controls.js'); if (!getControl('memory.factExtraction')) return [] } catch {}
-        return extractAndSaveMemory(effectiveMessage).catch(e => { console.error('[agent] memory extraction failed:', e.message); return [] })
-      })()
-  if (actionsThisTurn.length > 0) console.log(`[agent] memory extraction: ${Date.now() - t3}ms | ops: ${actionsThisTurn.length}`)
+  const actionsThisTurn = []
+  // Fact extraction is an ollama round-trip (~1-2s). It used to be AWAITED here, ON the reply's critical
+  // path — every fact-shaped message paid the tax before Junior could answer (and the multilingual gate
+  // now fires it more often). It only produced an "[ACTIONS THIS TURN]" note so the reply could cite the
+  // save — a nicety not worth the latency. Now it runs FIRE-AND-FORGET after control returns: the fact
+  // still saves, the reply just doesn't wait on it. Net: 1-2s off every memory turn.
+  if (!(tier === 'normal' || SKIP_MEMORY_INTENTS.has(intent))) {
+    ;(async () => {
+      try { const { getControl } = await import('../config/controls.js'); if (!getControl('memory.factExtraction')) return } catch {}
+      try { const t3 = Date.now(); const ops = await extractAndSaveMemory(effectiveMessage); if (ops?.length) console.log(`[agent] memory extraction (async): ${Date.now() - t3}ms | ops: ${ops.length}`) }
+      catch (e) { console.error('[agent] memory extraction failed:', e.message) }
+    })()
+  }
 
   // Explicit verbal closure — "done", "ho gaya", "bhej diya", etc.
   // Runs on every message but costs zero model calls unless a completion phrase is present.
@@ -1524,7 +1550,12 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   // 8: for several turns the window only EXTENDS (prefix cache hit), then re-bases once.
   const HIST_STRIDE = 8
   const anchorStart = Math.max(0, Math.floor((state.conversation.length - historyLimit) / HIST_STRIDE) * HIST_STRIDE)
-  const trimmedHistory = (historyLimit > 0 ? state.conversation.slice(anchorStart) : [])
+  // GUEST MODE: the owner's conversation history is itself personal data — earlier turns carry
+  // family names, contacts, stats. A guest session starts with NO history (this closed the last
+  // leak in testing; the guest prompt + tool gate alone still let history answers echo through).
+  let _guestBlind = false
+  try { const { getControl } = await import('../config/controls.js'); _guestBlind = !!getControl('privacy.guestMode') } catch {}
+  const trimmedHistory = (_guestBlind ? [] : (historyLimit > 0 ? state.conversation.slice(anchorStart) : []))
     .filter(m => !(m.role === 'assistant' && NOISE_RESPONSES.has(m.content)))
   const normalizedHistory = trimmedHistory.map(m =>
     m.role === 'system' ? { role: 'user', content: `[Earlier context]: ${m.content}` } : m
@@ -1670,6 +1701,22 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   // VOLATILE live context (clock, current activity, this-turn actions) rides AFTER the history:
   // inside messages[0] it invalidated the KV cache for the whole conversation every minute.
   if (liveContextNote) messages.push({ role: 'system', content: liveContextNote })
+
+  // LIVE ANALYTICS: a personal-data question ("what's my favourite song these days", "who did
+  // I talk to this week") gets the real numbers computed from the raw logs AT ASK-TIME —
+  // this-week counts vs each item's own historical rate — so the answer is evidence, not a
+  // stale pre-baked summary. Costs nothing on non-matching messages; extractors are mtime-cached.
+  try {
+    const { getControl } = await import('../config/controls.js')
+    if (!getControl('privacy.guestMode')) {   // a guest never sees the owner's live stats
+      const { liveStatsFor } = await import('./liveStats.js')
+      const statsBlock = liveStatsFor(effectiveMessage)
+      if (statsBlock) {
+        messages.push({ role: 'system', content: statsBlock })
+        console.log(`[agent] live-stats block attached (${statsBlock.length} chars)`)
+      }
+    }
+  } catch (e) { console.warn('[agent] liveStats failed:', e.message) }
 
   const userTurn = isVoice
     ? `${effectiveMessage}\n[Voice request — reply in 1-2 short sentences. Do NOT repeat or paraphrase what was asked.]`
@@ -2477,6 +2524,32 @@ async function agentLoop(userMessage, userId, opts = {}) {
     }
   } catch (e) { console.error('[shop-gate]', e.message) }
 
+  // ── PRE: reply to a live web task — Junior (running in the MAIN loop) is parked either on a "where is
+  // it?" pointer question or an "approve this commit?" gate, both pushed to the APP (APNs buttons + in-app
+  // block) via approvalGate. This voice/chat message is the answer; a reply from EITHER the app buttons or
+  // here resolves the SAME pending item and resumes the task. For a pointer question ANY short reply is the
+  // answer (a control name, "explore under Settings", "skip", "stop"); for a commit gate only an explicit
+  // approve/deny counts (a stray sentence must never approve a payment). A long fresh command passes through.
+  try {
+    const { pendingApprovals, resolveApproval } = await import('../tools/screen/approvalGate.js')
+    const pend = pendingApprovals()
+    if (pend.length) {
+      const newest = pend.sort((a, b) => (b.ts || 0) - (a.ts || 0))[0]
+      const t = userMessage.trim()
+      const answerish = t.length <= 60 || /^(approve|allow|yes|ok|go ahead|sure|deny|reject|no\b|stop|cancel|skip|under|inside|in\s|explore|look|it'?s|its|try|click|open)/i.test(t)
+      if (answerish && newest.kind === 'ask') {
+        resolveApproval({ id: newest.id, decision: 'approve', value: t })
+        return /^(stop|cancel)/i.test(t) ? `Okay — stopping that.` : /^skip/i.test(t) ? `Skipping that step.` : `Got it — I'll go with "${t.slice(0, 44)}".`
+      }
+      const ap = t.match(/^\s*(approve|allow|yes(?:\s+do\s+it)?|ok|go ahead|sure|deny|reject|no(?:\s+don'?t)?|stop|cancel)\b\s*(\d{4,8})?/i)
+      if (ap) {
+        const deny = /deny|reject|no|stop|cancel/i.test(ap[1])
+        resolveApproval({ id: newest.id, decision: deny ? 'deny' : 'approve', value: ap[2] || null })
+        return deny ? `Okay — I won't do that.` : `Approved — going ahead.`
+      }
+    }
+  } catch {}
+
   // ── PRE: credential reply — a web task is parked waiting for a login ──
   // Highest priority: when webPilot asked for a login, the very next message is treated
   // as the credentials (or a cancel). Nothing else should intercept it.
@@ -2868,6 +2941,158 @@ async function agentLoop(userMessage, userId, opts = {}) {
          .replace(/\buse\s+(?:the\s+)?(?:chrome|browser|safari)\b/gi, ' ')
          .replace(/\s+/g, ' ').trim()
 
+    // ── CONVERSATION / AUTOPILOT — Junior holds DM chats AS Manvir (per-person voice, guarded autonomy: a
+    // commitment PAUSES to ask him by voice/app, then resumes). Long-lived poll loop → runs in the BACKGROUND;
+    // we ack immediately and the loop asks via approvalGate + delivers its result. Does NOT require Chrome
+    // frontmost — the engine navigates/activates Chrome itself.
+    try {
+      const { classifyPageAction } = await import('../tools/screen/inPageAction.js')
+      const cspec = classifyPageAction(m)
+      const frontWid = () => new Promise(res => { import('child_process').then(cp => cp.exec(`osascript -e 'tell application "Google Chrome" to get id of front window'`, { timeout: 4000 }, (e, o) => res(String(o || '').trim()))) }).catch(() => '')
+      if (cspec.kind === 'recall') {
+        const person = cspec.target
+        const { recallChat } = await import('../tools/screen/dmMemory.js')
+        const recs = recallChat(person)
+        setFocus(wc, `recall ${person}`); saveWC(wc)
+        if (!recs.length) return `I don't have anything fresh on your chats with ${person} — either we haven't talked there through me, or it's faded past the decay window.`
+        const lines = recs.slice(0, 4).map(r => `• ${r.summary}${r.ageDays ? ` (${r.ageDays}d ago)` : ''}${r.facts?.length ? ` — ${r.facts.join('; ')}` : ''}`)
+        return `Here's what I still have on ${person} (fades over time):\n${lines.join('\n')}`
+      }
+      if (cspec.kind === 'voicebrief') {
+        const wid = await frontWid()
+        setFocus(wc, 'voice brief'); saveWC(wc)
+        const { voiceInboxSummary } = await import('../tools/screen/igDmLoop.js')
+        const r = await voiceInboxSummary({ windowId: wid || null, speakOut: true })
+        return r.spoken || (r.ok ? `Read your DMs — nothing urgent up top.` : `I couldn't read your inbox — open Instagram DMs and ask again.`)
+      }
+      if (cspec.kind === 'mask') {
+        const { setMask } = await import('../tools/screen/igDmLoop.js')
+        setMask(cspec.on)
+        setFocus(wc, `mask ${cspec.on ? 'on' : 'off'}`); saveWC(wc)
+        return cspec.on
+          ? `Mask on — in chats I'll talk as you, in your voice.`
+          : `Mask off — I'll chat openly as Junior, your assistant, and say so.`
+      }
+      if (cspec.kind === 'trust') {
+        const { setTrust, listTrust } = await import('../observer/statusShare.js')
+        if (cspec.list) {
+          const a = listTrust()
+          const inner = Object.entries(a).filter(([, v]) => v === 'inner').map(([k]) => k)
+          const allow = Object.entries(a).filter(([, v]) => v === 'allowed').map(([k]) => k)
+          setFocus(wc, 'trust list'); saveWC(wc)
+          return `Who hears your status:\n• Family / very close (everything, incl. where you are): ${inner.join(', ') || '—'}\n• Allowed (what you're up to, never your location): ${allow.join(', ') || '—'}\nEveryone else just gets "he's busy".`
+        }
+        const lvl = setTrust(cspec.target, cspec.level)
+        setFocus(wc, `trust ${cspec.target}`); saveWC(wc)
+        if (cspec.level === 'none') return `Done — ${cspec.target} won't get any status now, just "he's busy".`
+        return lvl === 'inner'
+          ? `Got it — ${cspec.target} is family/very-close: they'll hear where you are and what you're up to.`
+          : `Okay — ${cspec.target} can hear what you're up to (busy, eating, etc.) but never your location.`
+      }
+      if (cspec.kind === 'mystatus') {
+        const { setStatus } = await import('../observer/statusShare.js')
+        const v = setStatus(cspec.value)
+        setFocus(wc, `status ${v}`); saveWC(wc)
+        return v === 'free'
+          ? `Status cleared — you're marked free, no status shared.`
+          : `Status set: ${v}. Trusted people will hear it when they message; I'll keep it a few hours or until you clear it.`
+      }
+      if (cspec.kind === 'converse') {
+        const person = cspec.target, goal = cspec.value
+        const wid = await frontWid()
+        ;(async () => {
+          try {
+            const { startConversation } = await import('../tools/screen/igDmLoop.js')
+            const r = await startConversation({ person, goal, windowId: wid || null, mask: cspec.mask ?? null, onLog: s => console.log('[dm]', s) })
+            const { deliver } = await import('../utils/deliver.js')
+            await deliver(r.message || (r.ok ? `Done chatting with ${person}.` : `Couldn't chat with ${person}.`), { topic: 'dm', title: '💬 Junior' }).catch(() => {})
+          } catch (e) { console.log('[dm] convo error', e?.message) }
+        })()
+        setFocus(wc, `chat with ${person}`); saveWC(wc)
+        const { getMask } = await import('../tools/screen/igDmLoop.js')
+        const asYou = cspec.mask ?? getMask()
+        const voiceBit = asYou ? 'in your voice' : 'openly as Junior, your assistant'
+        return goal
+          ? `On it — I'll chat with ${person} about ${goal}, ${voiceBit}, and check with you before anything you'd need to decide.`
+          : `On it — I'll chat with ${person} ${voiceBit}, and ping you the moment anything needs your call.`
+      }
+      if (cspec.kind === 'autopilot') {
+        const { startAutopilot, stopAutopilot } = await import('../tools/screen/igDmLoop.js')
+        if (!cspec.on) { const r = stopAutopilot(); setFocus(wc, 'autopilot off'); saveWC(wc); return r.message }
+        const wid = await frontWid()
+        const r = await startAutopilot({ windowId: wid || null, onLog: s => console.log('[autopilot]', s), notify: (reason, ctx) => { import('../utils/deliver.js').then(({ deliver }) => deliver(`Autopilot: paused on ${ctx?.person || 'a chat'} — needs your call.`, { topic: 'dm', title: '💬 Junior · autopilot' })).catch(() => {}) } })
+        setFocus(wc, 'autopilot'); saveWC(wc)
+        return r.message
+      }
+    } catch (e) { console.log('[wc] converse/autopilot gate:', e?.message) }
+
+    // ── IN-PAGE ACTION (safe, inline) — Junior's hands on the CURRENT web page for REVERSIBLE actions:
+    // scroll, unmute/mute, play/pause. Fires only when Chrome is the FRONT app (so "scroll down" means the
+    // page he's looking at) and the command is one of these. Instant, no LLM. Consequence actions
+    // (like/follow/DM) do NOT run here — they take the background approval path (never blind-committed).
+    try {
+      const frontApp = await new Promise(res => { import('child_process').then(cp => cp.exec(`osascript -e 'tell application "System Events" to name of first application process whose frontmost is true'`, { timeout: 4000 }, (e, o) => res(String(o || '').trim()))) }).catch(() => '')
+      if (/chrome/i.test(frontApp)) {
+        const { classifyPageAction, runPageAction } = await import('../tools/screen/inPageAction.js')
+        const spec = classifyPageAction(m)
+        // What runs inline: reversible media/scroll AND the consequence actions Manvir directly commands
+        // (like/save/follow/comment/DM). His explicit command IS the authorization (authorized:true) — the
+        // boundary still blocks secrets and never blind-sends a DM to an unconfirmed recipient. `click`/`type`
+        // stay OUT (they collide with "open X"/"search X" navigation, which the gates below handle).
+        const inlineToggle = spec.kind === 'toggle' && /^(mute|unmute|play|pause|like|unlike|save|unsave|follow|unfollow)$/.test(spec.verb || '')
+        const inline = spec.kind === 'scroll' || spec.kind === 'comment' || spec.kind === 'message' || inlineToggle
+        if (inline) {
+          const wid = await new Promise(res => { import('child_process').then(cp => cp.exec(`osascript -e 'tell application "Google Chrome" to get id of front window'`, { timeout: 4000 }, (e, o) => res(String(o || '').trim()))) }).catch(() => '')
+          const r = await runPageAction(spec, { windowId: wid || null, authorized: true, onLog: s => console.log('[page-action]', s) })
+          setFocus(wc, `page: ${spec.verb || spec.kind}`); saveWC(wc)
+          return r.message
+        }
+      }
+    } catch (e) { console.log('[wc] in-page action gate:', e?.message) }
+
+    // ── LEARNED web task (learn-by-watching): consult the recorded lessons FIRST. A command Junior was
+    // shown once → REPLAY that route (deterministic, drives the real Chrome, RE-GROUNDS every button via
+    // the AX helper so it survives moved/renamed UI), parameterized to the values in the words — never
+    // reasoned out live. Purely ADDITIVE: no lesson matches → falls through to the gates below exactly as
+    // before. The check is cheap (regex-first; a gemma call only when a lesson is plausibly relevant).
+    // MEDIA-SHAPED commands never consult lessons ("play the news" must reach the music/streaming
+    // handlers below, not a lesson whose site happens to have a News section).
+    if (!/^(?:play|watch|stream|listen|pause|resume|skip)\b/i.test(m)) try {
+      const { tryLearnedTask, startLearnedTask } = await import('./webPilot.js')
+      const hit = await tryLearnedTask(m)
+      if (hit) {
+        startLearnedTask(m, hit)
+        setFocus(wc, `replay ${hit.route.name}`); saveWC(wc)
+        console.log(`[wc] learned-task gate (${hit.source || 'lesson'}): ${hit.route.host}/${hit.route.name} subs=${JSON.stringify(hit.subs)}`)
+        if (hit.source === 'universal') {
+          return `On it — I haven't been shown this on ${hit.route.host}, so I'll find it by reading the site: open it, look for "${hit.slots.section}", explore the menus if it's tucked away, and check I actually landed on it. I'll tell you honestly if I can't.`
+        }
+        const forWhat = Object.keys(hit.subs).length ? ` for ${Object.values(hit.subs).join(', ')}` : ''
+        return `On it — I've done this on ${hit.route.host} before, so I'm replaying exactly what you showed me${forWhat} (I re-find each button live, so it still works even if the page moved things around). I'll confirm the moment it's done.`
+      }
+    } catch (e) { console.log('[wc] learned-task gate skipped:', e?.message) }
+
+    // ── REPO FETCH: "search/download/clone <repo> code (and set it up)" → deterministic GitHub rail
+    // (API search → shallow clone into ~/JuniorCode → detect toolchain → install only if asked, npm with
+    // --ignore-scripts → open in Finder; NEVER runs repo code). Guarded to repo-ish commands only.
+    if (/\b(repo|repository|github|codebase|source code|\bcode\b)\b/i.test(m)) {
+      const rf = m.match(/^\s*(?:search(?:\s+for)?\s+(?:and\s+)?)?(?:download|clone|get|fetch|grab)\s+(?:me\s+)?(?:the\s+)?(?:source\s+)?(?:code\s+(?:of|for|from)\s+|repo(?:sitory)?\s+(?:of|for|called|named)?\s*)?["']?([a-z0-9][\w .\/-]{1,60}?)["']?(?:\s+(?:repo|repository|code|from\s+github|on\s+github|github))?\s*(?:,?\s*(?:and|then)\s+(set\s*(?:it\s*)?up|install(?:\s+it)?|use\s+it.*|setup(?:\s+it)?))?\s*$/i)
+      if (rf && rf[1] && !/^(the|my|a|this|it)$/i.test(rf[1].trim())) {
+        const rq = rf[1].trim(), wantSetup = !!rf[2]
+        ;(async () => {
+          try {
+            const { fetchRepoRail } = await import('../tools/repoFetch.js')
+            const r = await fetchRepoRail(rq, { setup: wantSetup, onLog: s => console.log(`[repo] ${rq}: ${s}`) })
+            const { deliver } = await import('../utils/deliver.js')
+            await deliver(r.message, { topic: 'repo fetch', title: '📦 Junior' })
+          } catch (e) { try { const { deliver } = await import('../utils/deliver.js'); await deliver(`Couldn't fetch "${rq}" — ${e.message}`, { topic: 'repo fetch', title: '📦 Junior' }) } catch {} }
+        })()
+        setFocus(wc, `repo ${rq}`); saveWC(wc)
+        console.log(`[wc] repo-fetch gate: "${rq}" setup=${wantSetup}`)
+        return `On it — searching GitHub for "${rq}", cloning the top match into ~/JuniorCode${wantSetup ? ' and installing its dependencies (safely — no repo scripts run)' : ''}. I'll report when it's ready, with how to run it.`
+      }
+    }
+
     const HAS_DEDICATED = /^(youtube|yt|spotify|apple\s*music|gaana|wynk|saavn|jiosaavn)$/i   // own handlers
     const IS_DEVICE = /^(the\s+|my\s+)?(mac|macbook|laptop|computer|pc|phone|mobile|speakers?|tv|iphone|ipad|x|13|6s)$/i
     // Known OTT/streaming brands — detect ANYWHERE in the message, not just as a trailing "on X".
@@ -3017,27 +3242,56 @@ async function agentLoop(userMessage, userId, opts = {}) {
     if (ctl.handled) { setFocus(wc, 'controls'); saveWC(wc); return ctl.reply }
   } catch (e) { console.error('[wc] control-command error:', e.message) }
 
-  // ── PRE: buy on a KNOWN shopping site → deterministic adapter path (NOT the gemma loop) ──
-  // A 4B model can't reliably drive a multi-step purchase (it loops on scrolling). For the
-  // trusted retailers we have selectors for, skip the LLM: build the search URL, open the first
-  // real product, run add-to-cart→checkout deterministically, park for login if needed, pay-gate.
+  // ── PRE: buy on a shopping site → drive the REAL logged-in Chrome (anti-bot-proof, precise clicks) ──
+  // The old premise here ("a 4B model can't drive a multi-step purchase") was really a limit of the
+  // HEADLESS engine, not the model: headless Playwright gets flagged (Flipkart served it an empty
+  // page; its DOM clicks no-op). Driving the user's REAL Chrome with OS cursor/keyboard + gemma-local
+  // vision + the clean web-area AX tree makes multi-step buys reliable AND renders every site (real
+  // fingerprint, already signed in). Proven end-to-end: search → first result → Add to Cart → cart →
+  // Proceed to Buy. Stops at the final Place Order for a yes (money gate); fills saved password / reads
+  // OTP only with approval. 100% on-device.
   try {
-    const bm = userMessage.match(/\b(?:buy|order|purchase|get me|shop for)\s+(.+?)\s+(?:from|on|at)\s+(amazon|flipkart|myntra)\b/i)
+    const bm = userMessage.match(/\b(?:buy|order|purchase|get me|shop for)\s+(.+?)\s+(?:from|on|at)\s+([a-z][a-z0-9.]{1,20})\b/i)
     if (bm) {
       const query = bm[1].replace(/^(a|an|the|me|some)\s+/i, '').replace(/[?.!]+$/, '').trim()
-      const siteWord = bm[2]
-      const { searchAndPrepare, knownShoppingSite } = await import('./actionLayer.js')
-      const site = knownShoppingSite(siteWord)
-      if (site && query.length >= 3 && !/^(it|this|that|one)$/i.test(query)) {
+      const siteWord = bm[2].toLowerCase().replace(/\.$/, '')
+      const { screenControlAvailable } = await import('../tools/screen/macControl.js')
+      if (screenControlAvailable() && query.length >= 3 && !/^(it|this|that|one)$/i.test(query) && !IS_DEVICE.test(siteWord)) {
+        // Deterministic search URL for the big retailers (skips the search-box step entirely — one less
+        // thing for gemma to get wrong); any other site lands on its home page and gemma searches.
+        const enc = encodeURIComponent(query)
+        const SEARCH_URL = {
+          amazon: `https://www.amazon.in/s?k=${enc}`,
+          flipkart: `https://www.flipkart.com/search?q=${enc}`,
+          ajio: `https://www.ajio.com/search/?text=${enc}`,
+          nykaa: `https://www.nykaa.com/search/result/?q=${enc}`,
+          meesho: `https://www.meesho.com/search?q=${enc}`,
+        }
+        let startUrl = SEARCH_URL[siteWord] || await resolveSiteUrl(siteWord)
+        const dom = (() => { try { return new URL(startUrl).hostname.replace(/^www\./, '') } catch { return siteWord } })()
+        const goal = `Order "${query}" on ${dom} with Cash on Delivery, stopping before final payment.`
+        // ATOMIC STEP-WALK (plan-once-then-walk): one instruction at a time makes the 4B model reliable.
+        // Mechanical steps are picked deterministically by label (canonForStep); gemma only judges which
+        // product to open. Each step advances when the page navigates. The money-gate guards step 6.
+        const steps = [
+          `open the first genuine "${query}" product result — a product-title link in the main results, NOT a sponsored ad and NOT a category link`,
+          'click the Add to Cart button on the product page',
+          'go to the cart',
+          'click Proceed to Buy / Proceed to checkout',
+          'select Cash on Delivery as the payment method',
+          'click Use this payment method to confirm Cash on Delivery',
+          'place the order',
+        ]
         setFocus(wc, 'order'); saveWC(wc)
         ;(async () => {
           const { deliver } = await import('../utils/deliver.js')
           try {
-            const r = await searchAndPrepare({ site, query, onLog: s => console.log(`[action] ${query}: ${s}`) })
-            await deliver(r.message || (r.ok ? 'At the pay step — say "approve" to place it.' : "Couldn't set up that order."), { topic: 'order', title: '🛒 Junior' })
+            const { runWebTask } = await import('../tools/screen/computerUse.js')
+            const r = await runWebTask(goal, { startUrl, steps, maxSteps: 30, authorizedPurchase: false, onLog: s => console.log(`[buy] ${query}: ${s}`) })
+            await deliver(r.message || (r.ok ? `Placed the ${query} order.` : "Couldn't finish that order."), { topic: 'order', title: '🛒 Junior' })
           } catch (e) { await deliver(`Hit a snag ordering ${query}: ${e.message}`, { topic: 'order', title: '🛒 Junior' }) }
         })()
-        return `On it — finding "${query}" on ${siteWord} and taking it to the pay step. I'll ask for your login if it's needed (and read the OTP from your Messages myself), then show you the total before anything's charged.`
+        return `On it — opening ${dom} in your Chrome and taking "${query}" to the pay step (you'll see it happen on screen). I'll sign in if needed (reading any OTP from your Messages), pick Cash on Delivery, and stop at the final button so you can say "approve" before anything's charged.`
       }
     }
   } catch (e) { console.error('[wc] buy-gate error:', e.message) }

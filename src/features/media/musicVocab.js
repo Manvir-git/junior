@@ -150,6 +150,11 @@ export function bhaiToBy(q) {
 
 export function snapEntities(text) {
   if (!text || typeof text !== 'string') return text
+  // Snap ONLY inside a music command. This exists to fix ASR-garbled song/artist names in
+  // "play …"-type requests — run on arbitrary text it rewrites plain English: "who do i talk
+  // to the most?" became "who do i talk To The Moon" (0.82 vs the song title), turning a
+  // personal question into a garbage music answer before the brain ever saw it.
+  if (!PLAY_HINT_RE.test(norm(text)) && !/\b(music|album|playlist|radio|track|artist|next|queue|shuffle|volume)\b/i.test(text)) return text
   const tokens = text.split(/\s+/)
   if (tokens.length < 2 || tokens.length > 30) return text
   const normed = tokens.map(t => norm(t))

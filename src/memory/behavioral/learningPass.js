@@ -2,8 +2,9 @@ import fs from 'fs'
 import path from 'path'
 import { homedir } from 'os'
 import { loadBehavioralModel, saveBehavioralModel, updateField, appendDailyLog } from './schema.js'
-import { pruneExpiredFacts } from '../factMemory.js'
+import { pruneExpiredFacts, writeFact } from '../factMemory.js'
 import { buildDailySummary, readRecentSummaries } from '../../synthesis/dailySummary.js'
+import { getTopContacts as getTopContactsSync } from '../../observer/contactRecency.js'
 import { MODELS } from '../../constants.js'
 import { OLLAMA_URL } from '../../constants.js'
 
@@ -206,7 +207,35 @@ function synthesizeWork() {
 }
 
 // ── Sleep patterns ────────────────────────────────────────────────────────────
-// Reads context_events.jsonl for iPhone Shortcuts wake/sleep events.
+// PRIMARY source: the Apple Watch via health_history.json (sleepStart/sleepEnd, true UTC —
+// convert to IST clock minutes). The old source, context_events.jsonl iPhone-Shortcut pings,
+// died after a single event in May and left typicalWakeTime fossilised at that one value
+// (updateField skips null, so a source that stops producing can never correct the model).
+// Shortcut pings still count as extra samples when they exist.
+
+function watchSleepSamples() {
+  const HH_FILE = path.join(JUNIOR_DIR, 'health_history.json')
+  const wake = [], sleep = []
+  try {
+    const hist = JSON.parse(fs.readFileSync(HH_FILE, 'utf8'))
+    const cutoffMs = cutoff()
+    const seen = new Set()
+    const istMinutes = iso => {
+      const [h, m] = new Date(iso)
+        .toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false })
+        .split(':').map(Number)
+      return h * 60 + m
+    }
+    for (const d of Object.values(hist)) {
+      if (!d?.sleepEnd || seen.has(d.sleepEnd)) continue   // same night lands in 2 day-keys
+      seen.add(d.sleepEnd)
+      if (new Date(d.updatedAt ?? d.sleepEnd).getTime() < cutoffMs) continue
+      wake.push(istMinutes(d.sleepEnd))
+      if (d.sleepStart) sleep.push(istMinutes(d.sleepStart))
+    }
+  } catch {}
+  return { wake, sleep }
+}
 
 function synthesizeSleep() {
   const events = readJSONL(CTX_FILE).filter(e => {
@@ -221,8 +250,9 @@ function synthesizeSleep() {
     return parts[0] * 60 + parts[1]
   }
 
-  const wakeMinutes  = events.filter(e => e.event === 'wake').map(e => parseTimeValue(e.value)).filter(m => m != null)
-  const sleepMinutes = events.filter(e => e.event === 'sleep').map(e => parseTimeValue(e.value)).filter(m => m != null)
+  const watch = watchSleepSamples()
+  const wakeMinutes  = [...watch.wake,  ...events.filter(e => e.event === 'wake').map(e => parseTimeValue(e.value)).filter(m => m != null)]
+  const sleepMinutes = [...watch.sleep, ...events.filter(e => e.event === 'sleep').map(e => parseTimeValue(e.value)).filter(m => m != null)]
 
   const avgWake  = circularAvg(wakeMinutes)
   const avgSleep = circularAvg(sleepMinutes)
@@ -266,6 +296,8 @@ function synthesizeSleep() {
     avgDurationMinutes:   avgDuration,
     consistency,
     trend,
+    source: watch.wake.length ? 'watch' : (wakeMinutes.length ? 'shortcut_pings' : null),
+    sampleCount: wakeMinutes.length,
   }
 }
 
@@ -308,22 +340,36 @@ function synthesizeHealth() {
 }
 
 // ── Communication patterns ────────────────────────────────────────────────────
-// Reads ~/.junior/relationship_signals.json if it exists.
+// Ranks who Manvir ACTUALLY talks to from the raw capture stream (x_messages.jsonl via
+// getTopContacts). The old version read ~/.junior/relationship_signals.json — a file no code
+// has ever written — so highPriorityContacts was permanently [] and "who do I talk to the
+// most" had no data to answer from.
 
 function synthesizeCommunication() {
-  const sigPath = path.join(JUNIOR_DIR, 'relationship_signals.json')
   try {
-    const data = JSON.parse(fs.readFileSync(sigPath, 'utf8'))
-    // expected shape: { contacts: [{ name, messageCount, avgReplyDelayMinutes }] }
-    const sorted = (data.contacts || []).sort((a, b) => (b.messageCount ?? 0) - (a.messageCount ?? 0))
-    const topContacts = sorted.slice(0, 5).map(c => c.name).filter(Boolean)
-    const delays = sorted.map(c => c.avgReplyDelayMinutes).filter(Number.isFinite)
-
-    const activeHours = (data.activeHours || []).slice(0, 4).sort((a, b) => a - b)
+    const top = getTopContactsSync(30, 6)
+    // Most-active messaging hours (IST) from the same stream
+    const hourCounts = {}
+    try {
+      const raw = fs.readFileSync(path.join(JUNIOR_DIR, 'x_messages.jsonl'), 'utf8')
+      const cutoffMs = cutoff()
+      for (const line of raw.split('\n')) {
+        if (!line) continue
+        let m; try { m = JSON.parse(line) } catch { continue }
+        if (!m.isFromMe) continue   // HIS active hours = when he sends
+        const ts = new Date(m.timestamp ?? m.receivedAt ?? 0)
+        if (ts.getTime() < cutoffMs) continue
+        const h = Number(ts.toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', hour12: false }))
+        hourCounts[h] = (hourCounts[h] ?? 0) + 1
+      }
+    } catch {}
+    const activeHours = Object.entries(hourCounts)
+      .sort((a, b) => b[1] - a[1]).slice(0, 4)
+      .map(([h]) => Number(h)).sort((a, b) => a - b)
 
     return {
-      highPriorityContacts:   topContacts,
-      avgResponseDelayMinutes: avg(delays),
+      highPriorityContacts:   top,   // [{name, msgs, sent, received, lastAt}]
+      avgResponseDelayMinutes: null,
       mostActiveHours:         activeHours,
     }
   } catch {
@@ -543,7 +589,21 @@ export async function runLearningPass() {
   for (const [k, v] of Object.entries(sleep)) {
     if (v != null) updateField(model, `sleep.${k}`, v)
   }
-  console.log(`[learning] sleep — wake: ${sleep.typicalWakeTime ?? '?'} sleep: ${sleep.typicalSleepTime ?? '?'} | duration: ${sleep.avgDurationMinutes ?? '?'}min`)
+  if (sleep.typicalWakeTime != null) {
+    updateField(model, 'sleep.asOf', new Date().toISOString())
+  } else {
+    // FOSSIL GUARD: no sleep samples in the whole window means the source is dead. A value
+    // with no asOf (pre-provenance legacy, e.g. the one-ping 07:23 from May) or an asOf older
+    // than 45d must not keep being recited as if current — Junior saying "I don't know your
+    // wake time yet" is correct; a months-old wrong time is not.
+    const asOf = model.sleep?.asOf ? new Date(model.sleep.asOf).getTime() : 0
+    if (model.sleep?.typicalWakeTime && (Date.now() - asOf) > 45 * 86400000) {
+      updateField(model, 'sleep.typicalWakeTime', null)
+      updateField(model, 'sleep.typicalSleepTime', null)
+      console.log('[learning] sleep — cleared fossilised wake/sleep times (source dead >45d)')
+    }
+  }
+  console.log(`[learning] sleep — wake: ${sleep.typicalWakeTime ?? '?'} sleep: ${sleep.typicalSleepTime ?? '?'} | duration: ${sleep.avgDurationMinutes ?? '?'}min | source: ${sleep.source ?? 'none'} (${sleep.sampleCount} samples)`)
 
   // ── Health ─────────────────────────────────────────────────────────────────
   const health = synthesizeHealth()
@@ -599,10 +659,51 @@ export async function runLearningPass() {
   }
 
   // ── Communication ──────────────────────────────────────────────────────────
+  // NOTE: the model's canonical key is `social` (schema + all readers) — this previously wrote
+  // to a parallel `communication` key nothing read, on top of the empty-input bug.
   const comm = synthesizeCommunication()
-  if (comm.highPriorityContacts.length)    updateField(model, 'communication.highPriorityContacts',   comm.highPriorityContacts)
-  if (comm.avgResponseDelayMinutes != null) updateField(model, 'communication.avgResponseDelayMinutes', comm.avgResponseDelayMinutes)
-  if (comm.mostActiveHours.length)         updateField(model, 'communication.mostActiveHours',        comm.mostActiveHours)
+  if (comm.highPriorityContacts.length)    updateField(model, 'social.highPriorityContacts',   comm.highPriorityContacts)
+  if (comm.avgResponseDelayMinutes != null) updateField(model, 'social.avgResponseDelayMinutes', comm.avgResponseDelayMinutes)
+  if (comm.mostActiveHours.length)         updateField(model, 'social.mostActiveHours',        comm.mostActiveHours)
+  // Also surface in the facts store so the MEMORY answer path (loadContext → facts/relationships.json)
+  // can answer "who do I talk to the most" — previously that path had only stated relations, no frequency.
+  if (comm.highPriorityContacts.length) {
+    try {
+      const summary = comm.highPriorityContacts
+        .map(c => {
+          const vol = [c.msgs ? `${c.msgs} msgs` : null, c.calls ? `${c.calls} calls` : null].filter(Boolean).join(' + ')
+          return `${c.name} (${vol}/30d)`
+        }).join(', ')
+      writeFact('relationships', 'talks_most_to',
+        `Talks most to (messages + calls, observed, last 30d): ${summary}`,
+        { source: 'observed', confidence: 0.95, ttl_days: 14 })
+    } catch (e) { console.warn('[learning] comm summary failed:', e.message) }
+  }
+
+  // ── Music preference DECAY (Manvir: "it should decay over time") ─────────────
+  // Skips and plays age: a song skipped hard in May shouldn't be buried forever, and an old
+  // binge shouldn't outrank current taste. Nightly recompute of preferenceScore with
+  // half-lives (plays 60d, skips 30d — skips are situational, they fade faster).
+  try {
+    const fs2 = await import('fs')
+    const regPath = `${process.env.HOME}/.junior/song_registry.json`
+    const reg = JSON.parse(fs2.readFileSync(regPath, 'utf8'))
+    const now = Date.now()
+    let touched = 0
+    for (const e of reg) {
+      const p = e.preference
+      if (!p) continue
+      const lastMs = new Date(p.lastListened || 0).getTime() || now
+      const ageD = Math.max(0, (now - lastMs) / 86400000)
+      const decayedPlays = (p.totalPlays || 0) * Math.pow(0.5, ageD / 60)
+      const decayedSkips = (p.totalSkips || 0) * Math.pow(0.5, ageD / 30)
+      const score = Math.round((decayedPlays * 2 - decayedSkips * 3) * 10) / 10
+      if (p.preferenceScore !== score) { p.preferenceScore = score; touched++ }
+      p.tier = score >= 6 ? 'loved' : score >= 2 ? 'liked' : score <= -3 ? 'avoid' : 'neutral'
+    }
+    fs2.writeFileSync(regPath, JSON.stringify(reg, null, 1))
+    console.log(`[learning] music decay — ${touched} scores recomputed (plays t½=60d, skips t½=30d)`)
+  } catch (e) { console.warn('[learning] music decay failed:', e.message) }
 
   // ── Daily log ──────────────────────────────────────────────────────────────
   appendDailyLog(model, {

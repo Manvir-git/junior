@@ -368,6 +368,17 @@ export async function runProactiveReasoner({ force = false } = {}) {
   const thoughts = recentThoughts()
   const thoughtCtx = thoughts.length ? `\nYOUR RECENT PRIVATE THOUGHTS (your running awareness — build ON these, don't restate them):\n${thoughts.map(t => `- ${t.thought}`).join('\n')}` : ''
 
+  // THE LIVE CONVERSATION — the last few things Manvir actually SAID to Junior + Junior's replies. Without
+  // this the reasoner is deaf to the dialogue, so every proactive line reads like a broadcast from nowhere.
+  // With it, Junior speaks as the SAME continuous voice — picking up what he raised, staying with what's
+  // still open between them, like a conscience that's been in the room. Read-only file tail (cheap).
+  let convoCtx = ''
+  try {
+    const { loadHistory } = await import('../dashboard/chatStore.js')
+    const turns = (loadHistory(10) || []).filter(m => m?.content && (Date.now() - new Date(m.ts).getTime() < 3 * 3600000))
+    if (turns.length) convoCtx = `\nYOUR LIVE CONVERSATION WITH HIM (most recent last — you are the SAME voice, continue it, don't restart):\n${turns.slice(-6).map(m => `${m.role === 'user' ? 'Manvir' : 'You'}: ${String(m.content).replace(/\s+/g, ' ').slice(0, 180)}`).join('\n')}`
+  } catch {}
+
   const sys = `You are Junior — Manvir's personal AI. You know him deeply and you know the world. You are not a chatbot waiting to be asked; you are a presence who proactively brings things up like a sharp, caring friend who happens to be a brilliant assistant.
 
 Right now you're deciding: is there anything GENUINELY worth saying to Manvir at this moment? It could be ANYTHING — an observation about what he's doing, a useful heads-up, a nudge on a goal or an open item he mentioned, noticing he hasn't replied to someone who matters, a health pattern, a smart suggestion, a relevant idea, something timely. Be specific and useful, never generic or naggy.
@@ -383,6 +394,7 @@ Rules:
 - BE A STRATEGIST, NOT A REFLEX. You have his HRV, sleep, steps, focus load, schedule, routine and goals — USE them together. If his recovery is off, don't reflexively nudge — diagnose WHY from the cross-signal read (sedentary? sleep debt? overwork?) and OFFER TO ACT on the root in a way that fits his day: reschedule the workout to when he's actually free, silence notifications for a real focus block, order what helps, adjust tomorrow's plan. Frame it as something you'll DO, not something he must. Think in terms of his DAY/week (work · movement · sleep · recovery · the 30 LPA goal), not the next 15 minutes. And you have a hard budget on wellbeing: raise it at most once or twice a day, only with a concrete action — after that, stay quiet on it no matter what the numbers say. Describe his state HONESTLY and measured — "a bit below baseline", never "critically low" or "running on fumes". No catastrophizing; he tunes that out instantly.
 - Quality over noise. If nothing is genuinely worth interrupting him for, say nothing — that's the right call most of the time.
 - One thing only. Speak it the way a warm, natural friend would out loud — a real sentence or two, not a terse note. Occasionally use his name (Manvir). Never sound like an app. Don't start with "I notice" every time.
+- CONTINUE THE CONVERSATION — you are the SAME voice he was just talking to, not a separate alert system. If your live conversation below shows something still open between you two — a question he asked, a plan you were making, a worry he shared, a "let me think about it", a thing he said he'd do — pick it up naturally, the way a friend who was right there would ("hey, that trip you mentioned earlier…", "so, did you end up…"). React to what he actually SAID, not just to sensors. Sound like one continuous presence moving through his day with him — a conscience that's been in the room — never a notification that appeared from nowhere. If nothing in the conversation is open and nothing new happened, still stay quiet.
 - Be concrete and grounded in the real context below. Never invent facts. For world items, only state what the validated summary supports; if there's a caveat, respect it.
 - PERCEPTION: an app being ON SCREEN is NOT proof he's using it. Check "At the keyboard". If it says NO / idle, he's away, resting, or ASLEEP (very likely early morning) and the Mac just woke or the screen is simply on — do NOT say he's "deep in" anything, "working", "crushing it", or "putting in hours". Never nudge someone who isn't actually there. You only OBSERVE him while he's ACTIVELY at the Mac; screen-time alone is not work — judge the whole day using SLEEP + health too, and never assume burnout from an idle screen. If it's early morning and he's idle with no sleep data, he's probably still asleep — stay silent unless something is genuinely urgent.
 - If you'd act (research something, draft a reply, find something), offer it naturally ("want me to…?").
@@ -400,6 +412,7 @@ ${ctx.wellbeing ? `\nWELLBEING — CROSS-SIGNAL READ (use THIS, not a reflex):\n
 ${ctx.openLoops ? `\nOPEN LOOPS (commitments / things pending — raise one ONLY if it's genuinely worth a nudge now):\n${ctx.openLoops}` : ''}
 ${ctx.owedStr ? `\nOWED REPLIES (he was messaged, hasn't replied — nudge + offer to reply ONLY if genuinely worth it now):\n${ctx.owedStr}` : ''}
 ${candStr ? `\nSIGNALS FROM YOUR OTHER SENSES (things Junior's observers flagged since your last check — RAW MATERIAL to weigh, NOT things you must say; fold them into your judgment like everything else):\n${candStr}` : ''}
+${convoCtx}
 ${thoughtCtx}
 ${dedup}
 
@@ -410,7 +423,10 @@ Output ONLY JSON:
 
   let raw
   try {
-    raw = await callLLM([{ role: 'system', content: sys }, { role: 'user', content: user }], null, MODEL, 0.4)
+    // 0.55 (was 0.4): the decision is JSON-structured so it stays reliable, but a touch more temperature
+    // gives the spoken `message` natural variety — 0.4 made a 4B phrase things stiffly/repetitively, part
+    // of the "sounds like a bot" feel. The prompt's anti-repeat + dedup gates still guard novelty.
+    raw = await callLLM([{ role: 'system', content: sys }, { role: 'user', content: user }], null, MODEL, 0.55)
   } catch (e) { return { spoke: false, reason: 'llm error: ' + e.message } }
 
   const text = typeof raw === 'string' ? raw : (raw?.content || '')
@@ -457,7 +473,15 @@ Output ONLY JSON:
   // rate stays high forever). Now: high ignoreRate throttles the theme to ONE probe per 48h —
   // enough to stay quiet if he truly doesn't care, enough signal for the rate to recover if he
   // starts engaging. Urgent/forced items were never gated.
-  if (!force && !urgent && ignoreRate(theme) >= 0.75) {
+  // PINNED themes: care nudges the user EXPLICITLY asked for (hydration, workout, routine,
+  // weather). Reply-rate learning is the WRONG signal for these — nobody replies to "drink
+  // water", they drink water — so the ignore-gate had silently muted the whole wellbeing theme
+  // to one probe per 48h ("I don't see any hydration/workout nudges — wtf"). Pinned themes skip
+  // the ignore-gate entirely; the value bar, fatigue cap and dedup still apply.
+  const PINNED_THEMES = ['wellbeing', 'health', 'weather', 'routine']   // user-stated wants (2026-07-17)
+  const pinned = PINNED_THEMES.some(p => String(theme).toLowerCase().includes(p))
+
+  if (!force && !urgent && !pinned && ignoreRate(theme) >= 0.75) {
     const lastThemeDelivery = themeLastDeliveredAt(theme)
     const PROBE_MS = 48 * 60 * 60 * 1000
     if (lastThemeDelivery && Date.now() - lastThemeDelivery < PROBE_MS) {

@@ -59,6 +59,48 @@ export function recordMobileEvent(parsed) {
   return entry
 }
 
+// ── Shape normalizer ─────────────────────────────────────────────────────────
+// The live phone app posts `{type:'sensor', location:{lat,lon,area,district}, ts}` (server.js
+// /iphone/sensor), while every learner here filters for the LEGACY shortcut shape
+// `{event:'ping', lat, lng, place}`. That mismatch meant 18k+ live GPS events matched nothing:
+// known_places was never learned and location routine had zero input. Normalize both shapes.
+export function toPing(e) {
+  if (!e) return null
+  if (e.event === 'ping' && e.lat != null && e.lng != null) return e
+  if (e.type === 'sensor' && e.location?.lat != null && e.location?.lon != null) {
+    return {
+      event: 'ping',
+      lat:      e.location.lat,
+      lng:      e.location.lon,
+      place:    e.location.area ?? null,
+      battery:  e.battery?.level != null ? Math.round(e.battery.level * 100) : null,
+      charging: e.battery?.charging ?? false,
+      ts:       e.ts ?? e.sampledAt,
+    }
+  }
+  return null
+}
+
+// Called from the live sensor ingest (server.js /iphone/sensor) so place-learning runs on the
+// stream that actually flows — recordMobileEvent only fires for legacy shortcut messages.
+export function ingestSensorLocation(entry) {
+  const ping = toPing(entry)
+  if (!ping) return
+  try {
+    learnPlaces(ping)
+    updateRoutineFromPings()
+  } catch {}
+}
+
+// One-shot catch-up over the historical stream (the GPS points collected while the schema
+// mismatch had place-learning at zero input). Safe to re-run; counts just accumulate.
+export function backfillPlaces(days = 60) {
+  const pings = readMobileEvents(days).map(toPing).filter(Boolean)
+  for (const p of pings) { try { learnPlaces(p) } catch {} }
+  try { updateRoutineFromPings() } catch {}
+  return pings.length
+}
+
 // ── Read events ───────────────────────────────────────────────────────────────
 
 export function readMobileEvents(days = 30) {
@@ -76,8 +118,8 @@ export function getLastPing() {
     const lines = fs.readFileSync(EVENTS_FILE, 'utf8').trim().split('\n').filter(Boolean).reverse()
     for (const line of lines) {
       try {
-        const e = JSON.parse(line)
-        if (e.event === 'ping') return e
+        const p = toPing(JSON.parse(line))
+        if (p) return p
       } catch {}
     }
   } catch {}
@@ -172,7 +214,7 @@ function circularAvg(arr) {
 }
 
 function updateRoutineFromPings() {
-  const pings = readMobileEvents(60).filter(e => e.event === 'ping')
+  const pings = readMobileEvents(60).map(toPing).filter(Boolean)
   if (pings.length < 20) return // not enough data yet
 
   const places = loadPlaces()

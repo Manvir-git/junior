@@ -18,11 +18,19 @@ function newId() { return `apr_${Date.now()}_${Math.random().toString(36).slice(
 //   kind: 'password' | 'otp' | 'card' | 'captcha' | 'action'
 //   prompt: the human question. value: a value to fill on approve (e.g. a fetched OTP, or a
 //   captcha screenshot path). Resolution sets { decision:'approve'|'deny', value?: overrideValue }.
-export async function requestApproval({ kind = 'action', prompt, value = null, screenshot = null, waitSec = 90 } = {}) {
+export async function requestApproval({ kind = 'action', prompt, value = null, screenshot = null, waitSec = 90, blocks = null } = {}) {
   const id = newId()
   const all = load()
   all[id] = { id, kind, prompt, value, screenshot, ts: Date.now(), decision: null }
   save(all)
+
+  // Mirror onto the LIVE TASK CARD — if a tracked task is running, its card shows the question
+  // with Approve/Deny inline (the trust surface); the push/chat paths below still run.
+  try {
+    const { currentTask, askApproval } = await import('../../agent/liveTask.js')
+    const t = currentTask()
+    if (t && !t.endedAt) askApproval(t.id, prompt)
+  } catch {}
 
   // Push to the phone with action buttons (category = the phone-side registered actions).
   try {
@@ -36,8 +44,8 @@ export async function requestApproval({ kind = 'action', prompt, value = null, s
       })
     }
   } catch {}
-  // Also surface in-app so he can reply "approve"/"deny" in chat.
-  try { const { appendMessage } = await import('../../dashboard/chatStore.js'); appendMessage('proactive', `🔐 ${prompt} — reply "approve" or "deny".`, { topic: 'approval', approvalId: id }) } catch {}
+  // Also surface in-app: a tap-to-approve block (e.g. a masked CVV form) when given, else reply in chat.
+  try { const { appendMessage } = await import('../../dashboard/chatStore.js'); const bl = blocks ? blocks.map(b => ({ ...b, id })) : null; appendMessage('proactive', `🔐 ${prompt}${bl ? '' : ' — reply "approve" or "deny".'}`, bl ? { topic: 'approval', approvalId: id, blocks: bl } : { topic: 'approval', approvalId: id }) } catch {}
 
   // Poll for a decision.
   const deadline = Date.now() + waitSec * 1000
@@ -99,6 +107,11 @@ export function resolveApproval({ id = null, decision, value = null } = {}) {
   all[target].decision = decision === 'deny' ? 'deny' : 'approve'
   if (value != null) all[target].value = value
   save(all)
+  // keep the live task card in sync (the card's own /task/respond also lands here)
+  import('../../agent/liveTask.js').then(m => {
+    const t = m.currentTask()
+    if (t && t.approval && !t.approval.verdict) m.resolveApproval(t.id, all[target].decision)
+  }).catch(() => {})
   return { ok: true, id: target, kind: all[target].kind }
 }
 

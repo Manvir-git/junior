@@ -87,8 +87,26 @@ export function toSpeakable(t) {
   return s
 }
 
-export async function speak(rawText, { timeout = 15000 } = {}) {
+// True when music is actively playing on the Mac right now (nowplaying watcher's last event). Used to keep
+// Junior from talking OVER the user's music through the Mac speakers (Manvir: "I was playing music on mac and
+// junior still spoke on mac — not good"). Fresh-guarded so stale state can't wrongly silence Junior.
+function macMusicPlaying() {
+  try {
+    const raw = readFileSync(join(homedir(), '.junior', 'nowplaying_events.jsonl'), 'utf8')
+    const tail = raw.slice(-4096)
+    const last = tail.slice(tail.lastIndexOf('\n', tail.length - 2) + 1).trim()
+    if (!last) return false
+    const ev = JSON.parse(last)
+    return !!ev.isPlaying && (Date.now() - new Date(ev.ts).getTime()) < 4 * 3600 * 1000
+  } catch { return false }
+}
+
+export async function speak(rawText, { timeout = 15000, force = false } = {}) {
   try { const { getControl } = await import('../config/controls.js'); if (!getControl('voice.macTTS')) return } catch {}
+  // Don't talk over the user's music on the Mac. Casual/proactive/command replies stay quiet on the Mac
+  // (they still reach the phone via deliver()); only ESSENTIAL prompts (force:true — e.g. a voice-confirm
+  // that needs an answer) speak through. This covers EVERY Mac speech path, not just one caller.
+  if (!force && macMusicPlaying()) { console.log('[tts] skipped — Mac music playing (reply went to phone):', String(rawText).slice(0, 60)); return }
   const text = toSpeakable(rawText)
   if (!text) return
   // Record so the wake gate drops the phone hearing this (Mac TTS → phone mic feedback loop).

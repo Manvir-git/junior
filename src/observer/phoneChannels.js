@@ -19,6 +19,7 @@ import fs from 'fs'
 import path from 'path'
 import os from 'os'
 import { isSensitiveNotification, mineNotification } from './notificationMiner.js'
+import { originOf } from '../utils/phoneOrigin.js'
 
 const HOME        = os.homedir()
 const JUNIOR_DIR  = path.join(HOME, '.junior')
@@ -57,15 +58,44 @@ function queryDB(dbPath, sql) {
   }
 }
 
-// number → saved name, via the WhatsApp contacts cache (keys are number-ish ids)
+// number → saved name. GROUND TRUTH FIRST: the user's own macOS AddressBook (what THEY named
+// the contact). The WhatsApp cache is only a fallback — its entries are push-names other people
+// set for THEMSELVES, and one wrong entry labelled 79 of Bebe Ji's calls as "Navjot" (a person
+// the user never talked to), poisoning the who-do-I-talk-to ranking.
+let _abMap = null
+function addressBookMap() {
+  if (_abMap) return _abMap
+  _abMap = {}
+  try {
+    const dbs = execFileSync('sh', ['-c',
+      `ls "${HOME}/Library/Application Support/AddressBook/Sources/"*/AddressBook-v22.abcddb 2>/dev/null`],
+      { encoding: 'utf8', timeout: 5000 }).trim().split('\n').filter(Boolean)
+    for (const db of dbs) {
+      const out = execFileSync('sqlite3', ['-readonly', '-separator', '\t', db,
+        `SELECT COALESCE(r.ZFIRSTNAME,'') || ' ' || COALESCE(r.ZLASTNAME,''), p.ZFULLNUMBER
+         FROM ZABCDPHONENUMBER p JOIN ZABCDRECORD r ON p.ZOWNER = r.Z_PK`],
+        { encoding: 'utf8', timeout: 10000 })
+      for (const line of out.split('\n')) {
+        const [name, num] = line.split('\t')
+        const tail = String(num || '').replace(/\D/g, '').slice(-10)
+        const clean = String(name || '').trim()
+        if (tail && clean) _abMap[tail] = clean
+      }
+    }
+  } catch {}
+  return _abMap
+}
+
 let _contactMap = null
-function nameFor(number) {
+export function nameFor(number) {
   if (!number) return null
+  const tail = String(number).replace(/\D/g, '').slice(-10)
+  if (!tail) return null
+  const ab = addressBookMap()
+  if (ab[tail]) return ab[tail]
   if (!_contactMap) {
     try { _contactMap = JSON.parse(fs.readFileSync(CONTACTS, 'utf8')).map || {} } catch { _contactMap = {} }
   }
-  const tail = String(number).replace(/\D/g, '').slice(-10)
-  if (!tail) return null
   for (const [id, name] of Object.entries(_contactMap)) {
     if (id.replace(/\D/g, '').slice(-10) === tail) return name
   }
@@ -74,22 +104,31 @@ function nameFor(number) {
 
 // ── Notifications ──────────────────────────────────────────────────────────────
 
-// Decode a usernoted binary-plist record via plutil (no native sqlite/plist deps).
+// Decode a usernoted binary-plist record. `plutil -convert json` fails on EVERY one of these
+// (they contain NSDate/NSData, which JSON can't represent) — that single wrong flag meant zero
+// notifications were ever captured. python3's plistlib decodes them natively.
 function decodeNotifBlob(hexData) {
   try {
-    const tmp = path.join(os.tmpdir(), `junior_notif_${process.pid}.plist`)
-    fs.writeFileSync(tmp, Buffer.from(hexData, 'hex'))
-    const json = execFileSync('plutil', ['-convert', 'json', '-o', '-', tmp], {
-      encoding: 'utf8', timeout: 5000,
-    })
-    fs.unlinkSync(tmp)
-    const p = JSON.parse(json)
+    const py = `
+import sys, plistlib, json
+p = plistlib.loads(bytes.fromhex(sys.stdin.read().strip()))
+req = p.get('req') or {}
+date = p.get('date')
+print(json.dumps({
+  'app': p.get('app'),
+  'title': req.get('titl'),
+  'sub': req.get('subt'),
+  'body': req.get('body'),
+  'date': (date.timestamp() if hasattr(date, 'timestamp') else (float(date) + 978307200) if date else None),
+}, default=str))`
+    const out = execFileSync('python3', ['-c', py], { input: hexData, encoding: 'utf8', timeout: 5000 })
+    const p = JSON.parse(out)
     return {
       app:   p.app || null,
-      title: p.req?.titl || null,
-      sub:   p.req?.subt || null,
-      body:  p.req?.body || null,
-      date:  p.date ? new Date((p.date + 978307200) * 1000).toISOString() : new Date().toISOString(),
+      title: p.title || null,
+      sub:   p.sub || null,
+      body:  p.body || null,
+      date:  p.date ? new Date(p.date * 1000).toISOString() : new Date().toISOString(),
     }
   } catch { return null }
 }
@@ -104,17 +143,21 @@ function pollNotifications() {
     ORDER BY r.rowid ASC LIMIT 50`)
   if (!rows.length) return
   let count = 0
+  let failed = 0
   for (const row of rows) {
     state.notifRowId = row.rid
     const n = decodeNotifBlob(row.blob)
-    if (!n || (!n.title && !n.body)) continue
+    if (!n) { failed++; continue }        // decode failure must be VISIBLE, never silent
+    if (!n.title && !n.body) continue
     const entry = { ts: n.date, app: row.app || n.app, title: n.title, subtitle: n.sub, body: (n.body || '').slice(0, 300) }
     // OTPs/verification codes: never stored, never mined — dropped before anything sees them.
     if (isSensitiveNotification(entry)) continue
     try { fs.appendFileSync(NOTIF_FILE, JSON.stringify(entry) + '\n'); count++ } catch {}
     mineNotification(entry).catch(() => {})
   }
+  state.notifDecodeFails = (state.notifDecodeFails || 0) + failed
   saveState(state)
+  if (failed) console.warn(`[phone-ch] ${failed} notification blob(s) FAILED to decode (total ${state.notifDecodeFails}) — silent capture loss if this grows`)
   if (count) console.log(`[phone-ch] ${count} new notification(s) captured`)
 }
 
@@ -136,24 +179,31 @@ function pollCalls() {
       ts:       new Date((r.d + 978307200) * 1000).toISOString(),
       number,
       name:     name || null,
+      // Unknown caller? The ORIGIN (country / Indian telecom circle) is the user's best clue.
+      origin:   originOf(number),
       direction: r.out ? 'outgoing' : 'incoming',
       answered: !!r.answered,
       seconds:  Math.round(r.dur || 0),
     }
     try { fs.appendFileSync(CALLS_FILE, JSON.stringify(entry) + '\n') } catch {}
-    // presence signal — calls count as contact, same as messages
+    // Watermark persisted PER ROW — junior-events restarts mid-batch used to replay the tail
+    // of the batch on next boot (duplicate call rows → phantom "X called you again").
+    saveState(state)
+    // presence signal — calls count as contact, same as messages.
+    // `at:` = the REAL call time from the DB, not ingestion time — a delayed poll must not
+    // present an old call as "just now".
     if (name) {
       import('./contactRecency.js').then(m =>
         m.recordContact(name, {
           fromMe: !!r.out,
           preview: `${r.out ? 'outgoing' : 'incoming'} call${r.answered ? ` (${Math.round(r.dur || 0)}s)` : r.out ? '' : ' — missed'}`,
           source: 'call',
+          at: entry.ts,
         })
       ).catch(() => {})
     }
-    console.log(`[phone-ch] call: ${entry.direction} ${name || number} ${entry.answered ? entry.seconds + 's' : '(missed)'}`)
+    console.log(`[phone-ch] call: ${entry.direction} ${name || `${number}${entry.origin ? ` (${entry.origin})` : ''}`} ${entry.answered ? entry.seconds + 's' : '(missed)'}`)
   }
-  saveState(state)
 }
 
 // ── Start ──────────────────────────────────────────────────────────────────────

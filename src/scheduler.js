@@ -500,6 +500,63 @@ schedule('*/10 * * * *', async () => {
   }
 })
 
+// ── Weather before going out — every 15 min, waking hours ────────────────────
+// Calendar event in 30–90 min + weather that matters (heat/rain/UV) → one heads-up per event.
+schedule('*/15 * * * *', async () => {
+  const h = hourIST()
+  if (h < 7 || h >= 22) return
+  try {
+    const { checkGoingOutWeather, checkHeatHydration } = await import('./observer/goingOutWeather.js')
+    const { deliver } = await import('./utils/deliver.js')
+    await checkGoingOutWeather(deliver)
+    await checkHeatHydration(deliver)
+  } catch (e) { console.warn('[scheduler] goingOutWeather error:', e.message) }
+})
+
+// ── Family care — daily at 10:30am IST ────────────────────────────────────────
+// Bebe Ji's health check-ins, Asees's month milestones, birthdays. Max one nudge/day.
+schedule('30 10 * * *', async () => {
+  try {
+    const { runFamilyCare } = await import('./family/familyCare.js')
+    const { deliver } = await import('./utils/deliver.js')
+    await runFamilyCare(deliver)
+  } catch (e) { console.warn('[scheduler] familyCare error:', e.message) }
+})
+
+// ── Night recap — 9:45pm IST, the evening mirror of the morning brief ─────────
+schedule('45 21 * * *', async () => {
+  try {
+    const { runNightRecap } = await import('./recommendations/nightRecap.js')
+    const { deliver } = await import('./utils/deliver.js')
+    await runNightRecap(deliver)
+  } catch (e) { console.warn('[scheduler] nightRecap error:', e.message) }
+})
+
+// ── Money watchdog ────────────────────────────────────────────────────────────
+// Daily 9am: auto-debits landing today/tomorrow. Sunday 8pm: weekly in/out summary.
+// 1st of month 11am: subscription audit.
+schedule('0 9 * * *', async () => {
+  try {
+    const { checkUpcomingDebits } = await import('./money/moneyWatchdog.js')
+    const { deliver } = await import('./utils/deliver.js')
+    await checkUpcomingDebits(deliver)
+  } catch (e) { console.warn('[scheduler] moneyWatchdog error:', e.message) }
+})
+schedule('0 20 * * 0', async () => {
+  try {
+    const { weeklySpendSummary } = await import('./money/moneyWatchdog.js')
+    const { deliver } = await import('./utils/deliver.js')
+    await weeklySpendSummary(deliver)
+  } catch (e) { console.warn('[scheduler] weeklySpend error:', e.message) }
+})
+schedule('0 11 1 * *', async () => {
+  try {
+    const { monthlySubscriptionAudit } = await import('./money/moneyWatchdog.js')
+    const { deliver } = await import('./utils/deliver.js')
+    await monthlySubscriptionAudit(deliver)
+  } catch (e) { console.warn('[scheduler] subscriptionAudit error:', e.message) }
+})
+
 // ── Anticipatory auto-explore — every 5 min, waking hours ─────────────────────
 // While Manvir is genuinely researching something in the browser, Junior quietly looks it up in the
 // background and stashes the answer in working memory, then drops ONE light "want the rundown?" offer.
@@ -722,6 +779,31 @@ schedule('15 */6 * * *', async () => {
     }
     const { getControl: _gc } = await import('./config/controls.js')
     await runDataHealthCheck(_gc('system.healthAlerts') ? notify : null)   // report always written; alerts switchable
+
+    // Mail observation — subscriptions/orders/income signals distilled from inbox metadata
+    // (the connect-dots layer: e.g. corroborates employment status). Every ~6h.
+    try {
+      const { readFileSync: _rf } = await import('fs')
+      let last = 0
+      try { last = new Date(JSON.parse(_rf(`${process.env.HOME}/.junior/mail_signals.json`, 'utf8')).updatedAt).getTime() } catch {}
+      if (Date.now() - last > 6 * 3600000) {
+        const { runMailObservation } = await import('./observer/mailObserver.js')
+        await runMailObservation()
+      }
+    } catch (e) { console.warn('[scheduler] mail observation failed:', e.message) }
+
+    // Face drop-folder: photos saved to ~/.junior/faces/enroll/<person>/ auto-enroll into
+    // Junior's on-device face memory (family "known by face").
+    try {
+      const { enrollFromDropFolder } = await import('./family/faceID.js')
+      const enrolled = enrollFromDropFolder()
+      const ok = enrolled.filter(e => e.ok)
+      if (ok.length) {
+        console.log(`[faces] enrolled ${ok.length} photo(s): ${ok.map(e => e.person).join(', ')}`)
+        await notify(`Junior learned ${ok.length} face photo(s): ${[...new Set(ok.map(e => e.person))].join(', ')}`)
+      }
+      for (const e of enrolled.filter(x => !x.ok)) console.warn(`[faces] ${e.person}/${e.file}: ${e.error}`)
+    } catch {}
     // Whole-system self-heal: supervisor checks processes + pipelines + tools + deps,
     // auto-restarts what's safe, and makes ONE budgeted Claude call for anything left.
     const { getControl } = await import('./config/controls.js')

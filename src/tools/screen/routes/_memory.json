@@ -1,0 +1,58 @@
+{
+  "github.com|pull requests": {
+    "wrong": [
+      "All pull requests"
+    ],
+    "at": "2026-07-15T18:58:48.603Z",
+    "good": "Pull requests  (2.9k)"
+  },
+  "maps.google.com|directions": {
+    "wrong": [],
+    "good": "Directions",
+    "at": "2026-07-15T17:54:52.296Z"
+  },
+  "maps.google.com|saved": {
+    "wrong": [],
+    "good": "Saved",
+    "at": "2026-07-15T17:55:03.445Z"
+  },
+  "maps.google.com|recents": {
+    "wrong": [],
+    "good": "Recents",
+    "at": "2026-07-15T17:55:14.606Z"
+  },
+  "bbc.com|sport": {
+    "wrong": [],
+    "good": "Sport",
+    "at": "2026-07-15T18:55:55.628Z",
+    "opener": "Open menu"
+  },
+  "bbc.com|business": {
+    "wrong": [],
+    "good": "World of Business",
+    "at": "2026-07-15T18:56:19.835Z",
+    "opener": "Open menu"
+  },
+  "bbc.com|culture": {
+    "wrong": [],
+    "good": "Culture",
+    "at": "2026-07-15T18:56:41.559Z",
+    "opener": "Open menu"
+  },
+  "github.com|actions": {
+    "wrong": [],
+    "good": "Actions",
+    "at": "2026-07-15T18:58:56.270Z"
+  },
+  "github.com|issues": {
+    "wrong": [],
+    "good": "Issues  (5k+)",
+    "at": "2026-07-15T18:59:03.923Z"
+  },
+  "meta.com|explore": {
+    "wrong": [],
+    "good": "Explore Meta",
+    "opener": "Open Mobile Navigation Menu",
+    "at": "2026-07-15T20:34:26.716Z"
+  }
+}

@@ -12,7 +12,8 @@
 //          "production": false }
 //      (production:false = APNs sandbox, which is what a sideloaded/Xcode "development" build uses.)
 
-import apn from '@parse/node-apn'
+import http2 from 'http2'
+import crypto from 'crypto'
 import { readFileSync, existsSync } from 'fs'
 import { join } from 'path'
 import { homedir } from 'os'
@@ -43,54 +44,135 @@ function loadTokens() {
 // One provider per environment — a token registered as "production" must be pushed via the
 // production APNs server, "development"/sandbox via the sandbox server. Mismatching them →
 // BadDeviceToken. We cache both and route each token to the right one.
-const _providers = {}
-function getProvider(cfg, production) {
-  const key = `${cfg.keyId}:${production}`
-  if (_providers[key]) return _providers[key]
-  _providers[key] = new apn.Provider({ token: { key: cfg.keyPath, keyId: cfg.keyId, teamId: cfg.teamId }, production })
-  return _providers[key]
+// Native APNs over HTTP/2. The @parse/node-apn provider's persistent HTTP/2 session dies on Node 24
+// ("pending stream has been canceled"), so EVERY push silently failed → the "no background notifications"
+// bug. This signs the ES256 provider JWT with the .p8 key and POSTs straight to Apple — works on modern Node,
+// no dependency. One short-lived connection per send (fine at Junior's low push volume).
+function b64url(b) { return Buffer.from(b).toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_') }
+let _jwt = { token: null, at: 0 }
+function apnsJwt(cfg) {
+  const now = Math.floor(Date.now() / 1000)
+  if (_jwt.token && now - _jwt.at < 2400) return _jwt.token          // APNs JWTs live ~60min; refresh at 40
+  const signingInput = `${b64url(JSON.stringify({ alg: 'ES256', kid: cfg.keyId }))}.${b64url(JSON.stringify({ iss: cfg.teamId, iat: now }))}`
+  const sig = crypto.sign('SHA256', Buffer.from(signingInput), { key: readFileSync(cfg.keyPath, 'utf8'), dsaEncoding: 'ieee-p1363' })
+  _jwt = { token: `${signingInput}.${b64url(sig)}`, at: now }
+  return _jwt.token
+}
+// POST one notification to one device on one env. Resolves { ok, status, reason } — never throws.
+function apnsSendOne(cfg, token, production, payloadStr) {
+  return new Promise((resolve) => {
+    let done = false
+    let client
+    const finish = (r) => { if (done) return; done = true; try { client && client.close() } catch {} ; resolve(r) }
+    try { client = http2.connect(production ? 'https://api.push.apple.com' : 'https://api.sandbox.push.apple.com') }
+    catch (e) { return finish({ ok: false, reason: 'connect: ' + e.message }) }
+    client.on('error', (e) => finish({ ok: false, reason: 'connect: ' + e.message }))
+    const req = client.request({
+      ':method': 'POST', ':path': `/3/device/${token}`,
+      authorization: `bearer ${apnsJwt(cfg)}`,
+      'apns-topic': cfg.bundleId, 'apns-push-type': 'alert', 'apns-priority': '10',
+    })
+    let status = 0, body = ''
+    req.setTimeout(8000, () => finish({ ok: false, reason: 'timeout' }))
+    req.on('response', (h) => { status = h[':status'] })
+    req.on('data', (d) => { body += d })
+    req.on('error', (e) => finish({ ok: false, reason: 'req: ' + e.message }))
+    req.on('end', () => finish({ ok: status === 200, status, reason: status === 200 ? 'ok' : (() => { try { return JSON.parse(body).reason } catch { return body || ('status ' + status) } })() }))
+    req.end(payloadStr)
+  })
+}
+
+// Forward one signed push through the Cloudflare relay (see /apns in cloudflare/relay/relay.js). The .p8 key
+// never leaves the Mac — we sign the JWT here and the Worker just relays the HTTP request to APNs.
+async function sendViaRelay(cfg, token, production, payloadStr) {
+  const base = process.env.RELAY_URL
+  if (!base) return { ok: false, reason: 'no RELAY_URL' }
+  const httpsBase = base.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:').replace(/\/+$/, '')
+  try {
+    const res = await fetch(`${httpsBase}/apns`, {
+      method: 'POST',
+      headers: { 'x-relay-secret': process.env.RELAY_SECRET || '', 'content-type': 'application/json' },
+      body: JSON.stringify({ token, production, topic: cfg.bundleId, jwt: apnsJwt(cfg), payload: payloadStr }),
+    })
+    const j = await res.json().catch(() => ({}))
+    return { ok: j.status === 200, status: j.status, reason: j.reason || ('status ' + res.status) }
+  } catch (e) { return { ok: false, reason: e.message } }
 }
 
 export function isApnsConfigured() { return !!loadConfig() && loadTokens().length > 0 }
 
 // Send a push to ALL registered devices. Returns { ok, sent, error? }. Same shape as Pushover sendPush.
-export async function sendApnsPush({ title, body, data = {}, badge, sound = 'default', category = null }) {
+// wake:true → also set content-available so iOS gives the app a brief background wake to SPEAK the text
+// (low-power: event-driven per message, no persistent audio session). The body is copied into the
+// payload as `speak` so the background handler has the words even before the alert is presented.
+export async function sendApnsPush({ title, body, data = {}, badge, sound = 'default', category = null, wake = false, target = 'active' }) {
   try { const { getControl } = await import('../config/controls.js'); if (!getControl('delivery.push')) return { ok: false, reason: 'push disabled' } } catch {}
   const cfg = loadConfig()
   if (!cfg) return { ok: false, error: 'APNs not configured — add ~/.junior/apns_config.json + ~/.junior/apns_key.p8' }
-  const tokens = loadTokens()
+  let tokens = loadTokens()
   if (!tokens.length) return { ok: false, error: 'no device token yet — open the app once so it registers' }
+
+  // TARGET THE DEVICE IN USE, don't broadcast (Manvir: "I want it on the device I'm using").
+  // target: 'active' (default) → the last-active device's token when a mapping exists;
+  //         'all' → every device (emergencies / explicit broadcasts); '<deviceId>' → that one.
+  // Tokens registered without a deviceId can't be mapped → safe fallback is broadcast.
+  if (target !== 'all' && tokens.length > 1) {
+    try {
+      let wantId = target
+      if (target === 'active') {
+        const la = JSON.parse(readFileSync(join(homedir(), '.junior', 'last_active_device.json'), 'utf8'))
+        // only trust recent activity — a device idle for a day isn't "in use"
+        if (la?.deviceId && Date.now() - new Date(la.at).getTime() < 6 * 3600000) wantId = la.deviceId
+        else wantId = null
+      }
+      if (wantId) {
+        const matched = tokens.filter(t => t.deviceId === wantId)
+        if (matched.length) tokens = matched
+        // no mapping (old app builds register deviceId:null) → keep all, log once per call
+        else console.log(`[apns] no token mapped to active device "${wantId}" — broadcasting until phones re-register with deviceId`)
+      }
+    } catch {}
+  }
   try {
-    const mkNote = () => {
-      const note = new apn.Notification()
-      note.topic = cfg.bundleId
-      note.alert = { title: title || 'Junior', body: body || '' }
-      note.sound = sound
-      if (badge != null) note.badge = badge
-      note.pushType = 'alert'
-      // category maps to the phone-side registered actions (e.g. SCREEN_APPROVAL → Approve/Deny
-      // buttons on the notification). mutableContent lets the app tweak it before display.
-      if (category) { note.category = category; note.mutableContent = 1 }
-      note.payload = data || {}
-      return note
-    }
-    // The phone's env LABEL is unreliable (a sideloaded build can report "production" but actually
-    // hold a sandbox token). So try the labelled env first, and any token that comes back
-    // BadDeviceToken, retry on the OPPOSITE env. Each token lands on whichever server is correct.
-    const allTokens = tokens.map(t => t.token)
+    // Build the aps payload. category → phone-side notification actions (Approve/Deny). wake → a background
+    // content-available push so the phone can SPEAK the text without a 24/7 session; `speak` carries the words.
+    const aps = { alert: { title: title || 'Junior', body: body || '' }, sound }
+    if (badge != null) aps.badge = badge
+    if (category) { aps.category = category; aps['mutable-content'] = 1 }
+    if (wake) aps['content-available'] = 1
+    const payloadObj = { aps, ...(data || {}) }
+    if (wake) payloadObj.speak = String(body || '')
+    const payloadStr = JSON.stringify(payloadObj)
+
+    // The phone's env LABEL is unreliable (a sideloaded build can report "production" but hold a sandbox
+    // token). Try the labelled env first; a token that comes back BadDeviceToken retries on the OPPOSITE
+    // env, so each lands on whichever APNs server is correct.
     const delivered = new Set()
     const deadReasons = {}                 // token → last hard-failure reason (both envs)
     let lastErr = null
     const firstEnv = /prod/i.test(tokens[0]?.env || '') || cfg.production
     for (const prod of [firstEnv, !firstEnv]) {
-      const pending = allTokens.filter(t => !delivered.has(t))
-      if (!pending.length) break
-      const res = await getProvider(cfg, prod).send(mkNote(), pending)
-      for (const s of (res.sent || [])) delivered.add(s.device)
-      for (const f of (res.failed || [])) {
-        const reason = f?.response?.reason || f?.error?.message
-        if (reason) { lastErr = reason; if (/BadDeviceToken|Unregistered|DeviceTokenNotForTopic/i.test(reason)) deadReasons[f.device] = reason }
+      for (const t of tokens.map(x => x.token)) {
+        if (delivered.has(t)) continue
+        const r = await apnsSendOne(cfg, t, prod, payloadStr)
+        if (r.ok) delivered.add(t)
+        else if (r.reason) { lastErr = r.reason; if (/BadDeviceToken|Unregistered|DeviceTokenNotForTopic/i.test(r.reason)) deadReasons[t] = r.reason }
       }
+    }
+    // DIRECT APNs BLOCKED? (the Mac's network can't reach Apple's push servers — proven ETIMEDOUT, while the
+    // phone still gets other apps' pushes because those come from cloud servers.) Route through the Cloudflare
+    // relay, whose network CAN reach APNs — same path every other app effectively uses. The Mac still SIGNS
+    // the push here; the relay only forwards it. Only runs if nothing landed directly + the relay is set.
+    if (!delivered.size && process.env.RELAY_URL) {
+      for (const prod of [firstEnv, !firstEnv]) {
+        for (const t of tokens.map(x => x.token)) {
+          if (delivered.has(t)) continue
+          const r = await sendViaRelay(cfg, t, prod, payloadStr)
+          if (r.ok) delivered.add(t)
+          else if (r.reason) { lastErr = 'relay: ' + r.reason; if (/BadDeviceToken|Unregistered|DeviceTokenNotForTopic/i.test(r.reason)) deadReasons[t] = r.reason }
+        }
+      }
+      if (delivered.size) console.log(`[apns] delivered ${delivered.size} via relay (direct APNs unreachable)`)
     }
     // Prune tokens that are permanently dead on BOTH envs (old app installs) so the file doesn't
     // rot with stale entries that make every send report partial failures.

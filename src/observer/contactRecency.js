@@ -24,8 +24,19 @@ function keyOf(name) {
   return String(name || 'unknown').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'unknown'
 }
 
-// Names that are NOT a real person to track: the user himself, channels/newsletters, spam.
-const SKIP_NAME_RE = /^(manvir|manvir singh|me|you)$|newsletter|offcampus|jobs? for|job alert|updates?$|broadcast|notification/i
+// Names that are NOT a real person to track: the user themselves, channels/newsletters, spam.
+// The user's own name comes from the profile config — never hardcoded (Junior is a product).
+import { ownerName } from '../profile.js'
+function skipName(name) {
+  const n = String(name).trim()
+  const own = ownerName()
+  if (own && own !== 'the user') {
+    const first = own.split(/\s+/)[0]
+    if (n.toLowerCase() === own.toLowerCase() || n.toLowerCase() === first.toLowerCase()) return true
+  }
+  return /^(me|you)$|newsletter|offcampus|jobs? for|job alert|updates?$|broadcast|notification/i.test(n)
+}
+const SKIP_NAME_RE = { test: skipName }   // drop-in for the old regex's .test() call sites
 
 // Record a message touch. fromMe=false → they pinged you; fromMe=true → you reached out.
 export function recordContact(name, { fromMe = false, preview = '', source = 'whatsapp', isGroup = false, at = null } = {}) {
@@ -77,4 +88,92 @@ export function getActiveContacts(hours = 24) {
   }
   out.sort((a, b) => new Date(b.lastContactAt) - new Date(a.lastContactAt))
   return out
+}
+
+// "Who does the user talk to the most" — EVERY communication channel merged into one ledger
+// per person, over a trailing window:
+//   • messages — x_messages.jsonl (WhatsApp Web + iMessage capture; chatName/isFromMe/isGroup/ts)
+//   • calls    — call_log.jsonl (phone/FaceTime from the Mac CallHistory DB; direction/seconds)
+//   • instagram — no persisted DM stream yet (the IG loop reads the live screen); the channels
+//     field is ready for it the day a capture exists.
+// Ranked by total interactions (a call counts like a message — it IS talking). 1:1 chats only;
+// groups excluded. Receive-only entries with zero calls = broadcast/channel noise, dropped.
+// contact_recency's msgCount24h is a rolling streak counter, useless for ranking.
+export function getTopContacts(days = 30, n = 8) {
+  const cutoff = Date.now() - days * 86400000
+  const byKey = {}
+  const touch = name => {
+    const k = String(name).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+    if (!byKey[k]) byKey[k] = { name, msgs: 0, calls: 0, talkMins: 0, sent: 0, received: 0, lastAt: 0, channels: new Set() }
+    return byKey[k]
+  }
+
+  try {
+    const raw = fs.readFileSync(join(JUNIOR_DIR, 'x_messages.jsonl'), 'utf8')
+    for (const line of raw.split('\n')) {
+      if (!line) continue
+      let m
+      try { m = JSON.parse(line) } catch { continue }
+      if (m.isGroup) continue
+      const name = m.chatName ?? m.contact
+      if (!name || SKIP_NAME_RE.test(String(name).trim())) continue
+      const ts = new Date(m.timestamp ?? m.receivedAt ?? 0).getTime()
+      if (!ts || ts < cutoff) continue
+      const e = touch(name)
+      e.msgs++
+      if (m.isFromMe) e.sent++; else e.received++
+      if (ts > e.lastAt) e.lastAt = ts
+      e.channels.add(m.source === 'imessage' ? 'imessage' : 'whatsapp')
+    }
+  } catch {}
+
+  // Instagram DMs — captured whenever Junior reads a thread (ig_messages.jsonl, dedup'd at
+  // write time; firstSeenAt = when Junior saw it, IG's DOM has no real timestamps)
+  try {
+    const raw = fs.readFileSync(join(JUNIOR_DIR, 'ig_messages.jsonl'), 'utf8')
+    for (const line of raw.split('\n')) {
+      if (!line) continue
+      let m
+      try { m = JSON.parse(line) } catch { continue }
+      const name = m.chatName
+      if (!name || SKIP_NAME_RE.test(String(name).trim())) continue
+      const ts = new Date(m.firstSeenAt ?? 0).getTime()
+      if (!ts || ts < cutoff) continue
+      const e = touch(name)
+      e.msgs++
+      if (m.isFromMe) e.sent++; else e.received++
+      if (ts > e.lastAt) e.lastAt = ts
+      e.channels.add('instagram')
+    }
+  } catch {}
+
+  try {
+    const raw = fs.readFileSync(join(JUNIOR_DIR, 'call_log.jsonl'), 'utf8')
+    const seenCall = new Set()
+    for (const line of raw.split('\n')) {
+      if (!line) continue
+      let c
+      try { c = JSON.parse(line) } catch { continue }
+      const name = c.name
+      if (!name || SKIP_NAME_RE.test(String(name).trim())) continue
+      const ts = new Date(c.ts ?? 0).getTime()
+      if (!ts || ts < cutoff) continue
+      const dedup = `${name}::${c.ts}`          // restart replays left a few duplicate rows
+      if (seenCall.has(dedup)) continue
+      seenCall.add(dedup)
+      const e = touch(name)
+      e.calls++
+      if (c.answered) e.talkMins += (c.seconds || 0) / 60
+      if (c.direction === 'outgoing') e.sent++; else e.received++
+      if (ts > e.lastAt) e.lastAt = ts
+      e.channels.add('call')
+    }
+  } catch {}
+
+  return Object.values(byKey)
+    .filter(e => e.calls > 0 || e.sent > 0)   // calls are inherently personal; msg-only needs him participating
+    .map(e => ({ ...e, interactions: e.msgs + e.calls, talkMins: Math.round(e.talkMins) }))
+    .sort((a, b) => b.interactions - a.interactions)
+    .slice(0, n)
+    .map(e => ({ ...e, lastAt: new Date(e.lastAt).toISOString(), channels: [...e.channels] }))
 }

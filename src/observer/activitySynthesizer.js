@@ -2,6 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import { homedir } from 'os'
 import { FILES, MEMORY_FILES, TIMING, JUNIOR_DIR } from '../constants.js'
+import { ownerName } from '../profile.js'
 import { ollamaInFlight } from '../agent/callLLM.js'
 import { MODELS } from '../constants.js'
 import { OLLAMA_URL } from '../constants.js'
@@ -40,7 +41,9 @@ const DRAFT_COOLDOWN  = 30 * 1000                 // 30s between draft LLM calls
 //                    Schema constraint = model CANNOT output invalid JSON.
 
 async function ollamaChat(model, messages, maxTokens, schema = null, timeoutMs = 12000) {
-  const body = { model, messages, stream: false, options: { temperature: 0, num_predict: maxTokens } }
+  // think:false — capped calls otherwise burn the whole num_predict budget in the E4B thinking channel
+  // and return EMPTY content (the 2026-07-16 silent-empty bug).
+  const body = { model, messages, stream: false, think: false, options: { temperature: 0, num_predict: maxTokens } }
   if (schema) body.format = schema
   const res = await fetch(OLLAMA_URL + '/api/chat', {
     method: 'POST',
@@ -137,14 +140,14 @@ async function deepUnderstand(activity) {
     n.lastCommand ? `Last terminal cmd: ${n.lastCommand}` : null,
   ].filter(Boolean).join('\n')
 
-  const prompt = `You are Junior's reasoning core. Manvir is a 22-year-old developer building a local AI OS.
+  const prompt = `You are Junior's reasoning core, watching ${ownerName()}'s screen.
 Junior has these tools: read files, run shell commands, search web, answer coding questions, draft messages.
 
 Current context:
 ${lines}
 
 Reply ONLY as JSON:
-{"understanding":"one sentence what Manvir is trying to do","canHelp":true/false,"offer":"specific Junior offer e.g. read X file and find the bug — or null","urgency":"low|medium|high"}`
+{"understanding":"one sentence what ${ownerName()} is trying to do","canHelp":true/false,"offer":"specific Junior offer e.g. read X file and find the bug — or null","urgency":"low|medium|high"}`
 
   try {
     const result = await callLocalLLM(prompt, 150)
@@ -199,7 +202,7 @@ async function extractResearchQuestion(content, contact) {
     MODELS.GEMMA,
     [{
       role: 'user',
-      content: `Conversation:\n${snippet}\n\nDid Manvir (not the other person) just indicate he will look something up, check, or search for an answer to a specific question?\nIf yes: return ONLY that question on one line (exact or paraphrased from the conversation).\nIf no: return the word none\n\nReply with either the question or "none" — nothing else.`,
+      content: `Conversation:\n${snippet}\n\nDid ${ownerName()} (not the other person) just indicate he will look something up, check, or search for an answer to a specific question?\nIf yes: return ONLY that question on one line (exact or paraphrased from the conversation).\nIf no: return the word none\n\nReply with either the question or "none" — nothing else.`,
     }],
     50
   )
@@ -249,14 +252,14 @@ async function understandChatTwoPass({ app, contact, content, focusedText }) {
   }
 
   const snippet = content.slice(0, 1800)
-  const typing  = focusedText ? `\nManvir is currently typing: "${focusedText.slice(0, 200)}"` : ''
+  const typing  = focusedText ? `\n${ownerName()} is currently typing: "${focusedText.slice(0, 200)}"` : ''
 
   // ── Fast question extractor + full analysis — both LLM, no keywords ──────────
   // extractResearchQuestion (~50 tokens) resolves first; full analysis runs after.
   // Both are pure LLM — no regex, no keyword gates.
 
   // Single combined LLM call — summary + tone + intent in one shot
-  const prompt = `You are Junior, an AI watching Manvir's ${app} chat.
+  const prompt = `You are Junior, an AI watching ${ownerName()}'s ${app} chat.
 The OTHER person in this conversation is: ${contact || 'unknown'}${memCtx ? ` (${memCtx})` : ''}.
 Messages are often Hinglish (Hindi in Roman script). Understand them literally.
 ${typing}
@@ -286,7 +289,7 @@ KEY RULES:
 - If the other person suggests something but Manvir doesn't agree/respond → intent="none"
 - Bank messages, notifications, promotions → intent="none"
 - Manvir saying he'll check something = research, even if phrased casually ("ok", "dekh leta", "haan search karta")
-- Only set confirmed=true when you're certain this is something Manvir himself wants to do or find out`
+- Only set confirmed=true when you're certain this is something the user themself wants to do or find out`
 
   // Start fast extractor and full analysis simultaneously
   const fastExtractPromise = extractResearchQuestion(content, contact)
@@ -379,18 +382,18 @@ async function understandScreen({ app, contentType, contact, content, focusedTex
   // Non-chat: single pass with hf.co/unsloth/gemma-4-E4B-it-GGUF:Q4_K_M (code, terminal, browser, document)
   let contextDesc, replyFormat
   if (contentType === 'code') {
-    contextDesc = `Manvir is coding in ${app}. Window: ${windowTitle}\n\n${content.slice(0, 1500)}${focusedText ? `\n\nCursor at: "${focusedText.slice(0, 200)}"` : ''}`
-    replyFormat = `{"understanding":"one sentence on what Manvir is building or debugging","canHelp":true/false,"offer":"specific offer e.g. read X file, explain error — or null","hasError":true/false}`
+    contextDesc = `${ownerName()} is coding in ${app}. Window: ${windowTitle}\n\n${content.slice(0, 1500)}${focusedText ? `\n\nCursor at: "${focusedText.slice(0, 200)}"` : ''}`
+    replyFormat = `{"understanding":"one sentence on what the user is building or debugging","canHelp":true/false,"offer":"specific offer e.g. read X file, explain error — or null","hasError":true/false}`
   } else if (contentType === 'terminal') {
-    contextDesc = `Manvir is in terminal. Window: ${windowTitle}\n\n${content.slice(0, 1000)}`
+    contextDesc = `${ownerName()} is in terminal. Window: ${windowTitle}\n\n${content.slice(0, 1000)}`
     replyFormat = `{"understanding":"one sentence on what just ran","canHelp":true/false,"offer":"specific offer or null","hasError":true/false}`
   } else {
-    contextDesc = `Manvir is on ${app}. Window: ${windowTitle}\n${content.slice(0, 800)}`
-    replyFormat = `{"understanding":"one sentence on what Manvir is doing","canHelp":true/false,"offer":"specific offer or null"}`
+    contextDesc = `${ownerName()} is on ${app}. Window: ${windowTitle}\n${content.slice(0, 800)}`
+    replyFormat = `{"understanding":"one sentence on what the user is doing","canHelp":true/false,"offer":"specific offer or null"}`
   }
 
   const prompt = `You are Junior's brain — an observer. Describe what is literally on screen.
-Do NOT use background knowledge about Manvir. Only describe what the content actually says.
+Do NOT use background knowledge about the user. Only describe what the content actually says.
 
 ${contextDesc}
 
@@ -1323,10 +1326,51 @@ export async function runNightlyProfileSynthesis() {
       .map(([cat, items]) => `${cat}: ${[...new Set(items)].slice(0, 3).join(' | ')}`)
       .join('\n')
 
-    const prompt = `You are building a personal profile for Manvir Singh (22, CSE final year, Myntra SDE intern, building Junior AI, lives in Pathlawa, Punjab).
+    // Screen digest — what he actually DID on screen today (window titles), not just what he
+    // chatted about. Without this the "profile" was 100% chat-derived: a day of coding +
+    // Hotstar showed up as "communication via WhatsApp".
+    const screenDigest = (() => {
+      try {
+        const cutoffScreen = Date.now() - 24 * 3600000
+        const byApp = {}
+        const rows = fs.readFileSync(path.join(JUNIOR_DIR, 'screen_memory.jsonl'), 'utf8')
+          .split('\n').filter(Boolean).slice(-600)
+        for (const l of rows) {
+          let e; try { e = JSON.parse(l) } catch { continue }
+          if (new Date(e.ts).getTime() < cutoffScreen || !e.app) continue
+          if (!byApp[e.app]) byApp[e.app] = { n: 0, titles: new Set() }
+          byApp[e.app].n++
+          const t = (e.title || '').split(' - ')[0].trim()
+          if (t) byApp[e.app].titles.add(t.slice(0, 60))
+        }
+        return Object.entries(byApp).sort((a, b) => b[1].n - a[1].n).slice(0, 6)
+          .map(([app, v]) => `${app} (${v.n} captures): ${[...v.titles].slice(0, 3).join('; ')}`)
+          .join('\n')
+      } catch { return '' }
+    })()
+
+    // Identity preamble from DURABLE STATED FACTS — never hardcoded. A hardcoded "Myntra SDE
+    // intern" here made the LLM parrot it back into active_projects every night regardless of
+    // reality, permanently faking the profile.
+    const identityPreamble = (() => {
+      try {
+        const pers = JSON.parse(fs.readFileSync(MEMORY_FILES.PERSONAL, 'utf8'))
+        const bits = []
+        for (const k of ['age', 'education', 'employer', 'location', 'hometown']) {
+          const v = pers[k]?.value ?? pers[k]
+          if (v && typeof v === 'string') bits.push(`${k}: ${v}`)
+        }
+        return bits.length ? ` Known stated facts — ${bits.join(', ')}.` : ''
+      } catch { return '' }
+    })()
+
+    const prompt = `You are building a personal profile for ${ownerName()}.${identityPreamble}
+Only include things supported by the data below — never invent projects, jobs or people.
 Today's activity snapshot:
 - Apps used: ${topApps || 'unknown'}
 - Current focus: ${activity?.now?.what || 'unknown'}
+- What was on his screen today (app: window titles):
+${screenDigest || 'unknown'}
 - Today's notes: ${(working.notes || []).map(n => n.text).join('; ') || 'none'}
 - Recent conversations:
 ${recentChats || 'none'}

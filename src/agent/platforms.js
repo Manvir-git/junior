@@ -30,6 +30,25 @@ export const PLATFORMS = {
     resultSel: '[data-id]',   // flipkart product cards carry data-id
     addToCart: ['button:has-text("Add to cart")', 'button:has-text("ADD TO CART")', 'ul li button._2KpZ6l', 'button._2KpZ6l._2U9uOA._3v1-ww'],
   },
+  // More storefronts — search-URL fast-paths; extraction/cart use the GENERIC heuristics + smartStep
+  // learning (so they get more reliable each run). Not in DEFAULT_EXPLORE until live-proven, but any user
+  // can target them by name ("buy X from meesho"). This is the product surface: name a store, Junior shops it.
+  'meesho.com': { home: 'https://www.meesho.com', searchUrl: q => `https://www.meesho.com/search?q=${encodeURIComponent(q)}` },
+  'ajio.com': { home: 'https://www.ajio.com', searchUrl: q => `https://www.ajio.com/search/?text=${encodeURIComponent(q)}` },
+  'nykaa.com': { home: 'https://www.nykaa.com', searchUrl: q => `https://www.nykaa.com/search/result/?q=${encodeURIComponent(q)}` },
+  'snapdeal.com': { home: 'https://www.snapdeal.com', searchUrl: q => `https://www.snapdeal.com/search?keyword=${encodeURIComponent(q)}` },
+  'tatacliq.com': { home: 'https://www.tatacliq.com', searchUrl: q => `https://www.tatacliq.com/search/?searchCategory=all&text=${encodeURIComponent(q)}` },
+  'croma.com': { home: 'https://www.croma.com', searchUrl: q => `https://www.croma.com/search/?q=${encodeURIComponent(q)}` },
+  'reliancedigital.in': { home: 'https://www.reliancedigital.in', searchUrl: q => `https://www.reliancedigital.in/search?q=${encodeURIComponent(q)}` },
+  // eBay = ebay.com (eBay EXITED India — ebay.in is just an export-seller portal, which is why it served
+  // error/odd pages). Bot-blocks a COLD direct search URL sometimes → homeFirst gets cookies first. Its
+  // NEW layout is .su-item-card (old .s-item is dead) — found by a live probe.
+  'ebay.com': { home: 'https://www.ebay.com', homeFirst: true, searchUrl: (q, c = {}) => `https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(q)}${c.priceMax != null ? `&_udhi=${c.priceMax}` : ''}${c.priceMin != null ? `&_udlo=${c.priceMin}` : ''}`, resultSel: '.su-item-card, li.s-item', addToCart: ['#atcRedesignId', 'a:has-text("Add to cart")', '#binBtn_btn'] },
+  'aliexpress.com': { home: 'https://www.aliexpress.com', searchUrl: q => `https://www.aliexpress.com/wholesale?SearchText=${encodeURIComponent(q)}` },
+  'amazon.com': { home: 'https://www.amazon.com', searchUrl: (q, c = {}) => `https://www.amazon.com/s?k=${encodeURIComponent(q)}${!c.fastDelivery ? '&s=price-asc-rank' : ''}${c.priceMax != null ? `&high-price=${c.priceMax}` : ''}${c.priceMin != null ? `&low-price=${c.priceMin}` : ''}`, resultSel: '[data-component-type="s-search-result"]', addToCart: ['#add-to-cart-button', 'input[name="submit.add-to-cart"]'] },
+  'myntra.com': { home: 'https://www.myntra.com', homeFirst: true, searchUrl: q => `https://www.myntra.com/${encodeURIComponent(q.replace(/\s+/g, '-'))}?rawQuery=${encodeURIComponent(q)}`, resultSel: 'li.product-base' },
+  // croma/reliancedigital gate results behind a PINCODE prompt — needs a set-location step (TODO); the
+  // generic search-box path may still work headful. aliexpress is slow/heavy (long timeouts).
 }
 
 // Structure-agnostic knowledge used for unknown platforms (and as extra fallbacks everywhere).
@@ -53,7 +72,13 @@ export function domainOf(url) { try { return new URL(url).hostname.replace(/^www
 
 // Resolve which platform a request targets. "buy X from flipkart" → flipkart; a bare domain → that domain;
 // otherwise the default (amazon.in for India). Returns { domain, cfg|null (null = use GENERIC), home }.
-const ALIASES = { amazon: 'amazon.in', flipkart: 'flipkart.com', myntra: 'myntra.com', ajio: 'ajio.com', ebay: 'ebay.in', meesho: 'meesho.com', nykaa: 'nykaa.com', 'amazon.com': 'amazon.com', aliexpress: 'aliexpress.com' }
+const ALIASES = {
+  amazon: 'amazon.in', 'amazon.in': 'amazon.in', 'amazon.com': 'amazon.com',
+  flipkart: 'flipkart.com', myntra: 'myntra.com', ajio: 'ajio.com', meesho: 'meesho.com',
+  nykaa: 'nykaa.com', snapdeal: 'snapdeal.com', tatacliq: 'tatacliq.com', 'tata cliq': 'tatacliq.com',
+  croma: 'croma.com', reliancedigital: 'reliancedigital.in', 'reliance digital': 'reliancedigital.in',
+  ebay: 'ebay.com', 'ebay.com': 'ebay.com', 'ebay.in': 'ebay.com', aliexpress: 'aliexpress.com', ali: 'aliexpress.com',
+}
 export function resolvePlatform(goal, defaultDomain = 'amazon.in') {
   const g = String(goal || '').toLowerCase()
   let domain = null

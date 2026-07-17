@@ -39,3 +39,4 @@ scripts/whisper_finetune/.venv/
 # daemon config carries a signed API token — never commit
 scripts/junior-daemon.json
 scripts/com.junior.daemon.plist
+vendor/

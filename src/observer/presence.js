@@ -31,8 +31,12 @@ export function activeDevice({ phoneForeground = false, preferDevice = 'phone' }
   // 1) Real reported presence (the reliable path once the daemon/Swift report).
   const phone = activePhone()
   if (phone) {
+    // ON A CALL (phone.busy: a real phone/FaceTime call, or a focused busy app) → NEVER speak on the
+    // phone. If he's at his Mac, speak THERE instead so he still hears Junior without it talking into
+    // his call; otherwise just push a silent notification. This is the cross-device call coordination.
+    if (phone.busy) return macActive ? 'mac' : 'phone-push'
     if (macActive && preferDevice === 'mac') return 'mac'
-    return phone.busy ? 'phone-push' : 'phone-live'   // free → speak; in a call/video → just push
+    return 'phone-live'   // free → speak in-app on the phone
   }
 
   // 2) Fallback heuristic (no fresh presence reports yet).

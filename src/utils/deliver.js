@@ -50,7 +50,7 @@ async function notifyApp(text, topic, title) {
   } catch {}  // dashboard may not be running — silent
 }
 
-export async function deliver(text, { topic = 'general', title = 'Junior', transactional = false } = {}) {
+export async function deliver(text, { topic = 'general', title = 'Junior', transactional = false, blocks = null } = {}) {
   const clean = text.replace(/[*_`#~]/g, '').trim()
   if (!clean) return 'empty'
 
@@ -145,7 +145,8 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
   // Record to the app chat feed → shows in the feed AND syncChatContext() injects it into the
   // conversation as a "[Junior said proactively]" turn, so follow-ups have context. Previously only
   // proactiveEngine wrote this; the reasoner's messages (via deliver) were invisible to feed+convo.
-  try { const { appendMessage } = await import('../dashboard/chatStore.js'); appendMessage('proactive', clean, { topic }) } catch {}
+  const blk = blocks ? (Array.isArray(blocks) ? blocks : [blocks]) : null   // accept a single block or an array
+  try { const { appendMessage } = await import('../dashboard/chatStore.js'); appendMessage('proactive', clean, blk?.length ? { topic, blocks: blk } : { topic }) } catch {}
 
   // Continuous memory: if this proactive nudge OFFERED to do something ("want me to pull that
   // together?"), record it as an open loop so a later "yes do that" binds to a real action instead
@@ -190,8 +191,15 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
     target = activeDevice({ phoneForeground, preferDevice: pref })
   } catch {}
 
-  // Phone app OPEN → live in-app message is the notification; nothing else needed.
-  if (target === 'phone-live' && sendToPhone) { sendToPhone('speak', { text }); return 'app+phone' }
+  // Phone app OPEN → the live in-app message IS the notification. BUT sendToPhone now returns false when
+  // every SSE client was a zombie (socket died, presence still said "live") — the recurring "didn't get
+  // the notification" bug. So we only short-circuit when the live send TRULY landed AND the message isn't
+  // transactional; otherwise we fall through to the unconditional lock-screen push so nothing is dropped.
+  if (target === 'phone-live' && sendToPhone) {
+    const liveOk = sendToPhone('speak', { text })
+    if (liveOk && !transactional) return 'app+phone'
+    // dead socket, or an important message → keep going and ALSO push to the lock screen below
+  }
 
   // ALWAYS push to the phone's lock screen. The old code sent EITHER a Mac speak OR a phone push
   // by "which device is he on" — but the phone can't self-report presence (daemon undeployed), so
@@ -202,7 +210,10 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
   let pushed = false
   try {
     const { sendApnsPush, isApnsConfigured } = await import('../tools/apnsPush.js')
-    if (isApnsConfigured()) { const r = await sendApnsPush({ title, body: clean }); pushed = !!r.ok }
+    // `wake` asks the phone to SPEAK this in the background (brief per-message wake, no 24/7 session).
+    // Only for genuine spoken content — not silent/system pushes — so power stays low. The phone still
+    // shows+sounds the notification either way; wake just lets it read the words aloud when TTS is on.
+    if (isApnsConfigured()) { const r = await sendApnsPush({ title, body: clean, wake: true }); pushed = !!r.ok }
   } catch {}
 
   if (target === 'mac') {

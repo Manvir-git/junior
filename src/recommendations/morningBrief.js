@@ -53,6 +53,20 @@ async function commitmentLines() {
   let open = []
   try { open = getOpenCommitments(14) } catch { return { mine, theirs } }
 
+  // The tracker holds near-duplicate records of the same commitment, re-extracted across days
+  // with DIFFERENT wording ("Provide the Apple ID password" / "Give Apple ID pass"). Key on
+  // person + sorted content-word stems so phrasing variants collapse to one line.
+  const STOP = new Set(['provide', 'give', 'send', 'share', 'the', 'a', 'an', 'to', 'for', 'my', 'his', 'her', 'their', 'your', 'me', 'him'])
+  const gist = what => String(what).toLowerCase().replace(/[^a-z0-9]+/g, ' ').split(' ')
+    .filter(w => w.length >= 2 && !STOP.has(w)).map(w => w.slice(0, 4)).sort().slice(0, 4).join(' ')
+  const seen = new Set()
+  open = open.filter(c => {
+    const k = `${c.direction}|${String(c.person).toLowerCase()}|${gist(c.what)}`
+    if (seen.has(k)) return false
+    seen.add(k)
+    return true
+  })
+
   for (const c of open) {
     const status   = dueStatus(c.dueDate ?? null, c.dueTime ?? null)
     const agoInfo  = since(c.ts)
@@ -225,6 +239,77 @@ function checkInNeeded() {
 
 // ── Build ─────────────────────────────────────────────────────────────────────
 
+// ── New-data sections (2026-07-17) — the brief upgraded from "calendar + chat summaries" to a
+// real butler briefing: watch-measured sleep, money events with due dates, actually-captured
+// notifications, and where he left off watching. Every helper is silent when it has nothing.
+
+function sleepLine() {
+  try {
+    const hist = JSON.parse(fs.readFileSync(path.join(JUNIOR_DIR, 'health_history.json'), 'utf8'))
+    const nights = Object.values(hist).filter(d => d?.sleepEnd)
+      .sort((a, b) => new Date(b.sleepEnd) - new Date(a.sleepEnd))
+    const n = nights[0]
+    if (!n) return null
+    if (Date.now() - new Date(n.sleepEnd).getTime() > 20 * 3600000) return null   // stale night
+    const clock = ts => new Date(ts).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit', hour12: true })
+    const hrs = Math.round((n.sleepMinutes ?? 0) / 6) / 10
+    return `Slept ${n.sleepStart ? clock(n.sleepStart) : '?'} → ${clock(n.sleepEnd)} (${hrs}h, from the watch)`
+  } catch { return null }
+}
+
+function moneyLines() {
+  const out = []
+  try {
+    const cutoff = Date.now() - 24 * 3600000
+    const rows = fs.readFileSync(path.join(JUNIOR_DIR, 'money_log.jsonl'), 'utf8')
+      .trim().split('\n').map(l => { try { return JSON.parse(l) } catch { return null } })
+      .filter(e => e && new Date(e.ts).getTime() > cutoff)
+    for (const e of rows.slice(-3)) {
+      out.push(`₹${e.amount} ${e.direction === 'in' ? 'came in' : 'went out'} — ${String(e.text).replace(/\n/g, ' ').slice(0, 70)}`)
+    }
+  } catch {}
+  // Upcoming auto-debits (e-mandate notices) from captured notifications, last 3 days
+  try {
+    const cutoff = Date.now() - 3 * 86400000
+    const rows = fs.readFileSync(path.join(JUNIOR_DIR, 'notifications.jsonl'), 'utf8')
+      .trim().split('\n').map(l => { try { return JSON.parse(l) } catch { return null } })
+      .filter(e => e && new Date(e.ts).getTime() > cutoff)
+    for (const e of rows) {
+      const m = `${e.title ?? ''} ${e.body ?? ''}`.match(/(?:E-Mandate|mandate|auto[- ]?debit).*?Rs\.?\s?([\d,.]+).*?(?:on|dated)\s+(\d{2}\/\d{2}\/\d{2,4})/is)
+      if (m) out.push(`Auto-debit coming: ₹${m[1]} on ${m[2]}${/apple/i.test(e.body) ? ' (Apple subscription)' : ''}`)
+    }
+  } catch {}
+  return [...new Set(out)].slice(0, 3)
+}
+
+function overnightNotifLine() {
+  try {
+    const cutoff = Date.now() - 10 * 3600000
+    const rows = fs.readFileSync(path.join(JUNIOR_DIR, 'notifications.jsonl'), 'utf8')
+      .trim().split('\n').map(l => { try { return JSON.parse(l) } catch { return null } })
+      .filter(e => e && new Date(e.ts).getTime() > cutoff)
+      .filter(e => !/xcode|dt\.Xcode/i.test(e.app ?? ''))   // build noise isn't news
+    if (!rows.length) return null
+    const byApp = {}
+    for (const e of rows) {
+      const app = (e.app ?? 'unknown').split('.').pop()
+      byApp[app] = (byApp[app] ?? 0) + 1
+    }
+    const bits = Object.entries(byApp).sort((a, b) => b[1] - a[1]).slice(0, 4)
+      .map(([a, n]) => `${a} ×${n}`)
+    return `${rows.length} notification${rows.length > 1 ? 's' : ''} while you slept: ${bits.join(', ')}`
+  } catch { return null }
+}
+
+function watchNextLine() {
+  try {
+    const jm = JSON.parse(fs.readFileSync(path.join(JUNIOR_DIR, 'junior_memory.json'), 'utf8'))
+    const cur = jm?.preferences?.watching?.currentlyWatching
+    if (!cur?.length) return null
+    return `Currently watching: ${cur.slice(0, 2).join(' and ')} — next episode's there when you take a break`
+  } catch { return null }
+}
+
 export async function buildBrief(opts = {}) {
   const late = opts.late ?? false
 
@@ -250,6 +335,18 @@ export async function buildBrief(opts = {}) {
   if (calendar.length > 0) {
     sections.push({ header: 'Today', items: calendar })
   }
+
+  // New-data sections — sleep from the watch, money with due dates, captured notifications,
+  // and continue-watching. Each is one line and silent when it has nothing to say.
+  const _sleep = sleepLine()
+  if (_sleep) sections.push({ header: 'Sleep', items: [_sleep] })
+  const _money = moneyLines()
+  if (_money.length) sections.push({ header: 'Money', items: _money })
+  const _notifs = overnightNotifLine()
+  if (_notifs) sections.push({ header: 'While you slept', items: [_notifs] })
+  const _watch = watchNextLine()
+  if (_watch) sections.push({ header: 'Downtime', items: [_watch] })
+
   if (overnight.length > 0) {
     const names = overnight.map(m => m.who.split('@')[0]).join(', ')
     const actionable = overnight.filter(m => m.actionNeeded).length

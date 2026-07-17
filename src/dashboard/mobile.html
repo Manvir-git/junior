@@ -391,6 +391,58 @@ function renderRich(el, content) {
   }
 }
 
+// Render interactive blocks natively (trusted page context, so buttons/forms can actually submit —
+// unlike the sandboxed ```html cards). choice→buttons, dropdown→select, form→inputs+submit.
+function renderBlocks(el, blocks) {
+  const wrap = document.createElement('div'); wrap.style.cssText = 'margin-top:8px;display:flex;flex-direction:column;gap:8px'
+  const BTN = 'padding:9px 14px;border-radius:12px;border:1px solid var(--border,#334155);background:#1e293b;color:#e5e7eb;font-size:14px;cursor:pointer;text-align:left'
+  const done = (grp) => { grp.querySelectorAll('button,input,select').forEach(x => x.disabled = true); grp.style.opacity = '.6' }
+  for (const b of blocks) {
+    if (b.type === 'choice') {
+      const row = document.createElement('div'); row.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px'
+      for (const o of (b.options || [])) {
+        const btn = document.createElement('button'); btn.style.cssText = BTN; btn.textContent = o.label
+        btn.onclick = () => { done(row); sendMessage(String(o.value ?? o.label)) }
+        row.appendChild(btn)
+      }
+      wrap.appendChild(row)
+    } else if (b.type === 'dropdown') {
+      const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:6px;align-items:center'
+      const sel = document.createElement('select'); sel.style.cssText = 'flex:1;padding:9px;border-radius:10px;background:#1e293b;color:#e5e7eb;border:1px solid var(--border,#334155)'
+      for (const o of (b.options || [])) { const op = document.createElement('option'); op.value = o.value ?? o.label; op.textContent = o.label; sel.appendChild(op) }
+      const go = document.createElement('button'); go.style.cssText = BTN; go.textContent = b.submit || 'OK'
+      go.onclick = () => { done(row); sendMessage(String(sel.value)) }
+      row.appendChild(sel); row.appendChild(go); wrap.appendChild(row)
+    } else if (b.type === 'form') {
+      const grp = document.createElement('div'); grp.style.cssText = 'display:flex;flex-direction:column;gap:6px;border:1px solid var(--border,#334155);border-radius:12px;padding:10px;background:#0f1729'
+      if (b.title) { const t = document.createElement('div'); t.style.cssText = 'font-weight:600;font-size:13px'; t.textContent = b.title; grp.appendChild(t) }
+      const inputs = {}
+      for (const f of (b.fields || [])) {
+        const lab = document.createElement('label'); lab.style.cssText = 'font-size:12px;color:var(--muted,#94a3b8)'; lab.textContent = f.label || f.name
+        let inp
+        if (f.type === 'select') { inp = document.createElement('select'); for (const o of (f.options || [])) { const op = document.createElement('option'); op.value = o.value ?? o; op.textContent = o.label ?? o; inp.appendChild(op) } }
+        else { inp = document.createElement('input'); inp.type = f.type || 'text'; if (f.placeholder) inp.placeholder = f.placeholder; if (f.inputmode) inp.inputMode = f.inputmode; if (f.maxlength) inp.maxLength = f.maxlength }
+        inp.style.cssText = 'padding:9px;border-radius:10px;background:#1e293b;color:#e5e7eb;border:1px solid var(--border,#334155);font-size:14px'
+        inputs[f.name] = inp; grp.appendChild(lab); grp.appendChild(inp)
+      }
+      const btnRow = document.createElement('div'); btnRow.style.cssText = 'display:flex;gap:6px;margin-top:2px'
+      const submit = document.createElement('button'); submit.style.cssText = BTN + ';flex:1;text-align:center;background:#2563eb;border-color:#2563eb'; submit.textContent = b.submit || 'Send'
+      submit.onclick = async () => {
+        const vals = Object.fromEntries(Object.entries(inputs).map(([k, i]) => [k, i.value]))
+        done(grp)
+        if (b.submitTo === 'approval') { await postApproval(b.id, 'approve', vals.value); addBubble({ role: 'user', content: '🔐 approved in app', ts: new Date().toISOString() }); scrollBottom(true) }
+        else { const text = b.format ? b.format.replace(/\{(\w+)\}/g, (_, k) => vals[k] || '') : Object.values(vals).filter(Boolean).join(', '); sendMessage(text) }
+      }
+      btnRow.appendChild(submit)
+      if (b.deny) { const deny = document.createElement('button'); deny.style.cssText = BTN + ';text-align:center'; deny.textContent = b.deny; deny.onclick = async () => { done(grp); await postApproval(b.id, 'deny'); } ; btnRow.appendChild(deny) }
+      grp.appendChild(btnRow); wrap.appendChild(grp)
+    }
+  }
+  el.appendChild(wrap)
+}
+// Post an approval decision (+ optional CVV value) straight to the approval endpoint — never into chat text.
+async function postApproval(id, decision, value = null) { try { await api('/screen/approve', 'POST', { id, decision, value }) } catch (e) {} }
+
 function addBubble(msg, prepend = false) {
   const { role, content, ts } = msg
   if (!content) return null
@@ -402,6 +454,8 @@ function addBubble(msg, prepend = false) {
   const bubble = document.createElement('div')
   bubble.className = 'bubble'
   try { renderRich(bubble, content) } catch { bubble.innerHTML = escHtml(content) }
+  // Interactive blocks (tap-buttons / forms / dropdowns) — Junior's "reply without typing a format".
+  if (Array.isArray(msg.blocks) && msg.blocks.length) { try { renderBlocks(bubble, msg.blocks) } catch (e) {} }
 
   const time = document.createElement('div')
   time.className = 'msg-time'

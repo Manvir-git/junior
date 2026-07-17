@@ -12,6 +12,11 @@ const client = new Client({
   puppeteer: {
     headless: true,
     args: ['--no-sandbox', '--disable-setuid-sandbox'],
+    // Puppeteer's default protocolTimeout is 180s. This Mac runs Ollama + ~10 pm2
+    // services, so the initial Page.navigate to web.whatsapp.com can exceed that under
+    // load → "ProtocolError: Page.navigate timed out", which crashed init and restart-
+    // looped (the exact 6× the behavior monitor caught). Give CDP commands more room.
+    protocolTimeout: 300000,
   },
 })
 
@@ -243,6 +248,57 @@ export async function getWhatsappChatsDebug(n = 15) {
       }),
   }
 }
+
+// ── STYLE HARVEST ─────────────────────────────────────────────────────────────
+// Mine HIS sent WhatsApp messages into the style fingerprint ([[dm-style]]). WhatsApp is where he texts his
+// Punjabi friends, so it's FAR richer in Hinglish/Punjabi words + spellings + structure than his English-
+// heavy iMessage — exactly the variety the fingerprint was missing (Manvir: "use insta+whatsapp too, more
+// data = more variety of words"). PRIVACY: only aggregate word-counts are stored (learnFromTexts), never
+// any message text. Bounded (top 1:1 chats, capped per chat); groups skipped (multi-author noise).
+export async function harvestWhatsAppSent({ maxChats = 40, perChat = 400 } = {}) {
+  // getChats() throws (minified "r") when the WWeb Store isn't healthy (a known wweb.js/WhatsApp-Web
+  // internals mismatch — see the module's revive logic). Try a couple of times, then give up quietly; the
+  // harvest is a nice-to-have and must NEVER add load to a flaky session.
+  let chats = null
+  for (let a = 0; a < 3 && !chats; a++) {
+    try { const c = await client.getChats(); if (c && c.length) chats = c } catch {}
+    if (!chats) await new Promise(r => setTimeout(r, 4000))
+  }
+  if (!chats) return { ok: false, error: 'getChats unavailable (wweb store not healthy)' }
+  let learnFromTexts
+  try { ({ learnFromTexts } = await import('../tools/screen/dmStyle.js')) } catch (e) { return { ok: false, error: 'dmStyle: ' + e.message } }
+  const picked = chats
+    .filter(c => !c.isGroup && c.lastMessage)
+    .sort((a, b) => (b.lastMessage.timestamp || 0) - (a.lastMessage.timestamp || 0))
+    .slice(0, maxChats)
+  let total = 0, done = 0
+  for (const chat of picked) {
+    let msgs = []
+    try { msgs = await chat.fetchMessages({ limit: perChat }) } catch { continue }
+    const mine = msgs.filter(m => m.fromMe).map(m => msgText(m)).filter(t => t && !/https?:\/\//.test(t))
+    if (mine.length) { learnFromTexts(mine, String(chat.name || chat.id?._serialized || '').toLowerCase().slice(0, 48)); total += mine.length; done++ }
+  }
+  return { ok: true, source: 'whatsapp', messages: total, chats: done }
+}
+
+// On connect, enrich the fingerprint from WhatsApp once a day (timestamp-guarded), a few seconds after
+// ready so it never slows startup or OTP reads.
+onReady(async () => {
+  try {
+    const stamp = path.join(process.env.HOME || '.', '.junior', 'wa_style_harvest.json')
+    let last = 0
+    try { last = JSON.parse(fs.readFileSync(stamp, 'utf8')).ts || 0 } catch {}
+    if (Date.now() - last < 20 * 60 * 60 * 1000) return
+    setTimeout(async () => {
+      try {
+        const r = await harvestWhatsAppSent()
+        console.log('[whatsapp] style harvest:', JSON.stringify(r))
+      } catch (e) { console.error('[whatsapp] style harvest error:', e.message) }
+      // ALWAYS stamp (success or fail) → at most one attempt per 20h, so a broken Store is never hammered.
+      try { fs.mkdirSync(path.join(process.env.HOME || '.', '.junior'), { recursive: true }); fs.writeFileSync(stamp, JSON.stringify({ ts: Date.now() })) } catch {}
+    }, 25000)
+  } catch {}
+})
 
 // ── Initialize ────────────────────────────────────────────────────────────────
 // Clear stale Chrome singleton locks before launching. If a previous browser was killed without a

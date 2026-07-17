@@ -558,6 +558,20 @@ export const tools = [
   {
     type: 'function',
     function: {
+      name: 'callContact',
+      description: 'Place a real phone call through the Mac (FaceTime iPhone relay). Resolves "my brother"/"mum"/any contact name via the family model + Contacts. Use ONLY when the user explicitly asks to call someone — never proactively.',
+      parameters: {
+        type: 'object',
+        properties: {
+          who: { type: 'string', description: 'Who to call — a relation ("my brother", "mum") or a contact name ("Harmander")' },
+        },
+        required: ['who'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'setAudioOutput',
       description: 'Switch audio output device — e.g. from Mac speakers to JBL headphones or AirPods. Use when user says "play on JBL", "switch to headphones", "use AirPods".',
       parameters: {

@@ -53,10 +53,19 @@ export function gateVoiceInput(rawText, { mode = 'auto', conversationOpen = fals
 
   // 2.5) CONVERSATION FOLLOW-UP — Junior just spoke and is awaiting a reply. A natural reply
   //      ("but I feel fine, I slept earlier…") isn't a "command", so without this it was dropped
-  //      as ambient and Junior went silent mid-convo. During the window, accept replies — we still
-  //      dropped Junior's own echo above, and still reject obvious broadcast/narration below.
+  //      as ambient and Junior went silent mid-convo. But the window must not swallow the user
+  //      TALKING TO SOMEONE ELSE in the room (Manvir: "I may be talking in the background — it
+  //      takes unintended commands"). An answer to Junior's question is SHORT ("the second one",
+  //      "haan kar de") or starts like a command/question; multi-sentence room conversation is
+  //      neither — reject it and let the window expire.
   if (conversationOpen && !AMBIENT_RE.test(text)) {
-    return { accept: true, transcript: text, reason: 'conversation follow-up' }
+    const w = text.split(/\s+/).filter(Boolean)
+    const readsLikeReply = w.length <= 12 || COMMAND_START_RE.test(text)
+    const multiSentence = (text.match(/[.!?]\s+\p{L}/gu) || []).length >= 2
+    if (readsLikeReply && !multiSentence) {
+      return { accept: true, transcript: text, reason: 'conversation follow-up' }
+    }
+    return { accept: false, transcript: '', reason: 'window open but reads like background talk' }
   }
 
   // 3) Always-on with no wake word → reject. This is the hard gate that stops ambient audio.

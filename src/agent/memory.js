@@ -195,7 +195,13 @@ async function extractAndSaveMemory(userMessage, assistantResponse = '') {
       console.log('[memory] skipped — command detected')
       return []
     }
-    const isQuestion = /^(what|who|when|where|why|how|is there|are there|is it|can you|do you|does|did|will|would|should|could|tell me|can i|am i)\b/.test(msgLower) || msgLower.endsWith('?')
+    // Question gate — English + romanized Hindi/Punjabi question words (kya/kaun/kab/kahan/kyun/kaise/
+    // kitna) so non-English questions are skipped too, not sent to a wasted extraction.
+    const isQuestion = /^(what|who|when|where|why|how|is there|are there|is it|can you|do you|does|did|will|would|should|could|tell me|can i|am i)\b/.test(msgLower)
+      || msgLower.endsWith('?')
+      || /\b(kya|kaun|kaunsa|kab|kahan|kahaan|kyun|kyu|kaise|kaisa|kaisi|kitna|kitne|kinne)\b/.test(msgLower)
+      || /क्या|कब|कहा|कौन|क्यो|कैस|कितन/.test(userMessage)   // क्या/कब/कहा/कौन/क्यो/कैस/कितन
+      || /ਕੀ|ਕਿੱਥ|ਕੌਣ|ਕਿਉ|ਕਿਵ|ਕਿੰ/.test(userMessage)   // ਕੀ/ਕਿੱਥ/ਕੌਣ/ਕਿਉ/ਕਿਵ/ਕਿੰ
     if (isQuestion) {
       console.log('[memory] skipped — question detected')
       return []
@@ -204,9 +210,19 @@ async function extractAndSaveMemory(userMessage, assistantResponse = '') {
     // fact-shaped. Greetings/chit-chat ("hey", "thanks", "nice") passed the command/question gates
     // and burned an ollama round-trip on EVERY message just to return [] (1-2s of the latency on
     // trivial turns). Facts are statements about someone/something enduring — detectable by pattern.
-    const hasFactSignal = msgLower.length >= 12 && (
+    // MULTILINGUAL (was English-only → Punjabi/Hindi facts were NEVER saved, Manvir's #1 "knows me" gap):
+    // add romanized Hindi/Punjabi fact markers + Devanagari/Gurmukhi presence (a statement in either
+    // script that got past the command/question gates is almost always a fact worth checking).
+    const hasFactSignal = msgLower.length >= 8 && (
       /\b(my|our|i'?m|i am|i work|i live|i moved|i have|i got|i like|i love|i hate|i prefer|i usually|i always|i never|remember|call me|note that)\b/.test(msgLower)
       || /\b(lives? in|works? (at|for)|moved to|birthday|anniversary|married|engaged|studies|studied|graduat|is my|are my|favou?rite)\b/.test(msgLower)
+      // romanized Hindi/Punjabi: mera/meri/mere/mujhe/mainu/main (my/I) + pasand/rehta/rehnda/kaam/kamm/
+      // padhda/naam/yaad rakh/hamesha (like/live/work/study/name/remember/always)
+      || /\b(mera|meri|mere|hamara|hamari|mujhe|mainu|mainoo|main|mai)\b/.test(msgLower)
+      || /\b(pasand|pasandeeda|pyaar|nafrat|rehta|rehti|rehnda|rehndi|kaam karta|kamm karda|padhta|padhda|padhdi|naam|yaad rakh|hamesha|kabhi nahi|kade nahi)\b/.test(msgLower)
+      // Devanagari (Hindi) / Gurmukhi (Punjabi) script present → treat as a candidate statement
+      || /[ऀ-ॿ]/.test(userMessage)
+      || /[਀-੿]/.test(userMessage)
     )
     if (!hasFactSignal) {
       console.log('[memory] skipped — no fact signal')

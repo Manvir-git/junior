@@ -4,7 +4,11 @@ import { homedir } from 'os'
 import { EventEmitter } from 'events'
 
 const CHAT_FILE   = path.join(homedir(), '.junior', 'mobile_chat.jsonl')
-const NOTIFY_FILE = path.join(homedir(), '.junior', 'notifications.jsonl')
+// Junior's OWN outbound messages — junior_messages.jsonl. For months these were appended to
+// notifications.jsonl, the file that belongs to the PHONE/MAC notification CAPTURE: 616 of
+// Junior's messages masqueraded as "captured notifications" while zero real ones landed
+// (decode bug), poisoning any who-notified-me analysis. Never share those files again.
+const NOTIFY_FILE = path.join(homedir(), '.junior', 'junior_messages.jsonl')
 
 // In-process bus — server endpoints subscribe; writes broadcast to all SSE clients
 export const chatBus = new EventEmitter()

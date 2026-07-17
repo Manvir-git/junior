@@ -235,6 +235,37 @@ export function chromeStorageStateFor(domain) {
   return { storageState: { cookies, origins: [] }, profileDir: found.profileDir, hasSession }
 }
 
+// Inject the user's OWN logged-in Chrome cookies for a URL's domain into a Playwright context, so
+// Junior's browser is ALREADY SIGNED IN as them — no login form, no OTP, and the real session cookies
+// help walk past anti-bot (Cloudflare/DataDome fingerprint a fresh guest browser, not a logged-in one).
+// This is the general fix for the real-store wall. Per-USER by construction (it reads THEIR Chrome), so
+// it works for anyone who installs Junior and grants access once. No-ops (returns null) if access wasn't
+// granted or no session exists for the domain — the flow then just falls back to normal login. Local-only;
+// never logs a cookie value. `ctx` is a Playwright BrowserContext created BEFORE navigating to the site.
+export async function injectChromeSession(ctx, url, log = () => {}) {
+  let host = ''
+  try { host = new URL(url).hostname.replace(/^www\./, '') } catch { return null }
+  // Try the full host AND the registrable base ("amazon.in" from "www.amazon.in") — cookie host_key match
+  // is a LIKE, so the base catches subdomain cookies too.
+  const parts = host.split('.')
+  const base = parts.length > 2 ? parts.slice(-2).join('.') : host
+  const st = chromeStorageStateFor(host) || (base !== host ? chromeStorageStateFor(base) : null)
+  if (!st || !st.storageState?.cookies?.length) return null
+  const cookies = st.storageState.cookies.filter(c => c.name && c.value != null && c.domain)
+  if (!cookies.length) return null
+  let n = 0
+  try { await ctx.addCookies(cookies); n = cookies.length }
+  catch { for (const c of cookies) { try { await ctx.addCookies([c]); n++ } catch {} } }   // one bad cookie shouldn't drop the rest
+  if (!n) return null
+  log(`reused your Chrome session for ${st.profileDir === 'Default' ? host : host} — ${n} cookies${st.hasSession ? ', signed in ✓' : ''}`)
+  return { injected: n, hasSession: st.hasSession, domain: host, profileDir: st.profileDir }
+}
+
+// Is Chrome-session reuse available (the one-time Keychain grant is cached)? Cheap, no secret surfaced.
+export function chromeSessionReady() {
+  try { return !!execFileSync('security', ['find-generic-password', '-w', '-s', JUNIOR_KEY_ITEM], { encoding: 'utf8', timeout: 3000 }).trim() } catch { return false }
+}
+
 // Structural self-check: proves the pipeline works WITHOUT surfacing any secret — reports only
 // whether a domain's password decrypted to a plausible length. Used by the setup verifier.
 export function chromeSelfTest(domain) {

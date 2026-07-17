@@ -42,9 +42,9 @@ export function getProfile() {
   return p
 }
 
-// Convenience getters (with the historical Manvir default ONLY for name, so his live install's
-// tone is unchanged until he sets a profile; a blank name elsewhere just means "unknown").
-export const ownerName  = () => getProfile().name || process.env.USER_FULL_NAME || 'Manvir'
+// Convenience getters. NO hardcoded person anywhere — Junior is a product; identity comes from
+// ~/.junior/profile.json (setup wizard) or env. Pre-setup, address generically.
+export const ownerName  = () => getProfile().name || process.env.USER_FULL_NAME || 'the user'
 export const ownerEmail = () => getProfile().email
 export const ownerCity  = () => getProfile().city
 

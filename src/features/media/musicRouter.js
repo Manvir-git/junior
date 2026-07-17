@@ -70,6 +70,20 @@ const CATALOG_HANDLERS = {
   musickit: async (term, title, artist, device) => {
     const { sendToPhone, isPhoneConnected } = await import('../../api/server.js')
     const label = `"${term}"`
+    // ALBUM intent must survive the trip — the router used to flatten "new album by parmish
+    // verma" into hits[0] SONG (album-ness lost before the phone ever saw it). Detect it here
+    // and send a structured play_album instead of a resolved track.
+    const albumM = term.match(/\b(?:new|latest|newest)?\s*album\b/i)
+    if (albumM) {
+      const artistGuess = term.replace(/\b(play|the|new|latest|newest|album|albums|by|of|from)\b/gi, ' ')
+        .replace(/\s+/g, ' ').trim()
+      const latest = /\b(new|latest|newest)\b/i.test(term)
+      if (isPhoneConnected()) {
+        sendToPhone('play', { action: 'play_album', query: term, artist: artistGuess, latest })
+        console.log(`[router] catalog:musickit → SSE play_album artist="${artistGuess}" latest=${latest}`)
+        return { played: true, result: `▶ Playing the ${latest ? 'latest ' : ''}album by ${artistGuess}` }
+      }
+    }
     if (isPhoneConnected()) {
       sendToPhone('play', { query: term, resolvedTitle: title ?? undefined, resolvedArtist: artist ?? undefined })
       console.log(`[router] catalog:musickit → SSE play "${term}" → ${device.id}`)
@@ -129,9 +143,21 @@ export async function route(command) {
       const { searchSpotifyTracks } = await import('./spotifyTools.js')
       const hits = await searchSpotifyTracks(term, 3)
       if (hits.length) {
-        title  = hits[0].song
-        artist = hits[0].artist
-        console.log(`[router] catalog resolve (spotify): "${term}" → "${title}" / "${artist}"`)
+        // ARTIST QUERY? ("play parmish verma") — pinning hits[0] made every artist request
+        // start with the SAME song + same tail (Manvir: "always same song same queue").
+        // When the query IS the artist name, resolve the ARTIST only — the phone then builds
+        // a shuffled top-songs queue with a different opener each time.
+        const norm = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+        const isArtistQuery = norm(hits[0].artist) === norm(term)
+          || norm(hits[0].artist).includes(norm(term)) || norm(term).includes(norm(hits[0].artist))
+        if (isArtistQuery) {
+          artist = hits[0].artist
+          console.log(`[router] catalog resolve: "${term}" is ARTIST "${artist}" — no title pin (shuffled artist queue)`)
+        } else {
+          title  = hits[0].song
+          artist = hits[0].artist
+          console.log(`[router] catalog resolve (spotify): "${term}" → "${title}" / "${artist}"`)
+        }
       }
     } catch (e) { console.log(`[router] spotify catalog resolve failed: ${e.message}`) }
   }

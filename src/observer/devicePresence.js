@@ -16,10 +16,13 @@ function save(o) { try { writeFileSync(FILE, JSON.stringify(o)) } catch {} }
 // Apps where Junior should NOT speak even if unlocked — he'd interrupt. (Heuristic; extend freely.)
 const BUSY_APPS = /phone|facetime|whatsapp.*call|zoom|meet|camera|youtube|netflix|prime|game/i
 
-export function reportPresence(deviceId, { locked, foregroundApp = null, lastInteractionMs = Date.now() } = {}) {
+export function reportPresence(deviceId, { locked, foregroundApp = null, lastInteractionMs = Date.now(), onCall = null } = {}) {
   if (!deviceId) return
   const all = load()
-  all[deviceId] = { locked: !!locked, foregroundApp, lastInteractionMs, ts: Date.now() }
+  // onCall is the AUTHORITATIVE call signal from the phone's CallKit observer (a real cellular/FaceTime/
+  // VoIP call, even when a DIFFERENT app is foregrounded). Preserve the last value when a report omits it.
+  const prev = all[deviceId] || {}
+  all[deviceId] = { locked: !!locked, foregroundApp, lastInteractionMs, ts: Date.now(), onCall: onCall != null ? !!onCall : (prev.onCall || false) }
   save(all)
 }
 
@@ -37,7 +40,8 @@ export function activePhone() {
     .sort((a, b) => (b[1].lastInteractionMs || 0) - (a[1].lastInteractionMs || 0))
   if (!phones.length) return null
   const [id, p] = phones[0]
-  return { deviceId: id, busy: BUSY_APPS.test(p.foregroundApp || ''), foregroundApp: p.foregroundApp }
+  // busy = a REAL call (CallKit onCall — authoritative, survives app-switching) OR a heuristic busy app.
+  return { deviceId: id, busy: !!p.onCall || BUSY_APPS.test(p.foregroundApp || ''), onCall: !!p.onCall, foregroundApp: p.foregroundApp }
 }
 
 // Last phone we heard from at all (for a push when no phone is actively in-use).

@@ -1,0 +1,29 @@
+{
+  "host": "wikipedia.org",
+  "name": "e2e",
+  "goalTemplate": "wiki task",
+  "startUrl": "https://www.wikipedia.org",
+  "steps": [
+    {
+      "action": "fill",
+      "role": "AXTextField",
+      "label": "New Tab",
+      "text": "wiki",
+      "secret": false,
+      "url": "chrome://newtab/",
+      "viaSuggestion": false,
+      "submit": true
+    },
+    {
+      "action": "fill",
+      "role": "AXTextField",
+      "label": "Search Wikipedia",
+      "text": "eif",
+      "secret": false,
+      "url": "https://www.wikipedia.org/",
+      "viaSuggestion": false
+    }
+  ],
+  "recordedAt": null,
+  "version": 1
+}

@@ -16,6 +16,13 @@ import { readFileSync } from 'fs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
+// ── Product identity ──────────────────────────────────────────────────────────
+// PRODUCT facts (like a copyright line) — distinct from the per-install OWNER, who is fully
+// configurable via ~/.junior/profile.json. The creator never changes with the install; the
+// owner always does. Junior only ever calls the OWNER "you"; it never tells anyone they are
+// the creator unless the owner IS the creator.
+export const PRODUCT = { name: 'Junior', creator: 'Manvir Singh' }
+
 // ── Root directories ──────────────────────────────────────────────────────────
 
 export const HOME             = homedir()

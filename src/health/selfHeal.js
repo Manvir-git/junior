@@ -45,9 +45,14 @@ export async function runSelfHeal({ notify = deliver, force = false } = {}) {
 
   // 3. Notify the user ONLY about what they must act on — and only once per cooldown.
   const state = loadState(); const now = Date.now()
-  const fresh = (k) => { const t = state[k]; return !t || (now - t) > NAG_COOLDOWN_H * 3600e3 }
+  const fresh = (k, hours = NAG_COOLDOWN_H) => { const t = state[k]; return !t || (now - t) > hours * 3600e3 }
 
-  for (const issue of behavior.filter(i => fresh(`behavior:${i.key}`))) {
+  // warn = FYI, not action. Re-telling the user the SAME known warn every 12h is the alert
+  // fatigue he complained about ("I get the same error every day"). Warns re-notify at most
+  // weekly; criticals keep the tight cooldown because they escalate to an actual fix.
+  const cooldownFor = (issue) => issue.severity === 'critical' ? NAG_COOLDOWN_H : 24 * 7
+
+  for (const issue of behavior.filter(i => fresh(`behavior:${i.key}`, cooldownFor(i)))) {
     state[`behavior:${issue.key}`] = now
     console.log(`[selfheal] behavior issue [${issue.severity}] ${issue.key}: ${issue.summary}`)
     await notify(

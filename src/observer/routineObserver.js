@@ -9,6 +9,7 @@ import fs from 'fs'
 import path from 'path'
 import { homedir } from 'os'
 import { fileURLToPath } from 'url'
+import { toPing } from './mobileEvents.js'
 
 const JUNIOR_DIR     = path.join(homedir(), '.junior')
 const ACTIVITY_FILE  = path.join(JUNIOR_DIR, 'mac_activity.json')
@@ -285,8 +286,8 @@ function loadPings(sinceMs = 0) {
   try {
     return fs.readFileSync(EVENTS_FILE, 'utf8')
       .trim().split('\n').filter(Boolean)
-      .map(l => { try { return JSON.parse(l) } catch { return null } })
-      .filter(e => e?.event === 'ping' && new Date(e.ts).getTime() > sinceMs)
+      .map(l => { try { return toPing(JSON.parse(l)) } catch { return null } })
+      .filter(e => e && new Date(e.ts).getTime() > sinceMs)
   } catch { return [] }
 }
 

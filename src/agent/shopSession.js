@@ -90,6 +90,8 @@ export function appendThread(role, text) {
 export function closeSession() {
   const s = readAll()
   if (s) { s.done = true; s.updatedAt = Date.now(); writeAll(s) }
+  // any session end closes its live task card (best-effort; ok stays whatever endTask set earlier)
+  if (s?.id) import('./liveTask.js').then(m => { const t = m.currentTask(); if (t?.id === s.id && !t.endedAt) m.endTask(s.id, { ok: true }) }).catch(() => {})
   for (const [id, h] of live) { try { h.ctx.close() } catch {}; live.delete(id) }
 }
 

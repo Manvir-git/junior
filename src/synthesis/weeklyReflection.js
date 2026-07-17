@@ -47,6 +47,7 @@ async function ollama(system, user, maxTokens = 250) {
           { role: 'user', content: user },
         ],
         stream: false,
+        think: false,   // capped call: the thinking channel otherwise eats the budget → empty content
         options: { temperature: 0.5, num_predict: maxTokens },
       }),
       signal: AbortSignal.timeout(30000),
