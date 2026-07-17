@@ -735,7 +735,16 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
           mediaRoute.arguments.resolvedTitle  = rr.pick.song
           mediaRoute.arguments.resolvedArtist = rr.pick.artist
           mediaRoute.arguments.query          = `${rr.pick.song} ${rr.pick.artist}`
-        } else if (rr?.ambiguous?.length >= 2) {
+        } else if (rr?.ambiguous?.length >= 2
+                   && !(() => {
+                     // Query that IS just the artist ("play parmish verma") — not a garbled song.
+                     // Asking "which of these 3 songs?" here was wrong; artist mode (Apple
+                     // station, shuffled) is the answer. Only ask when a song was actually named.
+                     const norm = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+                     const q = norm(mediaRoute.arguments.query)
+                     const artists = [...new Set(rr.ambiguous.map(h => norm(h.artist)))]
+                     return artists.length === 1 && (artists[0] === q || artists[0].includes(q) || q.includes(artists[0]))
+                   })()) {
           console.log(`[agent] artist-anchored AMBIGUOUS: "${mediaRoute.arguments.query}" → ${rr.ambiguous.map(h => h.song).join(' | ')}`)
           if (rich) rich.blocks.push({
             type: 'cards',
@@ -1715,6 +1724,19 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
         messages.push({ role: 'system', content: statsBlock })
         console.log(`[agent] live-stats block attached (${statsBlock.length} chars)`)
       }
+      // SEMANTIC RECALL — meaning-based fetch over everything Junior has ever been told
+      // ("even 1000 questions later, fetch my birthday"). Keyword categories can't connect
+      // "when do I turn 30" to "born 16 January 2004"; embeddings can.
+      try {
+        const { recall } = await import('../memory/semanticMemory.js')
+        const hits = await recall(effectiveMessage, { k: 3, minSim: 0.58 })
+        if (hits.length) {
+          messages.push({ role: 'system', content:
+            `## Recalled (semantic memory — things he told Junior before)\n` +
+            hits.map(h => `- ${h.text} (${h.ts.slice(0, 10)})`).join('\n') })
+          console.log(`[agent] semantic recall: ${hits.length} hit(s), top sim ${hits[0].sim.toFixed(2)}`)
+        }
+      } catch (e) { console.warn('[agent] semantic recall failed:', e.message) }
     }
   } catch (e) { console.warn('[agent] liveStats failed:', e.message) }
 
@@ -3006,7 +3028,15 @@ async function agentLoop(userMessage, userId, opts = {}) {
             const r = await startConversation({ person, goal, windowId: wid || null, mask: cspec.mask ?? null, onLog: s => console.log('[dm]', s) })
             const { deliver } = await import('../utils/deliver.js')
             await deliver(r.message || (r.ok ? `Done chatting with ${person}.` : `Couldn't chat with ${person}.`), { topic: 'dm', title: '💬 Junior' }).catch(() => {})
-          } catch (e) { console.log('[dm] convo error', e?.message) }
+          } catch (e) {
+            console.log('[dm] convo error', e?.message)
+            // AUDIT #14: the user was told "on it — chatting with X" and a crash meant they
+            // waited forever for a conversation that never happened. Failures must be delivered.
+            try {
+              const { deliver } = await import('../utils/deliver.js')
+              await deliver(`Couldn't run the chat with ${person} — ${String(e?.message).slice(0, 70)}.`, { topic: 'dm', title: '💬 Junior' })
+            } catch {}
+          }
         })()
         setFocus(wc, `chat with ${person}`); saveWC(wc)
         const { getMask } = await import('../tools/screen/igDmLoop.js')

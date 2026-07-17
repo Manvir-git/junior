@@ -365,6 +365,12 @@ export async function classifyIntent(message) {
   if ((selfRef || mentionsKnownPerson) && questiony && !actionVerb) {
     return { intent: 'memory', tier: 'T1', latencyMs: 0 }
   }
+  // First-person FACT statements ("I was born on 16 January 2004", "my birthday is…") are the
+  // user GIVING Junior knowledge — route to memory so it SAVES, not just chats (his birthday
+  // was dropped silently; even passed through, chat-tier would have answered without storing).
+  if (/\b(i was born|i am \d|my birthday|my name is|call me|i live (in|at)|i work (at|in|for)|i study|remember (that|this)|yaad rakh)\b/i.test(_m) && !actionVerb) {
+    return { intent: 'memory', tier: 'T1', latencyMs: 0 }
+  }
 
   const r1 = t1(message)
   if (r1) return r1

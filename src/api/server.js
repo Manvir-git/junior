@@ -55,7 +55,11 @@ const upload = multer({ dest: AUDIO_DIR, limits: { fileSize: 10 * 1024 * 1024 } 
 app.set('trust proxy', 1)
 app.use(helmet())
 app.use(cors())
-app.use(express.json())
+// Default express.json() caps bodies at 100kb — too small for our real payloads:
+// base64 face photos (/faces/upload), device state blobs (/phone/backup) and batched
+// WhatsApp/iMessage message dumps (/iphone/sensor). Match the 10MB media ceiling above
+// (multer fileSize) with base64 headroom so legitimate posts stop hitting PayloadTooLargeError.
+app.use(express.json({ limit: '25mb' }))
 app.use(rateLimit({ windowMs: 60000, max: 200 }))
 
 // ── Auth middleware ───────────────────────────────────────────────────────────
@@ -336,7 +340,7 @@ app.post('/command', auth, async (req, res) => {
   // polls "latency report" every 2 min and it pollutes the chat. Diagnostics belong on /hud/latency,
   // never in the conversation. Drop it here — no processing, no chat append, no reply persisted —
   // so NOTHING any client sends can put it back (2026-07-05, after 3 partial fixes).
-  if (/^(latency report|speed report|how fast are you|response times?)\.?$/i.test(message.trim())) {
+  if (/^(latency report|speed report|response times?)\.?$/i.test(message.trim())) {
     return res.json({ reply: '', ignored: true, reason: 'diagnostic — see /hud/latency' })
   }
 
@@ -438,16 +442,50 @@ app.post('/command', auth, async (req, res) => {
     // assistant by definition — broadcast speech doesn't ask about YOUR life. Without this the
     // guard silently ate legit personal questions from the phone (7+ words, no command verb).
     const DIRECTED = /\b(can|could|would|will) (you|we)\b|\b(show|tell|give|get|find|bring|order|buy|book|send) me\b|\bi (want|need|would like|wanna)\b|\bplease\b|\bfor me\b|\bhelp me\b|\bmy \w|\b(who|what|when|where|which|how|why)\b.{0,40}\b(i|my|me|am i|do i)\b/i
+    // FACT-GIVING — the user TELLING Junior about themselves ("I was born on 16 January 2004")
+    // is directed speech by definition, but carried no question/command/my-word and the guard
+    // SILENTLY ATE IT (his birthday, twice — pure silence, the worst failure mode). First-person
+    // facts always pass; the agent's own gates still handle whatever slips through.
+    const FACT_GIVING = /\b(i was born|i am \d|my birthday|my name is|call me|i live (in|at)|i work (at|in|for)|i study|i got (married|engaged)|main .*(janm|paida)|mera (janam|birthday|naam))\b/i
     const wordCount = message_.trim().split(/\s+/).length
-    if (!/junior/i.test(message_) && wordCount >= 7 && !CMD_VERB.test(message_) && !DIRECTED.test(message_)) {
-      console.log(`[voice-gate] broadcast-like, dropped: "${message_.slice(0, 70)}"`)
-      // Ambient memory (opt-in, default OFF): non-command room speech becomes searchable
-      // recall instead of vanishing. "turn on ambient memory" enables.
+    // AUDIT FIXES (silent-failure audit, 2026-07-17): the regex allowlist provably failed 3
+    // times ("I was born…" ate his birthday). New order of protection:
+    //   1. TYPED input is NEVER ambient — a keyboard can't pick up the TV.
+    //   2. A window-accepted FOLLOW-UP already passed the stricter reply gate — Junior asked,
+    //      the answer must not be eaten by a blunter filter one line later.
+    //   3. Regexes are now only a FIRST OPINION: when they say drop, a fast local model gets
+    //      the final word ("is this addressed to the assistant?") — fail-OPEN on timeout.
+    //   4. Even a confirmed drop lands in chat history (visible, recoverable) — never pure silence.
+    const isTyped = source === 'keyboard' || source === 'typed'
+    if (!isTyped && gate.reason !== 'conversation follow-up'
+        && !/junior/i.test(message_) && wordCount >= 7
+        && !CMD_VERB.test(message_) && !DIRECTED.test(message_) && !FACT_GIVING.test(message_)) {
+      let ambient = true
       try {
-        const { appendAmbient } = await import('../observer/ambientMemory.js')
-        appendAmbient({ device: sourceDevice || 'phone', text: message_ })
-      } catch {}
-      return res.json({ reply: '', ignored: true, reason: 'broadcast_like' })
+        const { MODELS, OLLAMA_URL } = await import('../constants.js')
+        const r = await fetch(OLLAMA_URL + '/api/chat', {
+          method: 'POST',
+          body: JSON.stringify({
+            model: MODELS.FAST ?? MODELS.DEFAULT,
+            messages: [{ role: 'user', content: `A voice assistant overheard: "${message_}"\nIs this sentence ADDRESSED TO the assistant (an instruction, question, fact, or reply meant for it) — or is it background speech (TV, music lyrics, people talking to each other)?\nAnswer one word: ASSISTANT or BACKGROUND` }],
+            stream: false, options: { temperature: 0, num_predict: 5 },
+          }),
+          signal: AbortSignal.timeout(3500),
+        })
+        const verdict = ((await r.json())?.message?.content ?? '').toUpperCase()
+        ambient = verdict.includes('BACKGROUND')
+        console.log(`[voice-gate] regex said ambient; model says ${ambient ? 'BACKGROUND (drop)' : 'ASSISTANT (pass)'}: "${message_.slice(0, 50)}"`)
+      } catch { ambient = false }   // model unavailable → FAIL OPEN, never silently eat
+      if (ambient) {
+        console.log(`[voice-gate] broadcast-like, dropped: "${message_.slice(0, 70)}"`)
+        // Visible, recoverable — the drop appears in chat history instead of vanishing.
+        appendChat('user', message_, { gated: 'ambient' })
+        try {
+          const { appendAmbient } = await import('../observer/ambientMemory.js')
+          appendAmbient({ device: sourceDevice || 'phone', text: message_ })
+        } catch {}
+        return res.json({ reply: '', ignored: true, reason: 'broadcast_like' })
+      }
     }
   }
 
@@ -495,6 +533,7 @@ app.post('/command', auth, async (req, res) => {
         const finalReply = r.units.map((u, i) => `**${i + 1}. ${u.command}**\n${u.error ? '⚠️ ' + u.error : u.output}`).join('\n\n')
         appendChat('assistant', finalReply)
         sendToPhone('llm_done', { reply: finalReply })
+        maybePushReply(finalReply, { source, sourceDevice })   // AUDIT FIX: multi-command replies never reached a backgrounded phone
         return res.json({ reply: finalReply, multi: true, units: r.units })
       }
     }
@@ -502,8 +541,23 @@ app.post('/command', auth, async (req, res) => {
     const agentLoop = await getAgentLoop()
     const responses = []
 
+    // AUDIT #15: gemma sometimes opens a reply with a raw tool-call marker ("<|tool_call|>…",
+    // "```json {\"name\":…") — streaming those to the phone showed machine syntax in chat before
+    // the server recognized the tool call. Buffer the first 48 chars; if they look like a tool
+    // call, suppress streaming for this turn (the final reply after tool execution still lands).
+    let _streamHead = ''
+    let _streamMode = 'buffering'   // buffering | pass | suppress
+    const TOOL_MARKER = /^\s*(<\|?tool|```json|\{\s*"name"\s*:|\[TOOL|<tool_call)/i
     const onStream = (chunk) => {
-      sendToPhone('llm_chunk', { text: chunk })
+      if (_streamMode === 'suppress') return
+      if (_streamMode === 'pass') { sendToPhone('llm_chunk', { text: chunk }); return }
+      _streamHead += chunk
+      if (TOOL_MARKER.test(_streamHead)) { _streamMode = 'suppress'; return }
+      if (_streamHead.length >= 48 || /[.!?\n]/.test(_streamHead)) {
+        _streamMode = 'pass'
+        sendToPhone('llm_chunk', { text: _streamHead })
+        _streamHead = ''
+      }
     }
 
     // Rich envelope: gates push typed blocks (cards / question / confirm) into this as they work,
@@ -551,9 +605,20 @@ app.post('/command', auth, async (req, res) => {
     let topic = null
     try { const { loadWC } = await import('../agent/workingContext.js'); topic = loadWC().focus?.topic || null } catch {}
 
-    appendChat('assistant', finalReply, topic ? { topic } : {})
-    sendToPhone('llm_done', { reply: finalReply })
+    // Cards ride WITH the chat entry (not only the response JSON) — the "sometimes plain text,
+    // sometimes cards" inconsistency was cards existing only in the immediate HTTP response.
+    const chatMeta = {}
+    if (topic) chatMeta.topic = topic
+    if (rich.blocks.length) chatMeta.blocks = rich.blocks
+    appendChat('assistant', finalReply, chatMeta)
+    sendToPhone('llm_done', { reply: finalReply, blocks: rich.blocks.length ? rich.blocks : undefined })
     maybePushReply(finalReply, { source, sourceDevice })   // lock-screen push when app is backgrounded
+    // LEARN from every exchange, async (adds zero latency): the model checks "do I already
+    // know what he just told me?" and saves what's new; the raw utterance also lands in
+    // semantic memory. Junior's whole purpose — learn from/about him.
+    import('../memory/conversationLearner.js')
+      .then(m => m.learnFromMessage(message))
+      .catch(e => console.warn('[learner] failed:', e.message))
     // blocks is ALWAYS an array — the app's card renderer got `undefined` on most replies and
     // rendered cards inconsistently ("sometimes cards appear, sometimes they don't").
     res.json({ reply: finalReply, blocks: rich.blocks, topic: topic || undefined })
@@ -1104,7 +1169,8 @@ app.post('/voice', auth, upload.single('audio'), async (req, res) => {
   res.setHeader('X-Accel-Buffering', 'no')  // disable nginx/cloudflare buffering
   res.flushHeaders()
 
-  const sse = (obj) => { try { res.write(`data: ${JSON.stringify(obj)}\n\n`) } catch {} }
+  let sseDead = false
+  const sse = (obj) => { try { res.write(`data: ${JSON.stringify(obj)}\n\n`) } catch { sseDead = true } }
 
   try {
     fss.mkdirSync(AUDIO_DIR, { recursive: true })
@@ -1123,7 +1189,10 @@ app.post('/voice', auth, upload.single('audio'), async (req, res) => {
     console.log(`[voice] transcribe: ${t2 - t1}ms | "${transcript.slice(0, 70)}"`)
 
     if (!transcript || transcript.startsWith('ERROR:')) {
-      sse({ type: 'done', reply: '', transcript: '' })
+      // AUDIT FIX: an empty transcript used to end with pure silence — the user spoke, nothing
+      // happened. Say so, briefly, so the failure is visible and retryable.
+      sse({ type: 'sentence', text: "I didn't catch that — say it again?" })
+      sse({ type: 'done', reply: "I didn't catch that — say it again?", transcript: '', sttEmpty: true })
       res.end()
       return
     }
@@ -1196,12 +1265,14 @@ app.post('/voice', auth, upload.single('audio'), async (req, res) => {
     const responses  = []
     const sourceDevice = req.body?.sourceDevice || 'iphone_x'
     console.log(`[voice] sourceDevice: ${sourceDevice}`)
+    const vrich = { blocks: [] }   // voice path gets the SAME rich envelope as typed chat
     const reply = await agentLoop(gatedTranscript, 'app', {
       send:         (m) => { responses.push(String(m)); return Promise.resolve() },
       signal:       AbortSignal.timeout(60000),
       isVoice:      true,
       sourceDevice,
       onStream,
+      rich:         vrich,
     })
 
     // Flush any partial sentence left in the buffer (e.g. no trailing punctuation).
@@ -1211,14 +1282,24 @@ app.post('/voice', auth, upload.single('audio'), async (req, res) => {
     const finalReply = reply || responses.join('\n') || '✓'
     const t3 = Date.now()
     console.log(`[voice] agentLoop: ${t3 - t2}ms | total: ${t3 - t0}ms`)
-    appendChat('assistant', finalReply)
-    sse({ type: 'done', reply: finalReply })
+    appendChat('assistant', finalReply, vrich.blocks.length ? { blocks: vrich.blocks } : {})
+    sse({ type: 'done', reply: finalReply, blocks: vrich.blocks.length ? vrich.blocks : undefined })
+    // AUDIT FIX: the SSE socket can die mid-reply (app backgrounded/network blip) — without
+    // this the finished answer evaporated. Dead stream → lock-screen push carries it.
+    if (sseDead) { try { maybePushReply(finalReply, { source: 'voice', sourceDevice }) } catch {} }
     res.end()
   } catch (e) {
     try { fss.unlinkSync(inPath)  } catch {}
     try { fss.unlinkSync(wavPath) } catch {}
     console.error('[voice] error:', e.message)
+    // AUDIT FIX: phones that only render 'sentence'/'done' events never showed the bare
+    // 'error' event — a crashed transcription was pure silence. Send a speakable line on
+    // every channel + record it in chat so the failure is visible.
+    const friendly = "Something glitched on my end — try that once more."
+    sse({ type: 'sentence', text: friendly })
     sse({ type: 'error', message: e.message })
+    sse({ type: 'done', reply: friendly, transcript: '', failed: true })
+    try { appendChat('assistant', `${friendly} (${e.message.slice(0, 60)})`) } catch {}
     res.end()
   }
 })
@@ -1429,12 +1510,25 @@ async function maybePushReply(reply, { source, sourceDevice } = {}) {
   try {
     const txt = String(reply || '').trim()
     if (txt.length < 2) return
-    if (sseClients.size > 0) return                    // app foreground → already shown in-app
+    // AUDIT #18: `sseClients.size > 0` counted ZOMBIE sockets (app killed, socket lingering) as
+    // "app foreground" and skipped the push — replies vanished. Probe liveness with a real
+    // write: a dead socket throws/fails, and then the push must go out.
+    if (sseClients.size > 0) {
+      let anyAlive = false
+      for (const c of sseClients) {
+        try { if (!c.writableEnded && c.write(': ping\n\n')) { anyAlive = true; break } } catch {}
+      }
+      if (anyAlive) return                             // genuinely live app → already shown in-app
+      console.log('[push] SSE clients all zombies — pushing anyway')
+    }
     const fromPhone = /^iphone/i.test(String(sourceDevice || '')) || source === 'voice' || source === 'phone'
     if (!fromPhone) return                             // Mac-typed command → don't push to phone
     const { sendApnsPush, isApnsConfigured } = await import('../tools/apnsPush.js')
-    if (isApnsConfigured()) await sendApnsPush({ title: 'Junior', body: txt.slice(0, 240), data: { kind: 'reply' } })
-  } catch {}
+    if (isApnsConfigured()) {
+      const r = await sendApnsPush({ title: 'Junior', body: txt.slice(0, 240), data: { kind: 'reply' } })
+      if (!r?.ok) console.warn('[push] reply push FAILED:', r?.error || 'unknown')
+    }
+  } catch (e) { console.warn('[push] maybePushReply error:', e.message) }
 }
 
 // Localhost bridge: the SCHEDULER runs in a separate process, so it holds no SSE handles —
@@ -1546,6 +1640,22 @@ app.get('/stream', auth, async (req, res) => {
   res.flushHeaders()
   res._deviceId = String(req.query.deviceId || 'unknown')   // lets speakOnBestDevice target ONE phone
   sseClients.add(res)
+
+  // AUDIT FIX: drain messages that had NO live channel when they were born (pending_delivery
+  // queue) — the phone just reconnected, so deliver them now instead of never.
+  try {
+    const pd = path.join(JUNIOR_HOME, 'pending_delivery.jsonl')
+    const raw = fss.readFileSync(pd, 'utf8').trim()
+    if (raw) {
+      fss.writeFileSync(pd, '')
+      const rows = raw.split('\n').map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+        .filter(r => Date.now() - new Date(r.ts).getTime() < 24 * 3600000)   // day-old news is stale
+      for (const r of rows.slice(-10)) {
+        try { res.write(`event: message\ndata: ${JSON.stringify({ type: 'speak', text: `(from earlier) ${r.text}` })}\n\n`) } catch {}
+      }
+      if (rows.length) console.log(`[sse] drained ${rows.length} pending deliveries to reconnected phone`)
+    }
+  } catch {}
 
   // Forward proactive messages (with buttons) to this SSE client
   const { chatBus } = await import('../dashboard/chatStore.js')

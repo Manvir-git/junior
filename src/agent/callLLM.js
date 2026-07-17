@@ -118,9 +118,16 @@ async function callOllamaStream(model, messages, tools = null, onChunk = null, t
   let finalStats = null
   const decoder = new TextDecoder()
 
+  // AUDIT FIX: NDJSON lines SPAN network chunks — decoding each chunk independently split
+  // JSON mid-line, the parse threw, and the catch silently DROPPED tokens (words missing from
+  // replies). Buffer across chunks; only parse complete lines; keep the tail for the next chunk.
+  let buf = ''
   for await (const chunk of res.body) {
-    const lines = decoder.decode(chunk).split('\n').filter(Boolean)
+    buf += decoder.decode(chunk, { stream: true })
+    const lines = buf.split('\n')
+    buf = lines.pop() ?? ''            // last segment may be partial — hold it back
     for (const line of lines) {
+      if (!line) continue
       try {
         const data = JSON.parse(line)
         const msg = data.message || {}
@@ -130,9 +137,20 @@ async function callOllamaStream(model, messages, tools = null, onChunk = null, t
         }
         if (msg.tool_calls?.length) toolCalls = msg.tool_calls
         if (data.done) finalStats = data
-      } catch {}
+      } catch (e) { console.warn(`[ollama] stream line unparseable (${line.length}b): ${e.message}`) }
     }
   }
+  if (buf.trim()) {
+    try {
+      const data = JSON.parse(buf)
+      if (data.message?.content) { fullContent += data.message.content; if (onChunk) onChunk(data.message.content) }
+      if (data.done) finalStats = data
+    } catch {}
+  }
+
+  // AUDIT FIX: a stream that ends WITHOUT the done marker means Ollama died/restarted mid-
+  // reply — returning the partial as if complete produced half-answers presented as whole.
+  if (!finalStats) throw new Error('Ollama stream ended without done marker (model died mid-reply)')
 
   const content = stripThinking(fullContent)
   console.log(`[ollama] stream done | tool_calls: ${toolCalls?.length ?? 0} | content: "${content.slice(0, 120)}"`)

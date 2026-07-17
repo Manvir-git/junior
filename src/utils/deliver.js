@@ -139,8 +139,8 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
     } catch {}
   }
 
-  // All gates passed → this WILL reach Manvir by some route below. Record the send.
-  logOutcome(isTxn ? 'sent-txn' : 'sent', topic, clean)
+  // (AUDIT FIX: the outcome is logged at the END of this function with the route that ACTUALLY
+  // landed — logging "sent" here, before any channel was tried, marked lost messages as sent.)
 
   // Record to the app chat feed → shows in the feed AND syncChatContext() injects it into the
   // conversation as a "[Junior said proactively]" turn, so follow-ups have context. Previously only
@@ -197,7 +197,9 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
   // transactional; otherwise we fall through to the unconditional lock-screen push so nothing is dropped.
   if (target === 'phone-live' && sendToPhone) {
     const liveOk = sendToPhone('speak', { text })
-    if (liveOk && !transactional) return 'app+phone'
+    // AUDIT FIX: was `!transactional` (the raw flag) — topic-prefix transactional messages
+    // (isTxn) skipped the lock-screen push and could die on a zombie socket.
+    if (liveOk && !isTxn) { logOutcome('sent', topic, clean, 'phone-live'); return 'app+phone' }
     // dead socket, or an important message → keep going and ALSO push to the lock screen below
   }
 
@@ -222,15 +224,32 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
       if (getState().roomState?.speakViaVoice) {
         const { speak } = await import('../tools/tts.js')
         speak(text).catch(() => {})   // fire-and-forget, lock prevents doubles
+        logOutcome(isTxn ? 'sent-txn' : 'sent', topic, clean, pushed ? 'mac+push' : 'mac')
         return pushed ? 'app+mac+push' : 'app+mac'
       }
     } catch {}
   }
 
-  if (pushed) return 'app+push'
+  if (pushed) { logOutcome(isTxn ? 'sent-txn' : 'sent', topic, clean, 'push'); return 'app+push' }
   // Push failed AND not speaking on Mac → if the phone is live at least, use it.
-  if (sendToPhone && phoneForeground) { sendToPhone('speak', { text }); return 'app+phone' }
-  return 'app'
+  if (sendToPhone && phoneForeground) {
+    sendToPhone('speak', { text })
+    logOutcome(isTxn ? 'sent-txn' : 'sent', topic, clean, 'phone-late')
+    return 'app+phone'
+  }
+  // AUDIT FIX: EVERY channel failed (no push, no Mac voice, no live phone). Previously this
+  // returned 'app' — the message existed only in the feed and the outcome ledger lied "sent".
+  // Now: durable retry queue, drained when the phone reconnects (server SSE register) or by
+  // the scheduler; the outcome records the truth.
+  try {
+    const fs2 = await import('fs')
+    const os2 = await import('os')
+    fs2.appendFileSync(`${os2.homedir()}/.junior/pending_delivery.jsonl`,
+      JSON.stringify({ ts: new Date().toISOString(), text: clean, topic, title }) + '\n')
+    console.warn(`[deliver] NO channel landed — queued for retry: "${clean.slice(0, 50)}"`)
+  } catch {}
+  logOutcome('undelivered', topic, clean, 'queued')
+  return 'queued'
 }
 
 // Which device wins when BOTH Mac and phone are active. Default 'phone'. Override in

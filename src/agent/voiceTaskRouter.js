@@ -139,7 +139,13 @@ export async function handleVoiceUtterance(text) {
     const pendingPay = getPendingPayment()
     if (pendingPay) {
       if (APPROVE_RE.test(t)) {
-        import('./actionLayer.js').then(({ approvePayment }) => approvePayment(pendingPay.id).catch(() => {}))
+        import('./actionLayer.js').then(({ approvePayment }) =>
+          approvePayment(pendingPay.id).catch(async e => {
+            // AUDIT FIX: the spoken ack said "placing the order now" and a failure vanished —
+            // the user believed an order existed. Failures must be SAID.
+            try { const { deliver } = await import('../utils/deliver.js')
+              await deliver(`That order did NOT go through — ${String(e.message).slice(0, 80)}. Want me to retry?`, { topic: 'task-order', title: 'Junior · order' }) } catch {}
+          }))
         return { handled: true, reply: `Approved — placing the order now. If your bank asks for an OTP or PIN, that part's yours.` }
       }
       if (CANCEL_RE.test(t)) {

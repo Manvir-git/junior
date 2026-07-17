@@ -712,6 +712,16 @@ ${_greetExamples}
     const prefs = loadPrefs()
     const parts = []
 
+    // WEATHER — always in the live section when fresh (<2h). It previously lived only inside
+    // one Today-So-Far branch; when that branch didn't fire, Junior claimed "no weather info"
+    // while a 12-minute-old reading sat in state (real-command battery, 2026-07-17).
+    try {
+      const wx = JSON.parse(readFileSync(join(homedir(), '.junior', 'weather_cache.json'), 'utf8'))
+      if (wx?.temp_C != null && Date.now() - new Date(wx.fetchedAt).getTime() < 2 * 3600000) {
+        parts.push(`Weather now: ${wx.temp_C}°C (feels ${wx.feelsLike_C ?? wx.temp_C}°C), ${wx.weatherDesc}${wx.uvIndex >= 7 ? `, UV high (${Math.round(wx.uvIndex)})` : ''}`)
+      }
+    } catch {}
+
     const w        = world
     const activity = w?.activity ?? fallbackActivity
     const now      = activity?.now

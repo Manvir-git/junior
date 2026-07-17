@@ -37,7 +37,10 @@ export function isEcho(transcript) {
     const set = new Set(e.words)
     let hit = 0
     for (const w of tw) if (set.has(w)) hit++
-    if (hit / tw.length >= 0.6) return true   // mostly Junior's own words → echo, not a command
+    // AUDIT FIX: never call a CONFIRMATION an echo — "yes send it" overlaps Junior's own
+    // "should I send it?" almost fully, and the answer was being eaten as an echo of the question.
+    const startsAffirm = /^(yes|yeah|yep|haan|ha|no|nahi|nope|ok|okay|sure|send|cancel|approve|deny|karo|kar de|theek|done|confirm)\b/i.test(transcript.trim())
+    if (!startsAffirm && hit / tw.length >= 0.6) return true   // mostly Junior's own words → echo
   }
   return false
 }

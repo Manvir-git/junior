@@ -196,7 +196,7 @@ function screenStats() {
   const weekAgo = Date.now() - 7 * DAY
   const byApp = {}, byDay = new Set()
   for (const e of rows) {
-    if (e.event !== 'app_switch' || !e.app) continue
+    if (!['app_switch', 'focus_change'].includes(e.event) || !e.app) continue
     const ts = new Date(e.ts ?? 0).getTime()
     if (ts < weekAgo) continue
     byApp[e.app] = (byApp[e.app] ?? 0) + 1
