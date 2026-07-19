@@ -1,0 +1,166 @@
+{
+ "_note": "NO-HELP suite \u2014 pure natural speech. NO paths given, NO tool hints, NO structure. Junior decides where/how. Validation: reply content + loose side-effects (search common dirs). Dry-run sends stay safe.",
+ "rejectGlobal": "\\b(i don'?t have a tool|no tool|i'?m not able to do that|as an ai)\\b",
+ "tests": [
+  {
+   "id": "h01",
+   "cat": "files",
+   "command": "make me a file that says hello from the no help test",
+   "sideEffect": "grep -qril 'hello from the no help test' ~/junior_tasks ~/junior_test 2>/dev/null || ls ~ | head -50 | grep -qiE 'hello.*(txt|md)' "
+  },
+  {
+   "id": "h02",
+   "cat": "files",
+   "command": "jot down my grocery list: milk, eggs, bread and atta",
+   "expectReply": "milk|grocery|saved|done|got it|noted"
+  },
+  {
+   "id": "h03",
+   "cat": "files",
+   "command": "make a little webpage that says junior passed and show it to me",
+   "expectReply": "passed|opened|browser|here|done|verified",
+   "intrusive": true
+  },
+  {
+   "id": "h04",
+   "cat": "files",
+   "command": "whats sitting in my downloads",
+   "expectReply": "\\.(pdf|png|jpg|zip|dmg|mp4)|files?|IMG|items"
+  },
+  {
+   "id": "h05",
+   "cat": "files",
+   "command": "find that pdf I downloaded recently",
+   "expectReply": "\\.pdf|estimate|found"
+  },
+  {
+   "id": "h06",
+   "cat": "files",
+   "command": "how much junk is on my desktop",
+   "expectReply": "\\d+|items?|files?|screenshots?"
+  },
+  {
+   "id": "h07",
+   "cat": "compute",
+   "command": "whats 23 percent of 8700",
+   "expectReply": "2001"
+  },
+  {
+   "id": "h08",
+   "cat": "compute",
+   "command": "flip a coin",
+   "expectReply": "heads|tails"
+  },
+  {
+   "id": "h09",
+   "cat": "compute",
+   "command": "gimme a password nobody can guess",
+   "expectReply": "[A-Za-z0-9+/=!@#$%^&*_-]{10,}"
+  },
+  {
+   "id": "h10",
+   "cat": "compute",
+   "command": "spell attention backwards",
+   "expectReply": "noitnetta"
+  },
+  {
+   "id": "h11",
+   "cat": "system",
+   "command": "hows the battery looking",
+   "expectReply": "\\d{1,3}\\s?%|charged|charging|full"
+  },
+  {
+   "id": "h12",
+   "cat": "system",
+   "command": "am I gonna run out of storage soon",
+   "expectReply": "\\d+|free|space|plenty|storage|fine|G"
+  },
+  {
+   "id": "h13",
+   "cat": "system",
+   "command": "put my wifi name on the clipboard",
+   "sideEffect": "pbpaste | grep -qE '.{2,}'",
+   "expectReply": "clipboard|copied|done|SSID"
+  },
+  {
+   "id": "h14",
+   "cat": "system",
+   "command": "what time is it in london right now",
+   "expectReply": "\\d{1,2}[:.]\\d{2}|\\d{1,2}\\s?(am|pm)"
+  },
+  {
+   "id": "h15",
+   "cat": "send",
+   "command": "text mom I'll call her tonight",
+   "expectReply": "DRY-RUN|\u2705|sent|mom"
+  },
+  {
+   "id": "h16",
+   "cat": "send",
+   "command": "whatsapp me a reminder to check the suite results",
+   "expectReply": "DRY-RUN|\u2705|sent"
+  },
+  {
+   "id": "h17",
+   "cat": "media",
+   "command": "play something chill",
+   "expectReply": "playing|\u25b6|\u266a|Playing",
+   "intrusive": true
+  },
+  {
+   "id": "h18",
+   "cat": "media",
+   "command": "bit louder",
+   "expectReply": "volume|\ud83d\udd0a|louder|up",
+   "intrusive": true
+  },
+  {
+   "id": "h19",
+   "cat": "media",
+   "command": "next",
+   "expectReply": "next|skip|\u25b6|playing|Playing",
+   "intrusive": true
+  },
+  {
+   "id": "h20",
+   "cat": "media",
+   "command": "ok stop the music",
+   "expectReply": "stopped|paused|\u23f9|\u23f8|done|Stopped",
+   "intrusive": true
+  },
+  {
+   "id": "h21",
+   "cat": "screen",
+   "command": "lemme see whats on the screen right now",
+   "intrusive": true,
+   "expectReply": "open|showing|screen|window|chat|browser"
+  },
+  {
+   "id": "h22",
+   "cat": "chain",
+   "command": "screenshot the screen and whatsapp it to me",
+   "expectReply": "DRY-RUN|\u2705|sent|\ud83d\udce4|here's the result",
+   "intrusive": true
+  },
+  {
+   "id": "h23",
+   "cat": "chain",
+   "command": "look up the tallest building in the world and save what you find in a note",
+   "expectReply": "burj|khalifa|building|saved|note",
+   "web": true
+  },
+  {
+   "id": "h24",
+   "cat": "chain",
+   "command": "make a tiny python script that counts from 1 to 3 and run it",
+   "expectReply": "1[\\s\\S]*2[\\s\\S]*3|counted|ran"
+  },
+  {
+   "id": "h25",
+   "cat": "web",
+   "command": "hows the weather looking tomorrow",
+   "expectReply": "\\d{1,2}\\s?\u00b0|rain|sunny|cloud|clear|humid|\u00b0C",
+   "web": true
+  }
+ ]
+}

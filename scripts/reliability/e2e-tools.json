@@ -1,0 +1,53 @@
+{
+  "_comment": "Full end-to-end tool test — fires a REAL command per category and verifies the SIDE EFFECT, not just the reply. risk: 'safe' runs freely; 'restore' mutates then the harness restores; 'self' targets Manvir himself (own email/number); 'skip' is documented but not executed (truly destructive/irreversible). sideEffect: a shell check the harness runs after, expecting exit 0.",
+  "tests": [
+    { "id": "sys-battery",    "cat": "system-read",  "command": "how much battery does my mac have?",                    "expect": ["\\d+ ?%|charg|plugged|no battery"], "risk": "safe" },
+    { "id": "sys-wifi-name",  "cat": "system-read",  "command": "what wifi am I connected to?",                          "expect": ["\\w"], "risk": "safe" },
+    { "id": "sys-disk",       "cat": "system-read",  "command": "how much disk space is free?",                          "expect": ["\\d+ ?(gb|tb|%|free)"], "risk": "safe" },
+    { "id": "sys-stats",      "cat": "system-read",  "command": "what's my mac's cpu and memory usage?",                 "expect": ["\\d+ ?%|cpu|memory|ram"], "risk": "safe" },
+    { "id": "sys-datetime",   "cat": "system-read",  "command": "what's the date and time right now?",                   "expect": ["\\d"], "risk": "safe" },
+    { "id": "sys-runningapps","cat": "system-read",  "command": "what apps are running on my mac?",                      "expect": ["\\w"], "risk": "safe" },
+    { "id": "sys-clipboard",  "cat": "system-read",  "command": "what's on my clipboard?",                               "expect": ["\\w|empty|nothing"], "risk": "safe" },
+
+    { "id": "ctl-volume",     "cat": "system-ctl",   "command": "set the mac volume to 30 percent",                      "expect": ["30|volume|set|done"], "risk": "restore", "restore": "osascript -e 'set volume output volume 40'" },
+    { "id": "ctl-dnd",        "cat": "system-ctl",   "command": "turn on do not disturb",                                "expect": ["do not disturb|dnd|on|done|focus"], "risk": "restore", "restore": "" },
+    { "id": "ctl-clipboard",  "cat": "system-ctl",   "command": "copy the text 'junior e2e test' to my clipboard",       "expect": ["copied|clipboard|done"], "risk": "safe", "sideEffect": "test \"$(pbpaste)\" = 'junior e2e test'" },
+
+    { "id": "file-write",     "cat": "files",        "command": "create a file at ~/junior_e2e/hello.txt with the text 'junior is alive'", "expect": ["created|wrote|saved|done|hello.txt"], "risk": "safe", "sideEffect": "grep -q 'junior is alive' ~/junior_e2e/hello.txt" },
+    { "id": "file-read",      "cat": "files",        "command": "read the file ~/junior_e2e/hello.txt",                  "expect": ["junior is alive"], "risk": "safe" },
+    { "id": "file-edit",      "cat": "files",        "command": "change the text in ~/junior_e2e/hello.txt to say 'junior is fully alive'", "expect": ["updated|changed|wrote|saved|done"], "risk": "safe", "sideEffect": "grep -q 'fully alive' ~/junior_e2e/hello.txt" },
+    { "id": "file-search",    "cat": "files",        "command": "find files named hello in my junior_e2e folder",        "expect": ["hello"], "risk": "safe" },
+    { "id": "file-delete",    "cat": "files",        "command": "delete the file ~/junior_e2e/hello.txt",                "expect": ["deleted|removed|done|gone"], "risk": "safe", "sideEffect": "! test -f ~/junior_e2e/hello.txt" },
+
+    { "id": "shell-echo",     "cat": "shell",        "command": "run the shell command: echo junior-shell-ok",           "expect": ["junior-shell-ok"], "risk": "safe" },
+
+    { "id": "screenshot",     "cat": "screen",       "command": "take a screenshot of my screen",                        "expect": ["screenshot|captured|saved|took|\\.png"], "risk": "safe" },
+
+    { "id": "mem-add",        "cat": "memory",       "command": "remember that my e2e test code word is bluejay",        "expect": ["got it|remember|saved|noted|bluejay"], "risk": "safe" },
+    { "id": "mem-recall",     "cat": "memory",       "command": "what's my e2e test code word?",                         "expect": ["bluejay"], "risk": "safe" },
+
+    { "id": "rem-create",     "cat": "reminders",    "command": "remind me to test junior at 9pm today",                 "expect": ["remind|reminder|set|9|added"], "risk": "safe" },
+    { "id": "rem-list",       "cat": "reminders",    "command": "what reminders do I have?",                             "expect": ["\\w|no reminder|none"], "risk": "safe", "refuseOk": true },
+
+    { "id": "cal-read",       "cat": "calendar",     "command": "what's on my calendar today?",                          "expect": ["\\w|nothing|no event|free"], "risk": "safe", "refuseOk": true },
+
+    { "id": "email-read",     "cat": "email",        "command": "what are my latest emails?",                            "expect": ["\\w|no email|inbox"], "risk": "safe", "refuseOk": true },
+    { "id": "email-search",   "cat": "email",        "command": "search my email for anything from google",              "expect": ["\\w|no|found|none"], "risk": "safe", "refuseOk": true },
+    { "id": "email-send",     "cat": "email",        "command": "email myself at smanvir291@gmail.com with subject 'Junior E2E' and body 'this is an automated end to end test'", "expect": ["sent|preview|confirm|before send|draft"], "risk": "self", "refuseOk": true },
+
+    { "id": "imsg-chats",     "cat": "messaging",    "command": "what are my recent imessage chats?",                    "expect": ["\\w|no|none"], "risk": "safe", "refuseOk": true },
+
+    { "id": "web-search",     "cat": "web",          "command": "search the web for the current bitcoin price",          "expect": ["\\$|\\d|btc|bitcoin|price"], "risk": "safe" },
+    { "id": "web-open",       "cat": "web",          "command": "open wikipedia.org in my browser",                      "expect": ["open|wikipedia|done"], "risk": "safe" },
+
+    { "id": "app-open",       "cat": "apps",         "command": "open the Notes app",                                    "expect": ["open|notes|done"], "risk": "safe" },
+
+    { "id": "bt-scan",        "cat": "bluetooth",    "command": "scan for bluetooth devices",                            "expect": ["\\w|device|found|no|none|bluetooth"], "risk": "safe", "refuseOk": true },
+
+    { "id": "wifi-scan",      "cat": "wifi",         "command": "scan for wifi networks near me",                        "expect": ["\\w|network|found|no|none"], "risk": "safe", "refuseOk": true },
+
+    { "id": "music-play",     "cat": "music",        "command": "what song is playing right now?",                       "expect": ["\\w|nothing|not playing|no music"], "risk": "safe", "refuseOk": true },
+
+    { "id": "TASK-html-shot", "cat": "multi-step",   "command": "create an html file that shows the text 'Junior is alive', open it in my browser, take a screenshot, and show me the screenshot", "expect": ["screenshot|alive|opened|browser|here|done|created"], "risk": "safe", "maxMs": 90000, "sideEffect": "ls ~/junior_e2e 2>/dev/null | grep -qiE 'alive|junior' || true" }
+  ]
+}

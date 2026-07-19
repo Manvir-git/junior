@@ -65,6 +65,32 @@ a{color:var(--cyan)}
   </div>
 
   <div class="card">
+    <h2>What Junior needs</h2>
+    <p class="sub" style="margin:0 0 6px">Junior runs locally out of the box. A few extras unlock more — each says what it's for and whether it's optional. Nothing here leaves your Mac.</p>
+    <div id="reqs">checking…</div>
+  </div>
+
+  <div class="card">
+    <h2>Pair your phone</h2>
+    <p class="sub" style="margin:0 0 10px">Open the Junior app. On first launch it asks to connect — just <b>scan this code</b> with the app's “Scan” button. No typing.</p>
+    <div style="display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap">
+      <div style="background:#fff;padding:10px;border-radius:12px;flex:none"><img id="p_qr" alt="pairing QR" style="width:220px;height:220px;display:block"></div>
+      <div style="flex:1;min-width:220px">
+        <p style="font-size:12.5px;color:var(--dim);margin-bottom:10px">Or enter manually:</p>
+        <label>Mac address</label>
+        <input id="p_addr" readonly>
+        <label>Pairing token</label>
+        <input id="p_token" readonly>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">
+          <button class="ghost" onclick="copyField('p_addr','Address')">Copy address</button>
+          <button class="ghost" onclick="copyField('p_token','Token')">Copy token</button>
+        </div>
+      </div>
+    </div>
+    <p id="p_alt" style="font-size:12px;color:var(--dim);margin-top:12px"></p>
+  </div>
+
+  <div class="card">
     <h2>One-time: make every login instant</h2>
     <p class="sub" style="margin:0 0 6px">Export your browser passwords and paste the CSV here. It's imported into your Mac's encrypted Keychain, then you delete the file. Junior never sends it anywhere.</p>
     <p style="font-size:12.5px;color:var(--dim)">Chrome ▸ Settings ▸ Passwords ▸ ⋮ ▸ Export passwords → open the .csv → paste below.</p>
@@ -111,7 +137,52 @@ async function importCsv(){
   const r=await j('setup/import-passwords',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({csv})})
   if(r.ok){toast(`Imported ${r.imported} logins ✓`);$('csv').value=''}else{toast('Import failed: '+(r.error||'?'))}
 }
-loadReady();loadProfile()
+let PAIR=null
+async function loadPairing(){
+  try{
+    PAIR=await j('setup/pairing')
+    $('p_addr').value=PAIR.primary||''
+    $('p_token').value=PAIR.token||''
+    if(PAIR.qrDataURI) $('p_qr').src=PAIR.qrDataURI
+    const others=(PAIR.lanURLs||[]).filter(u=>u!==PAIR.primary)
+    let alt=others.length?('Other addresses on this network: '+others.join('  ·  ')):'For same-Wi-Fi use.'
+    if(PAIR.remote) alt+=' Away from home works too — the code includes your remote address.'
+    else alt+=' To use it away from home, set a remote (tunnel) address — see the docs.'
+    $('p_alt').textContent=alt
+  }catch(e){ $('p_alt').textContent='Could not read pairing info — is junior-api running?' }
+}
+function copyField(id,label){navigator.clipboard.writeText($(id).value).then(()=>toast(label+' copied ✓'))}
+function copyPair(){ if(!PAIR){toast('Not ready yet');return} navigator.clipboard.writeText(PAIR.pairingLink).then(()=>toast('Pairing link copied ✓ — paste it in the app')) }
+
+const TIER={required:['var(--bad)','Required'],recommended:['var(--warn)','Recommended'],optional:['var(--dim)','Optional']}
+async function loadReqs(){
+  let r; try{ r=await j('setup/requirements') }catch(e){ $('reqs').textContent='Could not load.'; return }
+  $('reqs').innerHTML=r.items.map(it=>{
+    const [col,lbl]=TIER[it.tier]||TIER.optional
+    const dot=it.satisfied?'<div class="dot ok">✓</div>':`<div class="dot bad">!</div>`
+    const input=(!it.satisfied&&it.field)?`
+      <div style="margin-top:8px;display:flex;gap:8px">
+        <input id="rq_${it.field}" placeholder="paste value" style="flex:1">
+        <button onclick="saveReq('${it.field}')">Save</button>
+      </div>`:''
+    const how=it.satisfied?'':`<div class="d" style="margin-top:4px">${it.howTo.map(esc).join('<br>')}</div>`
+    return `<div class="check" style="display:block">
+      <div style="display:flex;align-items:center;gap:12px">
+        ${dot}
+        <div style="flex:1"><span class="l">${esc(it.label)}</span>
+        <span style="color:${col};font-size:11px;margin-left:8px">${lbl}</span></div>
+      </div>
+      <div class="d" style="margin-left:34px">${esc(it.why)}</div>
+      <div style="margin-left:34px">${how}${input}</div>
+    </div>`
+  }).join('')
+}
+async function saveReq(field){
+  const v=$('rq_'+field).value.trim(); if(!v){toast('Paste a value first');return}
+  const r=await j('setup/requirement',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({field,value:v})})
+  if(r.ok){toast('Saved ✓ — restart junior-api to use it');loadReqs();loadReady()}else{toast('Save failed: '+(r.error||'?'))}
+}
+loadReady();loadProfile();loadPairing();loadReqs()
 </script>
 </body>
 </html>

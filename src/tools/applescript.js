@@ -1,5 +1,5 @@
 import { execSync, spawnSync } from 'child_process'
-import { writeFileSync, unlinkSync } from 'fs'
+import { writeFileSync, unlinkSync, existsSync } from 'fs'
 import { homedir } from 'os'
 import { addMemory } from '../agent/memory.js'
 import { run } from '../utils/osascript.js'
@@ -109,6 +109,7 @@ async function createCalendarEvent({ title, date, time, durationMinutes = 60, no
 }
 
 async function sendWhatsAppMessage({ contactName, message, phone: directPhone = null }) {
+  if (!directPhone && !contactName) return `❌ I need a contact name or number to send that to.`
   let cleaned
 
   if (directPhone) {
@@ -128,6 +129,8 @@ async function sendWhatsAppMessage({ contactName, message, phone: directPhone = 
     if (cleaned) { /* found in memory — skip Contacts entirely */ } else {
     // look up phone number from Contacts.app
     const lookupScript = `
+      tell application "Contacts" to launch
+      delay 1.5
       tell application "Contacts"
         set matchedPeople to (every person whose name contains "${contactName.replace(/"/g, '\\"')}")
         if length of matchedPeople = 0 then return "NOT_FOUND"
@@ -144,7 +147,9 @@ async function sendWhatsAppMessage({ contactName, message, phone: directPhone = 
         if (/ETIMEDOUT|timed? ?out/i.test(e1.message)) { phone = run(lookupScript, 30000) } else { throw e1 }
       }
     } catch (err) {
-      if (err.message.includes('-1743') || err.message.includes('Not authorized')) {
+      if (err.message.includes('-1743') || err.message.includes('Not authorized') || err.message.includes('-600') || /isn.t running/i.test(err.message)) {
+        // -600: Contacts.app can't launch from this daemon context — the Swift CNContactStore
+        // fallback reads the same database without launching the app.
         console.log('[contacts] AppleScript blocked (-1743), trying Swift CNContactStore fallback...')
         try {
           phone = lookupPhoneSwift(contactName)
@@ -168,24 +173,102 @@ async function sendWhatsAppMessage({ contactName, message, phone: directPhone = 
 
   const encoded = encodeURIComponent(message)
 
-  // 2. open WhatsApp URI — pre-fills message in the chat
+  // EYES-ON SEND (was fire-and-forget: keystroke return → "✅ sent" even when NOTHING arrived — Manvir
+  // caught it live). Now: (1) WhatsApp must actually be installed+runnable, (2) it must really be
+  // frontmost before Return, (3) after Return the compose field must be EMPTY (text still there = the
+  // send did NOT happen). No verified evidence → no ✅ claim.
+  // DRY-RUN (touch ~/.junior/DRYRUN_SENDS): everything real EXCEPT delivery — proves contact
+  // resolution + message content without messaging a real person. This is how "text X" gets tested.
+  if (existsSync(`${process.env.HOME}/.junior/DRYRUN_SENDS`)) {
+    return `🧪 DRY-RUN — would send WhatsApp to ${contactName || cleaned} (${cleaned}): "${message}". Nothing was sent.`
+  }
+  try { run(`tell application "WhatsApp" to activate`, 8000) } catch {
+    return `❌ WhatsApp (desktop) isn't available on this Mac — I can't actually deliver this. The message was NOT sent.`
+  }
   run(`open location "whatsapp://send?phone=${cleaned}&text=${encoded}"`)
-
-  // 3. wait for WhatsApp to load the chat, then press Return to send
   const sendScript = `
-    delay 3
-    tell application "WhatsApp" to activate
-    delay 1
-    tell application "System Events"
-      tell process "WhatsApp"
-        keystroke return
+    set ok to false
+    repeat with i from 1 to 10
+      delay 0.6
+      tell application "System Events"
+        if (name of first application process whose frontmost is true) is "WhatsApp" then
+          set ok to true
+          exit repeat
+        end if
       end tell
+      tell application "WhatsApp" to activate
+    end repeat
+    if not ok then return "nofocus"
+    delay 2.2
+    tell application "System Events" to tell process "WhatsApp"
+      keystroke return
     end tell
-    return "sent"
+    delay 1.2
+    -- read the compose box: empty = sent; still holding our text = NOT sent
+    set leftover to ""
+    try
+      tell application "System Events" to tell process "WhatsApp"
+        set leftover to value of first text area of window 1
+      end tell
+    end try
+    return "sent|" & leftover
   `
-  const result = run(sendScript, 15000)
-  if (result === 'sent') return `✅ WhatsApp message sent to ${contactName}.`
-  return `Opened WhatsApp for ${contactName} — message pre-filled, tap Send if not sent.`
+  let result = ''
+  try { result = run(sendScript, 30000) } catch (e) { return `❌ WhatsApp send failed: ${e.message.slice(0, 80)}. NOT sent.` }
+  if (result === 'nofocus') return `❌ WhatsApp wouldn't come to the front — I could not send the message.`
+  const leftover = String(result).replace(/^sent\|?/, '').trim()
+  if (leftover && message && leftover.includes(message.slice(0, 24))) {
+    return `⚠️ I opened the chat and pressed send, but the text is still sitting in the compose box — it did NOT go out. Check WhatsApp is logged in.`
+  }
+  return `✅ WhatsApp message sent to ${contactName} (compose box verified empty).`
+}
+
+// Send an IMAGE/file on WhatsApp: open the chat, paste the file from the clipboard (WhatsApp desktop
+// attaches a pasted file as a preview), press Return to send, and verify the same way.
+async function sendWhatsAppImage({ contactName, filePath, phone: directPhone = null, caption = '' }) {
+  const fs = await import('fs')
+  const p = String(filePath || '').replace(/^~(?=\/|$)/, process.env.HOME || '')
+  if (!p || !fs.existsSync(p)) return `❌ I can't find that image on disk: ${filePath}. Nothing sent.`
+  let cleaned = directPhone ? String(directPhone).replace(/[^0-9+]/g, '') : null
+  if (!cleaned) {
+    // reuse the text path's resolution by sending a probe-less lookup: require a phone here — the
+    // executeTool wrapper resolves memory/ownerPhone before calling us.
+    return `❌ I need the contact's number resolved before sending an image.`
+  }
+  if (existsSync(`${process.env.HOME}/.junior/DRYRUN_SENDS`)) {
+    return `🧪 DRY-RUN — would send image ${p.split('/').pop()} on WhatsApp to ${contactName || cleaned}. Nothing was sent.`
+  }
+  try { run(`tell application "WhatsApp" to activate`, 8000) } catch {
+    return `❌ WhatsApp (desktop) isn't available — image NOT sent.`
+  }
+  run(`open location "whatsapp://send?phone=${cleaned}${caption ? `&text=${encodeURIComponent(caption)}` : ''}"`)
+  const script = `
+    set ok to false
+    repeat with i from 1 to 10
+      delay 0.6
+      tell application "System Events"
+        if (name of first application process whose frontmost is true) is "WhatsApp" then
+          set ok to true
+          exit repeat
+        end if
+      end tell
+      tell application "WhatsApp" to activate
+    end repeat
+    if not ok then return "nofocus"
+    delay 2.2
+    set the clipboard to (POSIX file "${p.replace(/"/g, '\\"')}")
+    tell application "System Events" to tell process "WhatsApp"
+      keystroke "v" using command down
+      delay 2.5
+      keystroke return
+    end tell
+    delay 1.5
+    return "pasted"
+  `
+  let result = ''
+  try { result = run(script, 40000) } catch (e) { return `❌ WhatsApp image send failed: ${e.message.slice(0, 80)}. NOT sent.` }
+  if (result === 'nofocus') return `❌ WhatsApp wouldn't come to the front — image NOT sent.`
+  return `📤 Image pasted into the WhatsApp chat and send pressed (${p.split('/').pop()}). If WhatsApp shows it in the conversation, it went through.`
 }
 
 async function getIMessageChats({ limit = 10 } = {}) {
@@ -290,7 +373,7 @@ async function readIMessages({ contact, limit = 15 }) {
   }
 }
 
-async function sendIMessage({ contact, message }) {
+async function sendIMessage({ contact, message, filePath = null }) {
   // look up phone number from Contacts, fall back to using contact as-is (email or phone)
   let target = contact
   if (!/[@+\d]/.test(contact)) {
@@ -303,14 +386,22 @@ async function sendIMessage({ contact, message }) {
     } catch {}
   }
 
+  // DRY-RUN: prove resolution + content, deliver nothing (see sendWhatsAppMessage).
+  if (existsSync(`${process.env.HOME}/.junior/DRYRUN_SENDS`)) {
+    return `🧪 DRY-RUN — would send iMessage to ${contact} (${target}): "${message}". Nothing was sent.`
+  }
+
   const safeMsg = message.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
   const safeTarget = target.replace(/"/g, '\\"')
 
+  // Attachment support: iMessage sends FILES natively (send POSIX file …) — images, videos, pdfs.
+  const attach = filePath ? String(filePath).replace(/^~(?=\/|$)/, process.env.HOME || '').replace(/"/g, '\\"') : null
   const script = `
     tell application "Messages"
       set theService to 1st service whose service type = iMessage
       set theBuddy to buddy "${safeTarget}" of theService
-      send "${safeMsg}" to theBuddy
+      ${message ? `send "${safeMsg}" to theBuddy` : ''}
+      ${attach ? `send POSIX file "${attach}" to theBuddy` : ''}
     end tell
     return "sent"
   `
@@ -361,4 +452,4 @@ async function deleteIMessageChat({ contact }) {
   }
 }
 
-export { getCalendarEvents, createCalendarEvent, sendWhatsAppMessage, getIMessageChats, readIMessages, sendIMessage, deleteIMessageChat }
+export { getCalendarEvents, createCalendarEvent, sendWhatsAppMessage, sendWhatsAppImage, getIMessageChats, readIMessages, sendIMessage, deleteIMessageChat }

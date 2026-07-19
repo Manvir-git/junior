@@ -143,8 +143,12 @@ function checkMemoryFrozen() {
 const SIG_LINE = /(Error|Exception|ECONN|ETIMEDOUT|ENOENT|EPIPE|Unhandled|Cannot read|is not a function|is not defined)/
 // Network-facing daemons (cloudflared tunnel, ollama) log the same reconnect/timeout error
 // endlessly whenever the network blips — real to see, pointless to escalate (a code fix can't
-// stop a network blip, and each escalation burns Claude budget). Detect → warn, never critical.
-const NOISY_LOGS = new Set(['junior-tunnel-error.log', 'junior-ollama-error.log'])
+// stop a network blip, and each escalation burns Claude budget). junior-nowplaying is the same
+// class for a different reason: on macOS 15.4+ (Darwin 25.x) Apple restricted the private
+// MediaRemote framework nowplaying-cli needs, so its poll ETIMEDOUTs permanently — a code fix
+// can't un-restrict it either, and each escalation just re-runs a repair that cannot succeed.
+// Detect → warn, never critical.
+const NOISY_LOGS = new Set(['junior-tunnel-error.log', 'junior-ollama-error.log', 'junior-nowplaying-error.log'])
 // BENIGN lines — not even worth counting. "context canceled" / proxy-drop is a CLIENT hanging
 // up mid-request (phone backgrounded, network switch): routine with mobile clients, not a fault.
 // These were the "same error every day" alerts Manvir kept receiving — noise, never actionable.

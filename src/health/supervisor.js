@@ -71,6 +71,14 @@ const NOISY_TOOLS = new Set(['runShellCommand', 'searchFiles', 'findFile', 'fetc
 // one just yields an un-remediable escalation, so we treat an isolated such error as best-effort.
 const MCP_READONLY = /^mcp__.+?__(search|list|get|find|read|query|lookup)/i
 
+// External send / UI-automation tools (WhatsApp/iMessage/email). Like the MCP read tools above,
+// an ISOLATED failure is request- or environment-level — a contact not in Contacts, WhatsApp
+// desktop not logged in, a transient compose-focus miss — none of which a process restart can fix,
+// so flagging one just yields an un-remediable escalation (seen live 2026-07-18: a lone
+// sendWhatsAppMessage failure looped the repair agent forever). A tool that is genuinely broken
+// fails on EVERY call (repeated errors) and is still flagged.
+const BEST_EFFORT_SEND = new Set(['sendWhatsAppMessage', 'sendWhatsAppImage', 'sendIMessage', 'sendEmail'])
+
 // Only flags a tool as broken if its MOST RECENT call failed — a tool that errored a few
 // times then started succeeding (e.g. after a fix) is NOT a current problem. This avoids
 // the supervisor crying wolf over historical errors still sitting in the trajectory window.
@@ -94,9 +102,9 @@ function toolErrorScan(limit = 80) {
     const broken = {}
     for (const [tool, outcome] of Object.entries(lastOutcome)) {
       if (outcome !== 'err' || NOISY_TOOLS.has(tool)) continue
-      // Best-effort MCP read/search tool: ignore an ISOLATED failure (request-level, un-restartable),
-      // but still flag a genuinely broken connector, which shows up as repeated (>1) errors.
-      if (MCP_READONLY.test(tool) && (recentErrCount[tool] || 0) <= 1) continue
+      // Best-effort tools (MCP reads, external sends): ignore an ISOLATED failure (request-/env-level,
+      // un-restartable), but still flag a genuinely broken one, which shows up as repeated (>1) errors.
+      if ((MCP_READONLY.test(tool) || BEST_EFFORT_SEND.has(tool)) && (recentErrCount[tool] || 0) <= 1) continue
       broken[tool] = recentErrCount[tool] || 1
     }
     return { total, errors, broken, rate: total ? errors / total : 0 }

@@ -18,7 +18,11 @@ export function resolveWifi(userMessage, lastTool = null, ctx = {}) {
     const switchM = origMsgRaw.match(/^(?:connect\s+to|switch\s+to|connect\s+with|join)\s+(.+)$/i)
       || origMsgRaw.match(/^(?:connect|switch)\s+(.+)$/i)
     if (switchM) {
-      const ssid = switchM[1].trim().replace(/\s+(?:wifi|wi-fi|network|hotspot)$/i, '')
+      // Strip a leading "wifi/network to " (the greedy "switch (.+)" captured "wifi to SSID" for
+      // "switch wifi to SSID") and a trailing "wifi" — leaving just the SSID.
+      const ssid = switchM[1].trim()
+        .replace(/^(?:wi-?fi|wi\.fi|network|hotspot)\s+to\s+/i, '')
+        .replace(/\s+(?:wifi|wi-fi|network|hotspot)$/i, '')
       return { tool: 'switchWifiNetwork', args: { ssid } }
     }
   }
@@ -42,6 +46,8 @@ export function resolveWifi(userMessage, lastTool = null, ctx = {}) {
   const origMsg = userMessage.trim().replace(/[.!?,;]+$/, '')
   const wifiConnectM = origMsg.match(/^(?:connect\s+to|switch\s+to|join|use)\s+(.+?)\s+(?:wifi|wi-fi|wi\.fi|network|hotspot)[.!?]*$/i)
     || origMsg.match(/^(?:connect|switch)\s+to\s+(?:wifi|wi-fi|network)\s+(.+)$/i)
+    // "switch/change wifi to X" — the natural phrasing Manvir uses (wifi word BEFORE the target).
+    || origMsg.match(/^(?:force\s+)?(?:switch|change|connect|set)\s+(?:the\s+|my\s+)?(?:wifi|wi-fi|network)\s+to\s+(.+)$/i)
   if (wifiConnectM) return { tool: 'switchWifiNetwork', args: { ssid: wifiConnectM[1].trim() } }
 
   // Bare connect — "connect to JioFiber" / "JioFiber se connect karo" / "JioFiber naal connect kar".

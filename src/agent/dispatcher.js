@@ -39,6 +39,33 @@ export async function decompose(prompt) {
   const single = [{ id: 'u1', command: text, dependsOn: [] }]
   if (!text) return { multi: false, units: single }
 
+  // ORCHESTRATION CHAIN — do NOT split. When later steps operate on an ARTIFACT an earlier step
+  // makes (create a file → open IT → screenshot IT; write a script → run it), splitting into
+  // independent commands loses the shared file. Keep it whole so the multi-step PLANNER runs it as
+  // one task and threads the artifact between steps. Signals: a create/write verb + a later
+  // reference to it / open / run / screenshot.
+  // PLANNER-CLAIMED tasks stay WHOLE — the step planner threads results between steps (yt-link →
+  // whatsapp); splitting here loses the shared data and each half gets keyword-hijacked (seen live:
+  // "search youtube…, then whatsapp the link to my number" → unit1 played music, unit2 playMusic'd
+  // the sentence). One authority: if the planner would claim it, don't decompose.
+  try {
+    const { detectPlannerTask } = await import('./agentLoop.js')
+    if (detectPlannerTask(text)) return { multi: false, units: single, orchestration: true }
+  } catch {}
+  const t = text.toLowerCase()
+  const makesArtifact = /\b(create|write|make|generate|build|save)\b.{0,40}\b(file|script|html|page|document|note|code|program|py|python|txt|json|csv|image|chart|pdf)\b/.test(t)
+    || /\bhtml\b.{0,20}\b(that says|saying|which says|showing|with the text)\b/.test(t)
+  // A later step that OPERATES ON the artifact just made keeps the chain whole. Includes edit-family
+  // (append/replace/delete/rename) and consume-family (read/show/count/list/print/run) — anything that
+  // needs the file the first step created. Missing these split dependent chains (append/count) so the
+  // second unit ran blind and even hit the media "play"/"back" gates.
+  const thenUsesIt = /\b(open|run|execute|launch|view|screenshot|screen ?shot|capture|show|display|read|send|append|add to|edit|modify|change|replace|update|rename|move|delete|remove|count|print|list|convert|compress|zip)\b.{0,24}\b(it|that|the file|the script|the html|the page|the document|the note|the folder|the contents?|this|them|the (lines?|words?|output))\b/.test(t)
+    || /\b(then|and then|and|,)\b.{0,25}\b(open|run|execute|screenshot|capture|show|display|read|append|edit|replace|delete|rename|count|convert|print|list)\b/.test(t)
+    || /\bin (the )?browser\b/.test(t)
+  if (makesArtifact && thenUsesIt) {
+    return { multi: false, units: single, orchestration: true }
+  }
+
   // Bare-"and" handling: if it splits into 2+ clear DEVICE/TOOL commands, split deterministically
   // (no LLM) — this fixes "play music and what's my battery" without false-splitting "call mom and
   // dad" or conversational "explain X and why Y".

@@ -40,3 +40,11 @@ scripts/whisper_finetune/.venv/
 scripts/junior-daemon.json
 scripts/com.junior.daemon.plist
 vendor/
+
+# --- runtime memory (owner + third-party PII — never commit; lives in ~/.junior at runtime) ---
+src/memory/*.json
+
+# --- stray junk (do not commit) ---
+/~
+m7out.txt
+.wwebjs_auth.dead-*

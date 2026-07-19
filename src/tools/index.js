@@ -168,6 +168,21 @@ export const tools = [
   {
     type: 'function',
     function: {
+      name: 'summarizeMeeting',
+      description: "Turn a meeting or call transcript into structured notes (summary, decisions, action items with owners, key points). Use when the user pastes/provides a transcript or says 'summarize this meeting', 'notes from this call', 'what were the action items'. Runs locally.",
+      parameters: {
+        type: 'object',
+        properties: {
+          transcript: { type: 'string', description: 'The full meeting/call transcript text to summarise.' },
+          title:      { type: 'string', description: 'Optional meeting title/topic if known.' },
+        },
+        required: ['transcript'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'readFile',
       description: 'Read a file from disk — supports PDF, DOCX, XLSX, and plain text. Use the full absolute path.',
       parameters: {

@@ -147,6 +147,62 @@ app.get('/history-by-name/:name', async (req, res) => {
 
 // ── Send message ─────────────────────────────────────────────────────────────
 
+// PAIRING CODE re-link (the QR alternative): WhatsApp ▸ Linked Devices ▸ "Link with phone number"
+// takes an 8-char code — no second screen needed, works when the user is away from the Mac.
+app.get('/pair-code', async (req, res) => {
+  try {
+    const phone = String(req.query.phone || '').replace(/\D/g, '')
+    if (phone.length < 10) return res.status(400).json({ error: 'need ?phone=+91…' })
+    const client = getClient()
+    const code = await client.requestPairingCode(phone)
+    res.json({ code })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Number for a name from the LIVE chat list — WhatsApp chat ids literally carry it (<number>@c.us).
+// This is how "save Rohan's number from whatsapp" works without touching Contacts at all.
+app.get('/contact/:name', async (req, res) => {
+  try {
+    const name = String(req.params.name || '').toLowerCase()
+    const client = getClient()
+    const chats = await client.getChats()
+    const hit = chats.find(c => !c.isGroup && c.name && (
+      c.name.toLowerCase() === name || c.name.toLowerCase().includes(name) || name.includes(c.name.toLowerCase())))
+    if (!hit) return res.status(404).json({ error: 'no chat with that name', name })
+    const number = String(hit.id._serialized || '').replace(/@.*$/, '')
+    res.json({ chatName: hit.name, number: number.startsWith('+') ? number : '+' + number })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Download a chat's recent media (images/videos/docs) → ~/Downloads/junior_saved. Honest counts only.
+app.get('/download-media/:name', async (req, res) => {
+  try {
+    const name = String(req.params.name || '').toLowerCase()
+    const limit = Math.min(parseInt(req.query.limit, 10) || 10, 25)
+    const client = getClient()
+    const chats = await client.getChats()
+    const hit = chats.find(c => c.name && (c.name.toLowerCase().includes(name) || name.includes(c.name.toLowerCase())))
+    if (!hit) return res.status(404).json({ error: 'chat not found', name })
+    const msgs = await hit.fetchMessages({ limit: 60 })
+    const os = await import('os'); const path = await import('path'); const fs = await import('fs')
+    const out = path.join(os.homedir(), 'Downloads', 'junior_saved')
+    fs.mkdirSync(out, { recursive: true })
+    const saved = []
+    for (const m of msgs.filter(m => m.hasMedia).slice(-limit).reverse()) {
+      try {
+        const media = await m.downloadMedia()
+        if (!media?.data) continue
+        const ext = (media.mimetype || '').split('/')[1]?.split(';')[0] || 'bin'
+        const f = path.join(out, `wa_${hit.name.replace(/\W+/g, '_')}_${m.timestamp}.${ext}`)
+        fs.writeFileSync(f, Buffer.from(media.data, 'base64'))
+        saved.push(f)
+      } catch {}
+      if (saved.length >= limit) break
+    }
+    res.json({ chatName: hit.name, saved })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 app.post('/send', async (req, res) => {
   if (!isReady) return res.status(503).json({ error: 'not connected' })
   const { chatId, text } = req.body

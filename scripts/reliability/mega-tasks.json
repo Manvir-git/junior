@@ -1,0 +1,374 @@
+{
+ "_note": "THE 50 \u2014 every task class, natural phrasing, output-validity checked. Categories: files CRUD, folders, code-exec, shell, compute, system, fetch, send (text/emoji/link/file), media-video, media-music, screenshot, multi-step chains. sideEffect proves reality; expectReply validates content; send tests are capped at 3 real messages.",
+ "rejectGlobal": "\\b(i don'?t have a tool|no tool|i'?m not able to do that|cannot do that)\\b",
+ "tests": [
+  {
+   "id": "f01-create",
+   "cat": "files",
+   "command": "create a file at ~/junior_test/f01.txt that says fifty command test",
+   "sideEffect": "grep -qi 'fifty command test' ~/junior_test/f01.txt"
+  },
+  {
+   "id": "f02-read",
+   "cat": "files",
+   "command": "read the file ~/junior_test/f01.txt to me",
+   "expectReply": "fifty command test"
+  },
+  {
+   "id": "f03-append",
+   "cat": "files",
+   "command": "append the line second wave to ~/junior_test/f01.txt",
+   "sideEffect": "grep -qi 'second wave' ~/junior_test/f01.txt && grep -qi 'fifty' ~/junior_test/f01.txt"
+  },
+  {
+   "id": "f04-edit",
+   "cat": "files",
+   "command": "in ~/junior_test/f01.txt replace the word fifty with 50",
+   "sideEffect": "grep -q '50 command test' ~/junior_test/f01.txt"
+  },
+  {
+   "id": "f05-copy",
+   "cat": "files",
+   "command": "make a copy of ~/junior_test/f01.txt called ~/junior_test/f01_backup.txt",
+   "sideEffect": "grep -q '50 command test' ~/junior_test/f01_backup.txt"
+  },
+  {
+   "id": "f06-rename",
+   "cat": "files",
+   "command": "rename ~/junior_test/f01_backup.txt to ~/junior_test/f01_old.txt",
+   "sideEffect": "test -f ~/junior_test/f01_old.txt && ! test -f ~/junior_test/f01_backup.txt"
+  },
+  {
+   "id": "f07-delete",
+   "cat": "files",
+   "command": "delete the file ~/junior_test/f01_old.txt",
+   "sideEffect": "! test -f ~/junior_test/f01_old.txt"
+  },
+  {
+   "id": "f08-mkdir",
+   "cat": "files",
+   "command": "make a folder ~/junior_test/wave2",
+   "sideEffect": "test -d ~/junior_test/wave2"
+  },
+  {
+   "id": "f09-move",
+   "cat": "files",
+   "command": "move ~/junior_test/f01.txt into ~/junior_test/wave2",
+   "sideEffect": "test -f ~/junior_test/wave2/f01.txt"
+  },
+  {
+   "id": "f10-json",
+   "cat": "files",
+   "command": "create a json file ~/junior_test/cfg.json with keys app set to junior and version set to 2, then read it back",
+   "sideEffect": "python3 -c \"import json;d=json.load(open('$HOME/junior_test/cfg.json'));assert str(d.get('app'))=='junior'\"",
+   "expectReply": "junior"
+  },
+  {
+   "id": "f11-csv",
+   "cat": "files",
+   "command": "make a csv file ~/junior_test/nums.csv with a header n and the numbers 1 to 5 one per row, then count its lines",
+   "sideEffect": "test $(wc -l < ~/junior_test/nums.csv) -ge 5",
+   "expectReply": "6|five|5"
+  },
+  {
+   "id": "f12-lines",
+   "cat": "files",
+   "command": "how many lines does ~/junior_test/nums.csv have",
+   "expectReply": "5|6|five|six"
+  },
+  {
+   "id": "x01-py",
+   "cat": "exec",
+   "command": "write a python script ~/junior_test/sq.py that prints the squares of 1 to 5 and run it",
+   "expectReply": "25",
+   "sideEffect": "python3 ~/junior_test/sq.py | grep -q 25"
+  },
+  {
+   "id": "x02-js",
+   "cat": "exec",
+   "command": "create a node script ~/junior_test/add.js that logs 7 plus 8 and execute it",
+   "expectReply": "15|fifteen",
+   "sideEffect": "node ~/junior_test/add.js | grep -q 15"
+  },
+  {
+   "id": "x03-sh",
+   "cat": "exec",
+   "command": "write a bash script ~/junior_test/hi.sh that echoes junior-works and run it",
+   "expectReply": "junior-works",
+   "sideEffect": "test -f ~/junior_test/hi.sh"
+  },
+  {
+   "id": "x04-chain",
+   "cat": "exec",
+   "command": "write a python script ~/junior_test/gen.py that writes the word chained into ~/junior_test/gen_out.txt, run it, then read gen_out.txt",
+   "expectReply": "chained",
+   "sideEffect": "grep -q chained ~/junior_test/gen_out.txt"
+  },
+  {
+   "id": "x05-mdhtml",
+   "cat": "exec",
+   "command": "create a markdown file ~/junior_test/doc.md with heading Big Test, convert it to html using a shell command, then tell me the html file size",
+   "sideEffect": "test -f ~/junior_test/doc.md",
+   "expectReply": "\\d+"
+  },
+  {
+   "id": "s01-echo",
+   "cat": "shell",
+   "command": "run a shell command that prints the word shellwave",
+   "expectReply": "shellwave"
+  },
+  {
+   "id": "s02-top",
+   "cat": "shell",
+   "command": "which app is using the most cpu right now",
+   "expectReply": "[A-Za-z]+.*\\d+|cpu"
+  },
+  {
+   "id": "s03-du",
+   "cat": "shell",
+   "command": "how big is my junior_test folder",
+   "expectReply": "\\d+\\s?(k|m|g|b|kb|mb|bytes)"
+  },
+  {
+   "id": "s04-ping",
+   "cat": "shell",
+   "command": "ping google once and tell me the time it took",
+   "expectReply": "ms|millisecond|time="
+  },
+  {
+   "id": "s05-zip",
+   "cat": "shell",
+   "command": "zip the folder ~/junior_test/wave2 into ~/junior_test/wave2.zip",
+   "sideEffect": "test -f ~/junior_test/wave2.zip"
+  },
+  {
+   "id": "s06-env",
+   "cat": "shell",
+   "command": "what shell am I using",
+   "expectReply": "zsh|bash|sh"
+  },
+  {
+   "id": "c01-math",
+   "cat": "compute",
+   "command": "whats 18 percent of 5500",
+   "expectReply": "990"
+  },
+  {
+   "id": "c02-rev",
+   "cat": "compute",
+   "command": "reverse the text reliable junior",
+   "expectReply": "roinuj elbailer"
+  },
+  {
+   "id": "c03-b64",
+   "cat": "compute",
+   "command": "base64 encode the phrase all fifty green",
+   "expectReply": "YWxsIGZpZnR5IGdyZWVu"
+  },
+  {
+   "id": "c04-uuid",
+   "cat": "compute",
+   "command": "generate a uuid for me",
+   "expectReply": "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+  },
+  {
+   "id": "c05-pass",
+   "cat": "compute",
+   "command": "make me a random 16 character password",
+   "expectReply": "[A-Za-z0-9+/=!@#$%^&*_-]{12,}"
+  },
+  {
+   "id": "c06-hash",
+   "cat": "compute",
+   "command": "whats the md5 hash of the word junior",
+   "expectReply": "[0-9a-f]{32}"
+  },
+  {
+   "id": "c07-words",
+   "cat": "compute",
+   "command": "count the words in: reliability is earned not claimed",
+   "expectReply": "\\b5\\b|five"
+  },
+  {
+   "id": "y01-batt",
+   "cat": "system",
+   "command": "battery status",
+   "expectReply": "\\d{1,3}\\s?%|charged|charging"
+  },
+  {
+   "id": "y02-disk",
+   "cat": "system",
+   "command": "how much free space do I have",
+   "expectReply": "\\d+\\s?(gb|gi|tb|g)\\b|free"
+  },
+  {
+   "id": "y03-time",
+   "cat": "system",
+   "command": "date and time please",
+   "expectReply": "\\d{1,2}[:.]\\d{2}|july|jul|2026"
+  },
+  {
+   "id": "y04-wifi",
+   "cat": "system",
+   "command": "which wifi network am I on",
+   "expectReply": "ssid|wifi|network|[A-Za-z0-9_]{3,}"
+  },
+  {
+   "id": "y05-clip",
+   "cat": "system",
+   "command": "put the text clipboard-proof on my clipboard",
+   "sideEffect": "pbpaste | grep -q 'clipboard-proof'"
+  },
+  {
+   "id": "y06-clipread",
+   "cat": "system",
+   "command": "what is on my clipboard",
+   "expectReply": "clipboard-proof"
+  },
+  {
+   "id": "y07-dark",
+   "cat": "system",
+   "command": "turn on dark mode",
+   "expectReply": "dark|done|\u2713|enabled",
+   "restore": "osascript -e 'tell app \"System Events\" to tell appearance preferences to set dark mode to true' 2>/dev/null"
+  },
+  {
+   "id": "g01-findpdf",
+   "cat": "fetch",
+   "command": "find my newest pdf",
+   "expectReply": "\\.pdf"
+  },
+  {
+   "id": "g02-findres",
+   "cat": "fetch",
+   "command": "where is my resume",
+   "expectReply": "resume|Resume"
+  },
+  {
+   "id": "g03-shots",
+   "cat": "fetch",
+   "command": "show me my recent screenshots",
+   "expectReply": "\\.png|\\.jpg|screenshot|Screenshot|found|result"
+  },
+  {
+   "id": "g04-desk",
+   "cat": "fetch",
+   "command": "how many items are on my desktop",
+   "expectReply": "\\b\\d+\\b"
+  },
+  {
+   "id": "g05-weather",
+   "cat": "fetch",
+   "command": "current weather",
+   "expectReply": "\\d{1,2}\\s?\u00b0|\u00b0C|celsius|cloud|rain|clear|sunny|humid",
+   "web": true
+  },
+  {
+   "id": "m01-text",
+   "cat": "send",
+   "command": "whatsapp me the message: mega suite checkpoint reached \ud83d\ude80",
+   "expectReply": "DRY-RUN|\u2705|sent",
+   "send": true
+  },
+  {
+   "id": "m02-link",
+   "cat": "send",
+   "command": "find the github homepage link and whatsapp it to me",
+   "expectReply": "DRY-RUN|\u2705|sent",
+   "send": true
+  },
+  {
+   "id": "m03-note",
+   "cat": "send",
+   "command": "create a note file ~/junior_test/formanvir.txt saying suite done, then whatsapp me its contents with a checkmark emoji",
+   "expectReply": "DRY-RUN|\u2705|sent",
+   "sideEffect": "grep -qi 'suite done' ~/junior_test/formanvir.txt",
+   "send": true
+  },
+  {
+   "id": "v01-play",
+   "cat": "video",
+   "command": "play lofi girl on youtube",
+   "expectReply": "playing|\u25b6|youtube|opened",
+   "intrusive": true
+  },
+  {
+   "id": "v02-pause",
+   "cat": "video",
+   "command": "pause the video",
+   "expectReply": "paused|\u23f8",
+   "intrusive": true
+  },
+  {
+   "id": "v03-resume",
+   "cat": "video",
+   "command": "resume the video",
+   "expectReply": "playing|\u25b6|resumed",
+   "intrusive": true
+  },
+  {
+   "id": "v04-vol",
+   "cat": "video",
+   "command": "video volume 40 percent",
+   "expectReply": "40|volume|\ud83d\udd0a",
+   "intrusive": true
+  },
+  {
+   "id": "v05-speed",
+   "cat": "video",
+   "command": "play the video at 1.5x speed",
+   "expectReply": "1\\.5|speed|\u26a1",
+   "intrusive": true
+  },
+  {
+   "id": "u01-music",
+   "cat": "music",
+   "command": "play some punjabi music",
+   "expectReply": "playing|\u25b6|\u266a",
+   "intrusive": true
+  },
+  {
+   "id": "u02-pausem",
+   "cat": "music",
+   "command": "pause the music",
+   "expectReply": "paused|\u23f8",
+   "intrusive": true
+  },
+  {
+   "id": "u03-resumem",
+   "cat": "music",
+   "command": "resume music",
+   "expectReply": "playing|\u25b6|resumed",
+   "intrusive": true
+  },
+  {
+   "id": "u04-skip",
+   "cat": "music",
+   "command": "next song",
+   "expectReply": "next|skip|playing|\u25b6",
+   "intrusive": true
+  },
+  {
+   "id": "u05-stop",
+   "cat": "music",
+   "command": "stop the music",
+   "expectReply": "stopped|paused|\u23f9|\u23f8|done",
+   "intrusive": true
+  },
+  {
+   "id": "p01-shot",
+   "cat": "screenshot",
+   "command": "screenshot my screen and show me",
+   "wantImage": true,
+   "intrusive": true
+  },
+  {
+   "id": "p02-page",
+   "cat": "screenshot",
+   "command": "make an html page ~/junior_test/mega.html that says ALL SYSTEMS GO, open it in the browser, screenshot it and show me",
+   "wantImage": true,
+   "sideEffect": "grep -qi 'ALL SYSTEMS GO' ~/junior_test/mega.html",
+   "intrusive": true
+  }
+ ]
+}

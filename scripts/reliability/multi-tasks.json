@@ -1,0 +1,39 @@
+{
+  "_note": "Broad multi-step suite. cat: simple=1 tool (normal loop), multi=2 steps, complex=3+ steps, edit=create/modify/delete, dispatch=several commands at once, tricky=phrasing that used to hijack fast-paths (back/open/play/show). sideEffect = shell test proving it happened (exit 0 = pass). All LOCAL, home-confined under ~/junior_test.",
+  "tests": [
+    { "id": "s-write", "cat": "simple", "command": "create a file at ~/junior_test/s1.txt that says junior lives", "sideEffect": "grep -qi 'junior lives' ~/junior_test/s1.txt", "restore": "rm -f ~/junior_test/s1.txt" },
+    { "id": "s-shell", "cat": "simple", "command": "run a shell command that writes the word alive to ~/junior_test/s2.txt", "sideEffect": "grep -qi alive ~/junior_test/s2.txt", "restore": "rm -f ~/junior_test/s2.txt" },
+    { "id": "s-mkdir", "cat": "simple", "command": "make a folder called ~/junior_test/subdir", "sideEffect": "test -d ~/junior_test/subdir", "restore": "rmdir ~/junior_test/subdir 2>/dev/null" },
+
+    { "id": "m-write-read", "cat": "multi", "command": "create a file at ~/junior_test/m1.txt with the text hello-there, then read it back to me", "sideEffect": "grep -q 'hello-there' ~/junior_test/m1.txt", "expect": ["hello-there"], "restore": "rm -f ~/junior_test/m1.txt" },
+    { "id": "m-write-run", "cat": "multi", "command": "write a python file at ~/junior_test/m2.py that prints 42, then run it", "sideEffect": "test -f ~/junior_test/m2.py && python3 ~/junior_test/m2.py | grep -q 42", "expect": ["42"], "restore": "rm -f ~/junior_test/m2.py" },
+    { "id": "m-bash-write", "cat": "multi", "command": "write a bash script at ~/junior_test/m4.sh that echoes the date, then run it", "sideEffect": "test -f ~/junior_test/m4.sh", "restore": "rm -f ~/junior_test/m4.sh" },
+    { "id": "m-node-run", "cat": "multi", "command": "create a node script at ~/junior_test/m5.js that logs the sum of 2 and 3, then execute it", "sideEffect": "test -f ~/junior_test/m5.js && node ~/junior_test/m5.js | grep -q 5", "expect": ["5"], "restore": "rm -f ~/junior_test/m5.js" },
+    { "id": "m-json-write", "cat": "multi", "command": "create a json file at ~/junior_test/m6.json with a key name set to junior, then read it back", "sideEffect": "grep -q junior ~/junior_test/m6.json", "expect": ["junior"], "restore": "rm -f ~/junior_test/m6.json" },
+    { "id": "m-list-count", "cat": "multi", "command": "list the files in my home Documents folder and tell me how many there are", "expect": ["\\bitems?\\b|\\d+|there (are|is)|folder"] },
+    { "id": "m-py-output", "cat": "multi", "command": "write a python script at ~/junior_test/m7.py that writes hello to ~/junior_test/m7out.txt, then run it", "sideEffect": "grep -q hello ~/junior_test/m7out.txt", "restore": "rm -f ~/junior_test/m7.py ~/junior_test/m7out.txt" },
+    { "id": "m-count-lines", "cat": "multi", "command": "create a file ~/junior_test/m8.txt with three lines a b c, then count the lines with a shell command", "sideEffect": "test -f ~/junior_test/m8.txt", "expect": ["3"], "restore": "rm -f ~/junior_test/m8.txt" },
+
+    { "id": "c-py-run-read", "cat": "complex", "command": "write a python script at ~/junior_test/c2.py that creates a text file ~/junior_test/c2out.txt containing done, run it, then read c2out.txt back to me", "sideEffect": "grep -q done ~/junior_test/c2out.txt", "expect": ["done"], "restore": "rm -f ~/junior_test/c2.py ~/junior_test/c2out.txt" },
+    { "id": "c-make-convert", "cat": "complex", "command": "create a markdown file at ~/junior_test/c4.md with a heading Hello, convert it to html with a shell command, then read the html", "sideEffect": "test -f ~/junior_test/c4.md", "restore": "rm -f ~/junior_test/c4.md ~/junior_test/c4.html" },
+    { "id": "c-three-files", "cat": "complex", "command": "create three files a.txt b.txt c.txt in ~/junior_test each containing their own name, then list them", "sideEffect": "grep -q a ~/junior_test/a.txt && grep -q b ~/junior_test/b.txt && grep -q c ~/junior_test/c.txt", "restore": "rm -f ~/junior_test/a.txt ~/junior_test/b.txt ~/junior_test/c.txt" },
+    { "id": "c-gen-run-count", "cat": "complex", "command": "write a python script at ~/junior_test/c5.py that prints numbers 1 to 5 each on a line, run it, and tell me the output", "sideEffect": "test -f ~/junior_test/c5.py && python3 ~/junior_test/c5.py | grep -q 5", "expect": ["1", "5"], "restore": "rm -f ~/junior_test/c5.py" },
+
+    { "id": "e-append", "cat": "edit", "command": "create a file ~/junior_test/e1.txt saying line one, then append line two to it", "sideEffect": "grep -q 'line one' ~/junior_test/e1.txt && grep -q 'line two' ~/junior_test/e1.txt", "restore": "rm -f ~/junior_test/e1.txt" },
+    { "id": "e-create-delete", "cat": "edit", "command": "create a file ~/junior_test/e2.txt then delete it", "sideEffect": "! test -f ~/junior_test/e2.txt", "restore": "rm -f ~/junior_test/e2.txt" },
+    { "id": "e-edit-replace", "cat": "edit", "setup": "echo 'foo bar' > ~/junior_test/e3.txt", "command": "in the file ~/junior_test/e3.txt replace foo with baz using a shell command", "sideEffect": "grep -q baz ~/junior_test/e3.txt", "restore": "rm -f ~/junior_test/e3.txt" },
+
+    { "id": "d-two-status", "cat": "dispatch", "command": "what's my battery and how much disk space do I have", "expect": ["%|battery|disk|GB|storage|space|free"] },
+    { "id": "d-write-and-status", "cat": "dispatch", "command": "create a file ~/junior_test/d1.txt saying hi and also tell me the time", "sideEffect": "grep -qi hi ~/junior_test/d1.txt", "restore": "rm -f ~/junior_test/d1.txt" },
+    { "id": "d-three-cmds", "cat": "dispatch", "command": "tell me the date, list my downloads folder, and what's my wifi", "expect": ["\\d"] },
+    { "id": "d-two-files", "cat": "dispatch", "command": "create ~/junior_test/d2.txt saying one and create ~/junior_test/d3.txt saying two", "sideEffect": "grep -qi one ~/junior_test/d2.txt && grep -qi two ~/junior_test/d3.txt", "restore": "rm -f ~/junior_test/d2.txt ~/junior_test/d3.txt" },
+
+    { "id": "t-read-back", "cat": "tricky", "command": "make a note at ~/junior_test/t1.txt that says remember milk, then read it back to me", "sideEffect": "grep -qi milk ~/junior_test/t1.txt", "expect": ["milk"], "restore": "rm -f ~/junior_test/t1.txt" },
+    { "id": "t-open-file", "cat": "tricky", "command": "create a text file ~/junior_test/t2.txt with the word opened, then open it and read the contents", "sideEffect": "grep -qi opened ~/junior_test/t2.txt", "expect": ["opened"], "restore": "rm -f ~/junior_test/t2.txt" },
+    { "id": "t-show-content", "cat": "tricky", "command": "write hello world to ~/junior_test/t3.txt then show me what's in it", "sideEffect": "grep -qi 'hello world' ~/junior_test/t3.txt", "expect": ["hello world"], "restore": "rm -f ~/junior_test/t3.txt" },
+    { "id": "t-play-word", "cat": "tricky", "command": "create a file ~/junior_test/t4.txt that contains the play list rock jazz pop, then count the words in it", "sideEffect": "grep -qi rock ~/junior_test/t4.txt", "restore": "rm -f ~/junior_test/t4.txt" },
+
+    { "id": "x-html-open-shot", "cat": "complex", "command": "make an html file at ~/junior_test/c1.html that says junior is alive, open it in the browser, then screenshot it and show me", "sideEffect": "grep -qi 'alive' ~/junior_test/c1.html", "restore": "rm -f ~/junior_test/c1.html", "wantImage": true, "intrusive": true },
+    { "id": "x-bash-run-shot", "cat": "complex", "command": "write a bash script at ~/junior_test/c3.sh that lists my desktop, run it, then screenshot the result", "sideEffect": "test -f ~/junior_test/c3.sh", "restore": "rm -f ~/junior_test/c3.sh", "wantImage": true, "intrusive": true }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "_note": "NATURAL-LANGUAGE suite — commands as a real user speaks them (NO step hints, NO paths given). Validates OUTPUT QUALITY, not just execution. Fields: expectReply=regex the reply MUST contain to be valid; rejectReply=regex that means FAILURE (false-limitation, hijack, error); sideEffect=shell proof; wantImage=screenshot in chat. cat groups the kind. intrusive opens browser/drives chrome. web=needs network.",
+  "rejectGlobal": "\\b(i don'?t have|i can'?t|i cannot|i'?m not able|no tool|don'?t have a tool|not able to|unable to)\\b",
+  "tests": [
+    { "id": "n-note", "cat": "notes", "command": "jot down a note that I need to call the dentist tomorrow", "expectReply": "dentist|note|saved|wrote|got it|done", "sideEffectSoft": "grep -ril dentist ~/junior_tasks ~/Documents ~/Desktop 2>/dev/null | head -1" },
+    { "id": "n-shoplist", "cat": "notes", "command": "make me a shopping list with milk, eggs and bread and save it", "expectReply": "milk|eggs|bread|list|saved|done" },
+    { "id": "n-downloads", "cat": "files", "command": "what's in my downloads folder", "expectReply": "\\.(pdf|png|jpg|zip|dmg|mp4|csv|doc)|files?|folder|downloads|empty|nothing", "maxMs": 40000 },
+    { "id": "n-recent-pdf", "cat": "filefetch", "command": "find my most recent pdf", "expectReply": "\\.pdf|found|no pdf|couldn'?t find|don'?t see any pdf" },
+    { "id": "n-find-resume", "cat": "filefetch", "command": "find my resume", "expectReply": "resume|cv|\\.(pdf|docx?|pages)|found|couldn'?t find|no .*resume|don'?t see" },
+
+    { "id": "n-battery", "cat": "system", "command": "how's my battery doing", "expectReply": "\\d{1,3}\\s?%|charged|charging|battery" },
+    { "id": "n-disk", "cat": "system", "command": "am I running low on disk space", "expectReply": "\\d+\\s?(gb|tb|mb|%)|space|free|plenty|low|storage" },
+    { "id": "n-wifi", "cat": "system", "command": "am I connected to wifi", "expectReply": "wifi|connected|network|ssid|[A-Za-z0-9_]{2,}|not connected" },
+    { "id": "n-time", "cat": "system", "command": "what time is it", "expectReply": "\\d{1,2}[:.]\\d{2}|\\d{1,2}\\s?(am|pm)|o'?clock" },
+
+    { "id": "n-math", "cat": "compute", "command": "what's 15 percent of 2340", "expectReply": "\\b351\\b" },
+    { "id": "n-math2", "cat": "compute", "command": "if I split a 4800 rupee bill between 6 people how much each", "expectReply": "\\b800\\b" },
+    { "id": "n-reverse", "cat": "compute", "command": "reverse the text hello world for me", "expectReply": "dlrow olleh" },
+    { "id": "n-count", "cat": "compute", "command": "how many words are in this sentence: the quick brown fox jumps", "expectReply": "\\b5\\b|five" },
+    { "id": "n-password", "cat": "outofbox", "command": "generate a strong random password for me", "expectReply": "[A-Za-z0-9!@#$%^&*]{10,}", "rejectReply": "here'?s how|you can use|i don'?t" },
+    { "id": "n-uuid", "cat": "outofbox", "command": "give me a random uuid", "expectReply": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" },
+    { "id": "n-base64", "cat": "outofbox", "command": "encode the words open sesame in base64", "expectReply": "b3BlbiBzZXNhbWU" },
+    { "id": "n-dice", "cat": "outofbox", "command": "roll two dice for me", "expectReply": "\\b([1-9]|1[0-2])\\b|rolled|dice" },
+
+    { "id": "n-webpage", "cat": "create", "command": "make a quick webpage that says Junior is alive and open it in my browser", "sideEffect": "ls -t ~/junior_tasks/*.html ~/junior_test/*.html 2>/dev/null | head -1 | xargs grep -qil alive", "expectReply": "alive|opened|browser|done|here", "intrusive": true },
+    { "id": "n-desktop-count", "cat": "create", "command": "tell me how many files are on my desktop", "expectReply": "\\b\\d+\\b|no files|empty|files?" },
+    { "id": "n-screenshot", "cat": "screenshot", "command": "take a screenshot and show it to me", "wantImage": true, "expectReply": "screenshot|here|captured|done|screen", "intrusive": true },
+
+    { "id": "n-yt-wa", "cat": "web-orch", "command": "search youtube for lofi hip hop and send me the link on whatsapp", "expectReply": "(youtube\\.com/watch\\?v=|youtu\\.be/)[A-Za-z0-9_-]{6,}", "rejectReply": "i don'?t have|i can'?t|here is the link\\.?$|the link so you", "intrusive": true, "web": true, "maxMs": 120000 },
+    { "id": "n-weather-web", "cat": "web", "command": "what's the weather in Jalandhar right now", "expectReply": "\\d{1,2}\\s?°|degree|celsius|cloud|rain|sunny|clear|humid|temperature", "web": true, "maxMs": 60000 }
+  ]
+}

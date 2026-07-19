@@ -3,6 +3,7 @@ const { Client, LocalAuth } = pkg
 import qrcode from 'qrcode-terminal'
 import fs from 'fs'
 import path from 'path'
+import { execSync } from 'child_process'
 
 // ── Singleton client ──────────────────────────────────────────────────────────
 const client = new Client({
@@ -43,11 +44,24 @@ client.on('loading_screen', (percent, message) => {
 client.on('qr', (qr) => {
   console.log('[whatsapp] scan QR to connect:')
   qrcode.generate(qr, { small: true })
+  // ALSO render the QR as a PNG the api can DELIVER to the user's chat. The terminal QR looped
+  // invisibly for TWO DAYS once (Jul 4–6) — a QR nobody can see is a QR nobody scans.
+  ;(async () => {
+    try {
+      const QR = await import('qrcode')
+      const { homedir } = await import('os')
+      const path = `${homedir()}/.junior/wa_qr.png`
+      await QR.toFile(path, qr, { width: 480, margin: 2 })
+      console.log(`[whatsapp] QR also saved to ${path} (for delivery to the app chat)`)
+    } catch (e) { console.log('[whatsapp] QR png render failed:', e.message) }
+  })()
 })
 
 client.on('ready', async () => {
   const info = client.info
   console.log(`[whatsapp] ready — connected as ${info?.pushname || info?.wid?.user || 'unknown'}`)
+  // session healthy → stale QR must not linger (the watchdog reads its mtime as "needs scan")
+  try { const { unlinkSync } = await import('fs'); const { homedir } = await import('os'); unlinkSync(`${homedir()}/.junior/wa_qr.png`) } catch {}
   fire(_readyHandlers)
 })
 
@@ -95,15 +109,45 @@ client.on('change_state', _stamp)
 
 let _reviving = false
 let _reviveFails = 0
+let _unpairedSince = 0
+
+function killOrphanChromium() {
+  // The orphan Chromium does NOT die with our process group (verified live: zombies held the
+  // profile lock across pm2 restarts for DAYS). Killing it + clearing Singleton locks BEFORE
+  // re-initialising is what prevents the "browser is already running" deadlock in the first
+  // place — the old code only did this AFTER 3 failed revives, so every revive cycle first
+  // collided with the orphan, burned a restart, and looped (237 restarts observed 2026-07-18).
+  try {
+    execSync('pkill -f "wwebjs_auth" 2>/dev/null; sleep 1', { shell: '/bin/bash' })
+    execSync('rm -f .wwebjs_auth/session/Singleton* 2>/dev/null')
+  } catch {}
+}
+
 async function reviveClient(reason) {
   if (_reviving || _destroying) return
   _reviving = true
   console.warn(`[whatsapp] watchdog: ${reason} — reinitializing client`)
+
+  // UNPAIRED means the phone genuinely un-linked this session — no amount of reinitializing
+  // reconnects it without a fresh QR scan. Hammering initialize() just restart-loops (and told
+  // the user nothing). Surface a QR-needed signal ONCE and back off hard instead of looping.
+  if (/state=UNPAIRED/i.test(reason)) {
+    if (!_unpairedSince) {
+      _unpairedSince = Date.now()
+      console.error('[whatsapp] session is UNPAIRED — a QR re-link is required; not restart-looping. Emitting qr-needed.')
+      try { fire(_disconnectedHandlers, 'UNPAIRED') } catch {}
+    }
+    _reviving = false
+    return   // the qr event handler (below) delivers the QR to chat; watchdog will re-check later
+  }
+
+  killOrphanChromium()
   try { await client.destroy() } catch {}
   await new Promise(r => setTimeout(r, 3000))
   try {
     await client.initialize()
     _reviveFails = 0
+    _unpairedSince = 0
   } catch (e) {
     console.error('[whatsapp] revive failed:', e.message)
     _reviveFails++
@@ -114,8 +158,15 @@ async function reviveClient(reason) {
     // cleanup: pm2 restarts us fresh, the orphan dies with the process group, LocalAuth re-links
     // with no QR. Exit after 3 consecutive failures or on the known-fatal message.
     if (_reviveFails >= 3 || /browser is already running/i.test(e.message)) {
-      console.error(`[whatsapp] revive is deadlocked (${_reviveFails} fails) — exiting for a clean pm2 restart (no QR needed, session persists)`)
-      try { const { execSync } = await import('child_process'); execSync('rm -f .wwebjs_auth/session/Singleton* 2>/dev/null') } catch {}
+      console.error(`[whatsapp] revive is deadlocked (${_reviveFails} fails) — killing orphan Chromium + exiting for a clean pm2 restart`)
+      // The orphan Chromium does NOT die with our process group (verified live: zombies held the
+      // profile lock across pm2 restarts for DAYS). Kill every process using our user-data-dir
+      // explicitly, then clear the Singleton locks — THIS is what makes the session persistent.
+      try {
+        const { execSync } = await import('child_process')
+        execSync('pkill -f "wwebjs_auth" 2>/dev/null; sleep 1', { shell: '/bin/bash' })
+        execSync('rm -f .wwebjs_auth/session/Singleton* 2>/dev/null')
+      } catch {}
       process.exit(1)
     }
   }

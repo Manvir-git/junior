@@ -94,20 +94,34 @@ async function callOllamaModel(model, messages, tools = null, temperature = 0, k
 
 // Streaming variant — calls onChunk(text) for each token as it arrives.
 // Returns the same shape as callOllamaModel so callers are interchangeable.
-async function callOllamaStream(model, messages, tools = null, onChunk = null, temperature = 0) {
+async function callOllamaStream(model, messages, tools = null, onChunk = null, temperature = 0, think = undefined) {
   const clean = sanitiseMessages(messages)
   const body = { model, messages: clean, stream: true, keep_alive: '10m', options: { temperature } }
+  // think:false kills the hidden CoT channel. The stream path never supported this, so the MAIN
+  // conversational call was silently generating 140–550 thinking tokens (~2.5–10s at ~55 t/s)
+  // before every one-sentence answer. Callers opt out per-call; default keeps model behavior.
+  if (think === false) body.think = false
   if (tools?.length > 0) body.tools = tools
 
   console.log(`[ollama] stream | model: ${model} | tools: ${tools?.length ?? 0}`)
 
-  const res = await fetch(OLLAMA_URL + '/api/chat', {
+  let res = await fetch(OLLAMA_URL + '/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(120000),
   })
 
+  if (!res.ok && body.think !== undefined) {
+    // A configured brain that predates/rejects the think param → strip it and retry once.
+    const errText = await res.text().catch(() => '')
+    if (/think/i.test(errText)) {
+      delete body.think
+      res = await fetch(OLLAMA_URL + '/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(120000) })
+    } else {
+      throw new Error(`Ollama error: ${res.status}${errText ? ` — ${errText.slice(0, 120)}` : ''}`)
+    }
+  }
   if (!res.ok) {
     const errText = await res.text().catch(() => '')
     throw new Error(`Ollama error: ${res.status}${errText ? ` — ${errText.slice(0, 120)}` : ''}`)
@@ -214,7 +228,7 @@ async function callLLM(messages, tools = null, model = MODELS.GEMMA, temperature
     return callClaudeModel(model, messages, temperature)
   }
   if (onChunk) {
-    return callOllamaStream(model, messages, tools, onChunk, temperature)
+    return callOllamaStream(model, messages, tools, onChunk, temperature, opts.think)
   }
   return callOllamaModel(model, messages, tools, temperature, '10m', opts.maxTokens, opts.think)
 }

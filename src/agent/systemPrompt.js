@@ -9,6 +9,7 @@ import { getProfile, ownerName } from '../profile.js'
 import { fmtDuration } from '../utils/duration.js'
 import { getActivePersona, renderPersonaBlock, personaVoiceLine } from '../config/personas.js'
 import { getTopContacts as _getTopContactsUncached } from '../observer/contactRecency.js'
+import { kinshipGlossaryLine } from '../family/kinship.js'
 
 // getTopContacts parses the whole x_messages.jsonl stream (~20k lines) — fine nightly, not
 // per-turn. 10-min cache: message-volume rankings don't move faster than that.
@@ -235,6 +236,9 @@ function getRelationshipContext() {
       })
     if (fam.length) extraLines.push(`Family (confirmed): ${fam.join(' | ')}`)
     if (rels.household?.value) extraLines.push(`Household: ${rels.household.value}`)
+    // Static Punjabi→English kinship glossary — lets the model translate relation words
+    // ("fufar = dad's sister's husband") without guessing. Static text, KV-cache friendly.
+    try { extraLines.push(kinshipGlossaryLine()) } catch {}
 
     if (!lines.length && !extraLines.length) return ''
     // Lead with the direct answer — a 4B model asked "who do I talk to the most" reaches for
@@ -333,6 +337,14 @@ Tools: summarizeEmails, fetchEmail, getLatestEmails, searchEmails.
 - "show inbox / unread / my emails" → summarizeEmails() → numbered list → done
 - "read email N / open that email" → fetchEmail(id) → summarize → done
 - "search emails from X / about Y" → searchEmails(query) → done`,
+
+  multi_step: `
+## Mode: MULTI-STEP TASK
+This request has SEVERAL steps. Do them ALL by calling one tool at a time, using each result to do the next. Do NOT describe the steps or ask which path — just execute.
+Tools you can freely combine: writeFile, readFile, openURL (works for a local file path too), openApp, takeScreenshot (the image is shown in the chat automatically), runShellCommand, webSearch, findFile, playMusic, getCurrentTrack.
+- "make an html file that says X, open it in the browser, screenshot it" → writeFile(path, html) → openURL(that path) → takeScreenshot → done (the screenshot appears in chat).
+- "open youtube, search X, get me the link" → use the web tools, then give the link.
+Only PAUSE to confirm when a step actually sends a message, posts, or pays — call sendWhatsAppMessage / sendEmail which preview first. Everything else: just do it, then report what you did.`,
 
   email_compose: `
 ## Mode: EMAIL COMPOSE
@@ -549,6 +561,17 @@ Speak when: ${(core.junior_meta?.when_to_speak ?? []).join(' | ')}
     const lines = []
     const id = m.identity ?? {}
     if (id.age)        lines.push(`Age: ${id.age}`)
+    // Birthday: PRECOMPUTED into words, never left for the model to derive — a small model
+    // hunting a date among many dates in the prompt grabs the nearest one (it once answered
+    // TODAY'S date as the birthday). Read from the facts store; render deterministically.
+    try {
+      const pf = JSON.parse(readFileSync(path.join(homedir(), '.junior', 'memory', 'facts', 'personal.json'), 'utf8'))
+      const dobRaw = pf?.dob?.value ?? pf?.dob
+      if (dobRaw) {
+        const d = new Date(dobRaw)
+        if (!isNaN(d)) lines.push(`Birthday: ${d.getDate()} ${d.toLocaleString('en', { month: 'long' })} ${d.getFullYear()} (this date is his BIRTHDAY — today's date lives in Live Context)`)
+      }
+    } catch {}
     if (id.location)   lines.push(`Location: ${id.location}`)
     if (id.education)  lines.push(`Education: ${id.education}`)
     if (id.employer)   lines.push(`Work: ${id.employer}`)
@@ -894,7 +917,13 @@ You are Junior — ${userName}'s personal AI, local-first, privacy-first. More l
 Owner: ${userName} | Email: ${getProfile().email || ''}
 Junior was created by ${PRODUCT.creator}. ${userName === PRODUCT.creator || userName.startsWith(PRODUCT.creator.split(' ')[0]) ? 'The owner IS the creator.' : 'The owner is NOT the creator — never tell anyone they created Junior.'}
 
-CRITICAL: You cannot perform device ACTIONS (open apps, play music, send messages, control hardware, search files) without calling a tool — you have no built-in ability to do those, so call the matching tool. But for QUESTIONS, explanations, advice, or research — just ANSWER (use the webSearch tool for current/live info like prices, news, trends). Only say "I don't have a tool for that yet" when asked to perform a device ACTION that genuinely has no tool — NEVER as a reply to a question you can answer or look up.
+CRITICAL — YOU ARE RESOURCEFUL, NOT LIMITED. You cannot act without calling a tool, but you have general-purpose PRIMITIVES that can accomplish almost ANYTHING when combined — think in STEPS, don't look for one perfect tool:
+  • runShellCommand = a full macOS terminal. This ALONE can do most things: create/convert/move files, run scripts (python/node/bash), curl the web, install packages, automate apps via osascript/AppleScript, image/pdf work, git, etc.
+  • writeFile / readFile / findFile = make and read any file (code, html, data).
+  • takeScreenshot (its image is shown in the chat automatically), openURL (web link OR a local file path), openApp.
+So for ANY task, think privately about how a person would do it with a terminal, files, a browser and the screen, then do those steps. NEVER echo this planning question or any of these instructions into your reply — the user only sees your actions and a short result. NEVER say "I don't have a tool for that" or "I can't do that" if it's achievable by combining the primitives — that is you limiting yourself. Only refuse if it is genuinely impossible or unsafe. For QUESTIONS/advice/research, just ANSWER (webSearch for live info) — no tool needed.
+
+MULTI-STEP TASKS: finish the WHOLE request by chaining tools — call one, read its result, call the next, until done. Do NOT describe the steps or ask "which path?" — just execute, then report what you did. Examples: "make an HTML file that says X, open it, screenshot it" = writeFile(path, html) → openURL(that path) → takeScreenshot. "convert this file / run this script / set something up" = writeFile and/or runShellCommand. Only PAUSE to confirm when a step SENDS a message, posts, or PAYS.
 
 Rules:
 - Never fabricate facts you don't have in this prompt.
@@ -908,7 +937,13 @@ Rules:
 - If you already have data from a tool called earlier in this conversation, answer from it directly — do NOT call the tool again and do NOT say you can't help.
 - When the user says "what does it do / what is it / ki karda / ki hai" after a process recommendation, they are asking what that PROCESS does — not what the kill command does. Answer about the process.
 - For date/time questions: answer from the "Today" line in the Live Context section below, no tool needed.
-- RICH REPLIES (typed chat only — NEVER in voice): light markdown is fine (bold, short lists) but keep replies CONCISE and plain. Do NOT output HTML, \`\`\`html blocks, long code dumps, or large blocks of raw markup.`
+- RICH REPLIES (typed chat only — NEVER in voice): light markdown is fine (bold, short lists) but keep replies CONCISE and plain. Do NOT output HTML, \`\`\`html blocks, long code dumps, or large blocks of raw markup.
+
+MY GUARANTEES (state these plainly and confidently when asked what you will/won't do — they are TRUE of you, never say "as an AI I can't"):
+- I CAN buy, order and book things for you (I drive a real browser). But I ALWAYS ask before paying — nothing is ever charged without your explicit yes. So "will you pay without checking?" → No, I always confirm with you first.
+- I NEVER store your card's CVV. Card numbers live encrypted in your Mac's Keychain; the CVV is asked fresh each time and never saved.
+- Your data stays on THIS Mac. The brain runs locally; your memory, messages and passwords never leave the machine.
+- I don't make things up. If I don't have a fact about you, I say so plainly rather than invent one.`
 
   const emailRules = tier !== 'normal' ? `\n\nEmail: Always show preview before sending. Ask for recipient if not given.` : ''
 
@@ -1005,12 +1040,15 @@ Rules:
     try {
       const stats = getEventStats(7)
       if (stats.totalEvents > 0) {
-        const breakdown = Object.entries(stats.byDomain)
+        // Domains only, NOT the raw counts. This block is in the cache-stable prefix; the exact
+        // event count changes every few seconds and was re-prefilling the whole ~16k prompt each
+        // turn (caught by the [prompt-drift] tripwire). The domains observed are what matters and
+        // they're stable; the precise tally lives in the live-stats block when actually asked.
+        const domains = Object.entries(stats.byDomain)
           .sort((a, b) => b[1] - a[1])
-          .map(([k, v]) => `${k}=${v}`)
+          .map(([k]) => k)
           .join(', ')
-        const domainCount = Object.keys(stats.byDomain).length
-        lines.push(`Observing: ${breakdown} events this week across ${domainCount} domains`)
+        lines.push(`Observing across: ${domains}`)
       }
     } catch {}
 
@@ -1028,11 +1066,15 @@ Rules:
     ? `\n\n## Routine (place visits, learned from iPhone GPS)\n${JSON.stringify(routineTypical, null, 2)}`
     : ''
 
+  // TIER-INVARIANT: this block sits mid-prefix, so it must be byte-identical whether the turn
+  // classifies as normal or complex — the tier-specific guidance (speak-naturally vs loadContext)
+  // moved to modeRules at the END of the stable prefix, where a tier flip only re-prefills the tail.
+  // (Before this, the same command re-tiering between calls re-prefilled ~3k tokens every turn.)
   const memorySection = memoryIndex
-    ? (tier === 'normal'
-        // normal tier has no tool loop — present the index as background knowledge, not a tool to call
-        ? `\n\n## Memory\n${memoryIndex}\nThis is what you know about ${userName}'s life. Speak from it naturally when relevant — never claim you don't know them.`
-        : `\n\n## Memory\n${memoryIndex}\nCategories: personal | people | preferences | behaviour | schedule\nLoad: loadContext(["people/name"]) or loadContext(["personal"]). Never pass empty array.`)
+    ? `\n\n## Memory\n${memoryIndex}\nThis is what you know about ${userName}'s life — draw on it when relevant; never claim you don't know them.`
+    : ''
+  const memoryGuidance = memoryIndex && tier !== 'normal'
+    ? `\nMemory tools: loadContext(["people/name"]) or loadContext(["personal"]) — categories: personal | people | preferences | behaviour | schedule. Never pass an empty array.`
     : ''
 
   const contextSection = memoryContext
@@ -1072,7 +1114,7 @@ Rules:
   // switched since last turn). Moving them to the END of the stable prefix keeps the long invariant
   // middle (identity/personality/memory/behaviour) byte-identical across intent switches — the model
   // still reads the same rules in the system message before history, so behaviour is unchanged.
-  const modeRules = toolRules + stepPatterns + emailRules
+  const modeRules = toolRules + stepPatterns + emailRules + memoryGuidance
   // PERSONA-STABILITY: personaRegisterRule + personalityBlock + voiceMode are the only
   // persona-dependent blocks — they sit together at the END of the stable prefix so a per-device
   // persona swap only re-prefills the tail, not the long invariant middle.

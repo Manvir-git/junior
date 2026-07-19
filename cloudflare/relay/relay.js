@@ -38,8 +38,10 @@ function safeEqual(a, b) {
 }
 
 async function authorized(url, env) {
-  // Enforcement is off until the secret is set — keeps the relay working through the rollout.
-  if (!env.RELAY_SECRET) return true;
+  // FAIL CLOSED: no secret configured → deny. (The rollout grace period is over; an open relay
+  // is exactly the "anyone with the URL joins" exposure. Set RELAY_SECRET as a wrangler secret
+  // before deploying: `wrangler secret put RELAY_SECRET`.)
+  if (!env.RELAY_SECRET) { console.error("[relay] RELAY_SECRET unset — refusing all connections"); return false; }
   const room = url.searchParams.get("room") || "";
   const t = url.searchParams.get("t") || "";
   const auth = (url.searchParams.get("auth") || "").toLowerCase();
@@ -98,7 +100,9 @@ export default {
     // SIGNS the push (its .p8 key never leaves the Mac) and POSTs it here; this Worker forwards it to APNs
     // from Cloudflare's (unblocked) network. Gated by the shared RELAY_SECRET. No message content is stored.
     if (path === "/apns" && request.method === "POST") {
-      if (env.RELAY_SECRET && request.headers.get("x-relay-secret") !== env.RELAY_SECRET)
+      // FAIL CLOSED: unconditional secret check. No secret set (or a wrong one) → 401, never an
+      // open push relay to Apple.
+      if (!env.RELAY_SECRET || request.headers.get("x-relay-secret") !== env.RELAY_SECRET)
         return new Response("unauthorized", { status: 401 });
       let body;
       try { body = await request.json(); } catch { return new Response("bad json", { status: 400 }); }

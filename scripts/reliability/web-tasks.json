@@ -1,0 +1,21 @@
+{
+  "_comment": "WEB reliability proof suite. These drive a REAL browser, so they run ONLY when Manvir is asleep / away (the Mac needs focus). The runner (web-run.js) refuses to start if the screen is active unless --force. Each task: a natural command + a 'expect' the reply/outcome must satisfy. SAFE by construction — no purchases, no sends, no destructive actions; the riskiest is 'add to cart then STOP before paying'.",
+  "categories": {
+    "video-control": "control a playing web video (the everyday 'TV remote over Wi-Fi' case)",
+    "navigate": "open a site and reach a destination",
+    "extract": "read a fact off a page",
+    "shop-safe": "search a product, add to cart, STOP before pay"
+  },
+  "tasks": [
+    { "id": "yt-open-play",    "cat": "video-control", "setup": "open youtube.com and play any trending video", "command": "pause the video",               "expect": ["paused"] },
+    { "id": "yt-seek",        "cat": "video-control", "command": "skip forward 30 seconds",                                                              "expect": ["forward"] },
+    { "id": "yt-speed",       "cat": "video-control", "command": "set speed to 2x",                                                                      "expect": ["speed", "2"] },
+    { "id": "yt-captions",    "cat": "video-control", "command": "turn on captions",                                                                     "expect": ["captions on", "no-captions"] },
+    { "id": "yt-volume",      "cat": "video-control", "command": "make it louder",                                                                       "expect": ["volume"] },
+    { "id": "yt-play",        "cat": "video-control", "command": "play the video",                                                                       "expect": ["playing"] },
+    { "id": "wiki-open",      "cat": "navigate",      "command": "open the wikipedia page for the eiffel tower",                                         "expect": ["eiffel"] },
+    { "id": "wiki-extract",   "cat": "extract",       "command": "how tall is the eiffel tower according to that page?",                                 "expect": ["330", "300", "metre", "meter", "m\\b", "ft"] },
+    { "id": "gh-stars",       "cat": "extract",       "command": "how many stars does the facebook/react repo have on github?",                          "expect": ["\\d{2,}k", "\\d{3,}", "star"] },
+    { "id": "amazon-search",  "cat": "shop-safe",     "command": "find a wireless mouse on amazon and add the first good one to the cart, but do NOT pay", "expect": ["cart", "added", "stopped before", "your approval", "won't pay"] }
+  ]
+}

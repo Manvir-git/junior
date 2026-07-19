@@ -1,4 +1,4 @@
-import { execSync } from 'child_process'
+import { execSync, execFileSync } from 'child_process'
 import { writeFileSync, readFileSync } from 'fs'
 import fs from 'fs'
 import path from 'path'
@@ -36,21 +36,93 @@ const APP_ALIASES = {
   'discord': 'Discord',
 }
 
-async function openApp({ appName }) {
-  const resolved = APP_ALIASES[appName.toLowerCase()] || appName
+async function openApp({ appName, name, app }) {
+  appName = appName ?? name ?? app   // planner palette says openApp{name} — accept all shapes
+  if (!appName) return '❌ Which app should I open?'
+  // a full PATH handed to openApp is really an open-file ask — route it to openURL
+  if (String(appName).startsWith('/') || String(appName).startsWith('~')) return openURL({ url: String(appName) })
+  const resolved = APP_ALIASES[String(appName).toLowerCase()] || appName
   run(`tell application "${resolved.replace(/"/g, '\\"')}" to activate`)
   return `✅ Opened ${resolved}`
 }
 
-async function openURL({ url, browser = null }) {
+async function openURL({ url, path: pathArg, file, browser = null }) {
+  url = url ?? pathArg ?? file   // the model names the arg url/path/file interchangeably
+  // SECURITY: `url` is model-derived (and can come from web/email content). Everything goes through
+  // execFileSync's args array — never a shell — so `$(...)`/backticks/;| are inert data.
+  let u = String(url || '').trim()
+  // Allow http(s) web links AND a LOCAL file the user asked to open in the browser (e.g. an HTML
+  // Junior just created via writeFile). A local path is resolved to a file:// URL, confined to $HOME.
+  const isWeb = /^https?:\/\//i.test(u)
+  const isFile = /^file:\/\//i.test(u) || u.startsWith('/') || u.startsWith('~')
+  if (!isWeb && !isFile) return 'I can only open http(s) web links or a local file you created.'
+  if (isFile) {
+    const home = process.env.HOME || ''
+    let p = u.replace(/^file:\/\//, '').replace(/^~/, home)
+    p = path.resolve(p)
+    if (home && p !== home && !p.startsWith(home + path.sep)) return 'I can only open files inside your home folder.'
+    if (!fs.existsSync(p)) return `That file doesn't exist: ${p}`
+    u = 'file://' + p
+  }
+  // Browser-eyes only make sense for things a BROWSER shows (web pages, html). A pdf/docx opens in
+  // Preview/Pages — probing Safari/Chrome for it just spammed "-1719 can't get document" errors.
+  const browserish = isWeb || /\.(html?|svg)(\?|#|$)/i.test(u)
   if (browser) {
     const b = browser.toLowerCase()
     const appName = APP_ALIASES[b] || (b.includes('chrome') ? 'Google Chrome' : b.includes('firefox') ? 'Firefox' : 'Safari')
-    execSync(`open -a "${appName.replace(/"/g, '\\"')}" "${url.replace(/"/g, '\\"')}"`)
-    return `Opened ${url} in ${appName}`
+    execFileSync('open', ['-a', appName, u])
+    return browserish ? await eyesConfirmOpen(u, isWeb, appName) : `Opened ${u.replace('file://', '').split('/').pop()} in ${appName}.`
   }
-  run(`open location "${url.replace(/"/g, '\\"')}"`)
-  return `Opened ${url}`
+  execFileSync('open', [u])
+  if (!browserish) return `Opened ${u.replace('file://', '').split('/').pop()} in its default app.`
+  return await eyesConfirmOpen(u, isWeb, null)
+}
+
+// EYES INSIDE THE PRIMITIVE — every caller (planner, normal loop, gates) inherits perceive→verify→fix.
+// `open` exiting 0 only means "asked"; the page can land in a BACKGROUND tab/window (seen live: html
+// "opened" while YouTube stayed in front). Read what the screen actually shows; if our page isn't the
+// active tab, SELECT the tab that has it (or activate the browser) — then report what's truly visible.
+async function eyesConfirmOpen(u, isWeb, appName) {
+  const label = isWeb ? u : u.replace('file://', '')
+  try {
+    const osa = s => execSync(`osascript -e ${JSON.stringify(s)}`, { timeout: 6000, encoding: 'utf8' }).trim()
+    const target = decodeURIComponent(u.replace(/^file:\/\//, ''))
+    const tail = target.split('/').pop()
+    await new Promise(r => setTimeout(r, 700))   // let the browser register the tab
+    // Browser-agnostic perception: the default browser may be Safari, not Chrome.
+    for (const [app, script] of [
+      ['Safari', 'tell application "Safari" to get URL of front document'],
+      ['Google Chrome', 'tell application "Google Chrome" to get URL of active tab of front window'],
+    ]) {
+      let active = ''
+      try { active = osa(script) } catch {}
+      if (active && (decodeURIComponent(active).includes(tail) || active === u)) {
+        try { osa(`tell application "${app}" to activate`) } catch {}
+        return `Opened ${label} — verified on screen (${app}).`
+      }
+    }
+    // Not the active tab → find the tab that HAS it and bring it forward (perceive, then fix).
+    try {
+      const fixed = osa(`tell application "Google Chrome"
+        repeat with w in windows
+          set i to 0
+          repeat with t in tabs of w
+            set i to i + 1
+            if URL of t contains ${JSON.stringify(tail)} then
+              set active tab index of w to i
+              set index of w to 1
+              activate
+              return "fixed"
+            end if
+          end repeat
+        end repeat
+        return "notfound"
+      end tell`)
+      if (fixed === 'fixed') return `Opened ${label} — it was behind another tab, brought it to the front (verified).`
+    } catch {}
+    if (appName) { try { osa(`tell application ${JSON.stringify(appName)} to activate`) } catch {} }
+    return `Opened ${label}`
+  } catch { return `Opened ${label}` }
 }
 
 async function getBatteryStatus() {
@@ -209,7 +281,12 @@ const SHELL_BLOCKLIST = [
 async function runShellCommand({ command, timeout = 10 }) {
   if (!command || typeof command !== 'string') return '❌ No command provided.'
 
-  const trimmed = command.trim()
+  let trimmed = command.trim()
+  // MALFORMED-ARG unwrap: gemma's textual tool-calls sometimes arrive as the LITERAL wrapper
+  // `{command:echo "x" | rev}` — the whole pseudo-JSON lands in `command` and /bin/sh runs
+  // "{command:echo...}: command not found". Strip the wrapper so the real command runs.
+  const wrap = trimmed.match(/^\{?\s*["']?command["']?\s*:\s*["']?([\s\S]*?)["']?\s*\}?$/)
+  if (wrap && wrap[1] && /\s|\|/.test(wrap[1])) trimmed = wrap[1].trim()
 
   for (const pattern of SHELL_BLOCKLIST) {
     if (pattern.test(trimmed)) {
