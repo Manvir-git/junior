@@ -20,7 +20,7 @@ BRAIN NODE — the Mac/phones stay senses+hands reporting to it (the existing no
 | Agent loop, memory, threads, decisions, money ledger logic | ✅ as-is | pure Node |
 | MCP connectors (GitHub, Notion, …) | ✅ as-is | npx servers run on ARM Linux |
 | Web agent / shopping (headless) | ✅ | Playwright Chromium ships ARM64 Linux builds |
-| Web agent (headful anti-bot checkout) | ⚠️ | possible via X/VNC but pointless without a screen — route checkout steps to a device with one |
+| Web agent (headful anti-bot checkout) | ✅ virtual display | CORRECTED (Manvir's point): a browser needs a *display*, not a *monitor*. Xvfb/labwc gives a virtual screen in memory — "headful" Chrome runs identically on a screenless box (and looks more human to anti-bot than headless flags). When the user wants to WATCH or must act (CVV, captcha), Junior streams a screenshot/VNC view of the virtual display to the phone app — the approval card carries the picture. No monitor ever required |
 | News + world-adapt + platform intel | ✅ as-is | pure HTTP + model |
 | Local model (gemma-4B) | ⚠️ sized-down | Ollama runs on Pi 5; 4B quantized ≈ 2–4 tok/s CPU — fine for classify/extract jobs, slow for chat. Use a smaller model or an accelerator; the model name is already config |
 | Bank SMS ingestion | 🔁 adapter | chat.db is macOS-only. Pi path: Gmail ingestion (planned money v2) or an Android SMS-forwarder node |
@@ -32,6 +32,15 @@ BRAIN NODE — the Mac/phones stay senses+hands reporting to it (the existing no
 
 **Verdict:** the same Junior, with the Pi as the always-on brain and the Mac/phones as its eyes
 and hands. Nothing conceptual blocks it; the work is the 🔁 adapters + model sizing.
+
+### The dedicated "Junior box" (Manvir, 2026-07-20)
+Not a Pi specifically — purpose-built hardware: CPU + GPU/NPU, no monitor, only Junior. Fully
+buildable and cheaper than a Mac. The box runs: Node brain + Ollama (GPU/NPU-served local model)
++ headless/virtual-display Chromium + the connectors. The phone app is the face; the Mac (when
+present) is just another sense/hand node. Sizing comes from live hardware research (see the
+hardware-research notes) — the constraint is LLM tok/s per ₹, not anything architectural. This is
+also a product shape: a pre-configured Junior appliance (plug in, scan QR from the phone app,
+own your assistant).
 
 ## Windows — "each tool can be shifted, right?"
 **Right — brain unchanged; every Mac-specific sense/hand has a first-class Windows equivalent:**
