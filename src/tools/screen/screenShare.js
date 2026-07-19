@@ -52,7 +52,7 @@ async function grab() {
   if (!S || S.capturing) return false
   S.capturing = true
   try {
-    const cap = await sh('screencapture', ['-x', '-t', 'jpg', RAW])   // needs Screen Recording perm
+    const cap = await sh('screencapture', ['-x', '-C', '-t', 'jpg', RAW])   // -C = include the cursor so the phone SEES where it is; needs Screen Recording perm
     if (!cap || !fs.existsSync(RAW)) { S.err = 'screencapture failed — grant Screen Recording permission to Junior (System Settings → Privacy → Screen Recording).'; return false }
     const q = QUALITY[S.quality] || QUALITY.medium
     await sh('sips', ['-Z', String(q.size), '-s', 'formatOptions', String(q.jpeg), RAW])   // resize IN PLACE (one file)
@@ -79,6 +79,17 @@ export async function screenTap(xNorm, yNorm, { kind = 'click' } = {}) {
           : await mac.click(x, y)
   await new Promise(res => setTimeout(res, 250)); await grab()
   return { ok: r?.ok !== false, at: { x, y } }
+}
+// Park the REAL cursor at a normalized point WITHOUT clicking — so the phone's target reticle and the
+// Mac cursor line up (with -C the user then SEES the real cursor sitting where they aimed) before they
+// commit the click. This is what makes "I can't see the cursor / don't know where it is" go away.
+export async function screenMove(xNorm, yNorm) {
+  if (!S) return { ok: false, error: 'screen share not started' }
+  const x = Math.round(Math.max(0, Math.min(1, Number(xNorm))) * S.pW)
+  const y = Math.round(Math.max(0, Math.min(1, Number(yNorm))) * S.pH)
+  await mac.move(x, y)
+  await new Promise(res => setTimeout(res, 120)); await grab()
+  return { ok: true, at: { x, y } }
 }
 export async function screenScroll(dx = 0, dy = 0) {
   if (!S) return { ok: false }

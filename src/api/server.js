@@ -2107,6 +2107,24 @@ app.post('/screen/key', auth, async (req, res) => {
   try { const { screenKey } = await import('../tools/screen/screenShare.js'); res.json(await screenKey(req.body?.combo)) }
   catch (e) { res.status(500).json({ error: e.message }) }
 })
+app.post('/screen/move', auth, async (req, res) => {   // park the real cursor at a point (no click)
+  try { const { screenMove } = await import('../tools/screen/screenShare.js'); const b = req.body || {}; res.json(await screenMove(b.x, b.y)) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.get('/screen/browsers', auth, async (_req, res) => {   // installed browsers + the default (for the phone's picker)
+  try { const { listBrowsers } = await import('../tools/screen/macApps.js'); res.json(listBrowsers()) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/screen/open-app', auth, async (req, res) => {   // launch a real browser, ensure the mirror is running
+  try {
+    const b = req.body || {}
+    const { openBrowser } = await import('../tools/screen/macApps.js')
+    const { startScreenShare, screenStatus } = await import('../tools/screen/screenShare.js')
+    const r = await openBrowser({ app: b.app, url: b.url, useDefault: b.useDefault })
+    if (!screenStatus().active) await startScreenShare({ quality: b.quality })
+    res.json(r)
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
 
 // ── WEB TASK — "my phone becomes my Mac": a headless browser Junior drives, streamed to the phone
 // as JPEG frames; the phone's taps map back to real clicks. MANUAL = few-FPS stream + tap-to-click;
