@@ -33,14 +33,38 @@ BRAIN NODE — the Mac/phones stay senses+hands reporting to it (the existing no
 **Verdict:** the same Junior, with the Pi as the always-on brain and the Mac/phones as its eyes
 and hands. Nothing conceptual blocks it; the work is the 🔁 adapters + model sizing.
 
-### The dedicated "Junior box" (Manvir, 2026-07-20)
-Not a Pi specifically — purpose-built hardware: CPU + GPU/NPU, no monitor, only Junior. Fully
-buildable and cheaper than a Mac. The box runs: Node brain + Ollama (GPU/NPU-served local model)
-+ headless/virtual-display Chromium + the connectors. The phone app is the face; the Mac (when
-present) is just another sense/hand node. Sizing comes from live hardware research (see the
-hardware-research notes) — the constraint is LLM tok/s per ₹, not anything architectural. This is
-also a product shape: a pre-configured Junior appliance (plug in, scan QR from the phone app,
-own your assistant).
+### The dedicated "Junior box" — hardware verdict (live India research, 2026-07-20)
+Purpose-built: CPU + GPU/NPU, no monitor, only Junior. **Buildable — yes.** But the honest
+tok/s-per-rupee winner is not always what "build it cheaper" intuition expects, because LLM
+decode is **memory-bandwidth-bound**, and that's exactly where cheap single-channel x86 and ARM
+NPUs fall down and Apple-silicon shines.
+
+The decode-speed wall for a 24/7 box (gemma-4B Q4, realistic, with Node + Chromium alongside):
+
+| Box | India price now | 4B tok/s | 8B? | Honest fit |
+|---|---|---|---|---|
+| Used ThinkCentre/OptiPlex **Tiny** (i5-8th, 16GB dual-ch) | **₹9–16k** | ~7–10 | ~4 | **Cheapest real brain.** Async/background speed; sluggish live-voice. Runs the current Ollama stack unchanged (x86-64 Linux). |
+| Intel **N100** mini (Beelink S12, 16GB) | ₹15–22k | ~3–5 | no | Great Node+Chromium box, **no** as LLM brain — single-channel RAM chokes it. |
+| **Jetson Orin Nano Super** (8GB, CUDA 67 TOPS) | ~₹28–38k (spotty stock; ₹54k bundle) | ~15–20 | no | Real GPU, brand-new + warranty. **8GB is the wall** → 4B-only, no 12B; Ollama underperforms (use llama.cpp/MLC = extra ops). Best "appliance" candidate. |
+| **RK3588 SBC** (Orange Pi 5+/Radxa Rock5, 16GB) | ₹18–30k | ~5–8 (NPU) | barely | Low-power, quirky `rkllm` toolchain (second stack to maintain). Good satellite node. |
+| Ryzen **SER8/8845HS** (780M, 32GB DDR5) | ~₹78k | ~20–30 | ✅ 8B, 12B possible | Only x86 that runs the FULL stack fast — but **not cheaper than a Mac** (~2× a used M1). |
+| **Used M1 Mac mini 16GB** (comparison) | ~₹38–48k | ~22–28 | ~12 | Best tok/s-per-rupee AND per-watt; stack runs **as-is**. Not "buildable," not the cheapest. |
+
+**Two honest recommendations, by goal:**
+- **Cheapest working box for Manvir now:** a **used ThinkCentre/OptiPlex Tiny (~₹12k)** as an
+  always-on Node + Chromium + gemma-4B brain node — if async/background reply speed (3–8 tok/s) is
+  acceptable. His Mac already fills the live-voice-speed role. This is the real "cheaper than a
+  Mac" answer.
+- **A buildable Junior APPLIANCE (new, warrantied, shippable — can't ship used Macs):** the
+  **Jetson Orin Nano Super (~₹30k)**, accepting 4B-only and the llama.cpp/MLC swap off Ollama.
+  RK3588 is the lower-power/lower-cost alternative if 5–8 tok/s is fine.
+- **Don't** buy an N355 or a new 8845HS box "to save money" — the used-Apple-silicon market in
+  India undercuts both on performance-per-rupee, and a Blackwell Jetson-Nano successor is teased
+  (unshipped as of GTC 2026), so a much better ₹30k box may land within a year.
+
+Nothing here is architectural — the brain runs on all of them; it's purely how fast the model
+decodes per rupee. The appliance product shape (plug in → scan QR from the phone app → own your
+assistant) is real on the Jetson/SBC path.
 
 ## Windows — "each tool can be shifted, right?"
 **Right — brain unchanged; every Mac-specific sense/hand has a first-class Windows equivalent:**
