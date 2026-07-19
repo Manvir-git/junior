@@ -520,5 +520,8 @@ async function downloadAttachment(messageId, attachmentId) {
   return Buffer.from(res.data.data, 'base64url')
 }
 
-main().catch(console.error)
+// CLI-only: `node src/gmail.js`. Running main() at IMPORT was a latent hazard — with token.json
+// missing it printed an auth URL and blocked forever on process.stdin inside a server process.
+// The interactive flow is superseded by features/email/googleAuth.js (the real "fix email" flow).
+if (import.meta.url === `file://${process.argv[1]}`) main().catch(console.error)
 export { main, searchInbox, downloadAttachment, fetchEmailData, answerEmailQuestion, sendEmail }

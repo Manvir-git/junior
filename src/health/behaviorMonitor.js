@@ -135,6 +135,37 @@ function checkMemoryFrozen() {
   return null
 }
 
+// ── 6. Conversation integrity ──────────────────────────────────────────────────
+// The threads/conversation store is user-facing memory of what you were talking about — yet nothing
+// else in health/ ever looks at it. A corrupt threads.json / state.json (bad write, disk issue,
+// external edit) silently loses parked topics, and malformed turns would poison a resume. threads.js
+// auto-recovers from .bak, but a recovery event (or a still-unparseable store, or malformed turns)
+// is exactly the kind of "acts wrong, isn't crashed" signal this monitor exists to surface.
+function checkConversationIntegrity() {
+  const THREADS = join(JUNIOR_DIR, 'threads.json')
+  const problems = []
+  for (const [name, p] of [['threads.json', THREADS], ['state.json', FILES.STATE]]) {
+    if (ageH(`${p}.corrupt`) < 1) problems.push(`${name} hit a corruption+recovery event (.corrupt written <1h ago)`)
+    let raw
+    try { raw = readFileSync(p, 'utf8') } catch { continue }        // absent = feature unused, fine
+    try { JSON.parse(raw) } catch (e) { problems.push(`${name} is currently UNPARSEABLE (${e.message})`) }
+  }
+  try {
+    const store = JSON.parse(readFileSync(THREADS, 'utf8'))
+    let bad = 0
+    for (const t of Object.values(store.threads || {})) {
+      if (!Array.isArray(t.turns)
+          || t.turns.some(m => !m || typeof m.content !== 'string' || !['user', 'assistant', 'system'].includes(m.role))) bad++
+    }
+    if (bad) problems.push(`${bad} parked conversation(s) have malformed turns (would corrupt a resume)`)
+  } catch {}
+  if (!problems.length) return null
+  const critical = problems.some(p => p.includes('UNPARSEABLE'))
+  return { key: 'conversation-integrity', severity: critical ? 'critical' : 'warn',
+    summary: `conversation store issue — ${problems[0]}`,
+    detail: problems.join('\n') + `\nStore: ${THREADS}` }
+}
+
 // ── 5. Error bursts ───────────────────────────────────────────────────────────
 // "Any kind of error — Junior should heal itself." Errors that don't kill the process just
 // accumulate in pm2 logs where nobody looks. Scan only the NEW bytes of every *-error.log since
@@ -214,7 +245,7 @@ export function runBehaviorChecks() {
   const state = loadState()
   if (!state.logOffsets) state.logOffsets = {}
   const issues = []
-  for (const check of [checkProactiveSilence, checkRepeatEscape, checkCategoryStarvation, checkMemoryFrozen]) {
+  for (const check of [checkProactiveSilence, checkRepeatEscape, checkCategoryStarvation, checkMemoryFrozen, checkConversationIntegrity]) {
     try { const r = check(); if (r) issues.push(r) } catch (e) { console.warn(`[behavior] ${check.name} error:`, e.message) }
   }
   try { issues.push(...checkErrorBursts(state)) } catch (e) { console.warn('[behavior] checkErrorBursts error:', e.message) }

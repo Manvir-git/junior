@@ -22,6 +22,34 @@ const REPAIR_LOG      = join(JUNIOR_DIR, 'repair_log.jsonl')
 const PROPOSALS_FILE  = join(JUNIOR_DIR, 'repair_proposals.jsonl')
 const BUDGET_FILE     = join(JUNIOR_DIR, 'repair_budget.json')
 const ATTEMPTS_FILE   = join(JUNIOR_DIR, 'remediation_attempts.json')
+// Issues Junior detected but CANNOT fix on THIS machine (no Claude repair agent = a shipped user, not
+// a dev). Recorded honestly instead of pretending a fix is coming, and surfaceable to the user / a
+// future "send diagnostics" so a real person can act on it.
+const UNREPAIRED_FILE = join(JUNIOR_DIR, 'unrepaired_issues.jsonl')
+
+// The user can point Junior at their OWN Claude install ("use claude for repairs" / "claude is at
+// <path>") — stored via controls and checked FIRST, so a shipped user with a Claude subscription can
+// grant Junior real self-repair without env vars or a dev setup.
+function storedClaudeBin() {
+  try {
+    // sync require-style read of controls state (controls.js is ESM; read its file directly to stay sync)
+    const raw = readFileSync(join(JUNIOR_DIR, 'controls.json'), 'utf8')
+    const v = JSON.parse(raw)?.['selfheal.claudeBin']
+    return (typeof v === 'string' && v && existsSync(v)) ? v : ''
+  } catch { return '' }
+}
+function resolveClaudeBin() { return storedClaudeBin() || (existsSync(CLAUDE_BIN || '') ? CLAUDE_BIN : '') }
+
+// Is the code-editing repair agent (Claude CLI) actually available on this machine? On a dev box: yes.
+// On a shipped user's machine: almost always NO — so the self-healer must degrade honestly, not lie.
+export function hasRepairAgent() { try { return !!resolveClaudeBin() } catch { return false } }
+function recordUnrepaired(issue, context) {
+  try {
+    appendFileSync(UNREPAIRED_FILE, JSON.stringify({
+      ts: new Date().toISOString(), issue, context: String(context || '').slice(0, 1200), reason: 'no repair agent on this machine',
+    }) + '\n')
+  } catch {}
+}
 
 // ── Effectiveness backoff ─────────────────────────────────────────────────────
 // A restart's ONLY purpose is to revive a dead/stuck process. If we already restarted a
@@ -171,9 +199,13 @@ function verifyOrRevert(backupHash) {
 // Exported: selfHeal.js escalates BEHAVIOR findings (silent proactivity, dedup leaks, error
 // bursts) through this same fix-mode path — git backup, syntax verify, auto-revert, budget caps.
 export async function escalateToClaude(issue, context, force = false) {
-  if (!existsSync(CLAUDE_BIN)) {
+  const claudeBin = resolveClaudeBin()   // user-provided path (controls) first, then env/extension/PATH
+  if (!claudeBin) {
+    // No code-editing agent on this machine (the shipped-user case). Don't pretend a fix is coming —
+    // record it honestly so callers can tell the user the truth and a human can act on it later.
     log({ layer: 2, issue, result: 'claude_unavailable' })
-    return { ok: false, reason: 'claude binary not found' }
+    recordUnrepaired(issue, context)
+    return { ok: false, noAgent: true, reason: 'no repair agent on this machine' }
   }
   // Budget gate — never burn the daily Claude subscription limit ON AUTONOMOUS runs. When the USER
   // explicitly asks Junior to heal (force=true), the cap is bypassed — they asked for it.
@@ -206,7 +238,7 @@ export async function escalateToClaude(issue, context, force = false) {
   ].join('\n')
 
   try {
-    const res = spawnSync(CLAUDE_BIN, ['-p', prompt, '--model', 'claude-opus-4-8', '--permission-mode', 'acceptEdits'], {
+    const res = spawnSync(claudeBin, ['-p', prompt, '--model', 'claude-opus-4-8', '--permission-mode', 'acceptEdits'], {
       cwd: PROJECT_DIR, encoding: 'utf8', timeout: 600000, maxBuffer: 8 * 1024 * 1024,
     })
     const out = (res.stdout || '').trim() || (res.stderr || '').trim()

@@ -18,10 +18,22 @@ const oauth2Client = new google.auth.OAuth2(
   process.env.REDIRECT_URI
 )
 
+// Persist silently-refreshed access tokens (same fix as emailTools.js — googleapis refreshes
+// in-memory but never writes the file, so restarts always began from an expired access token).
+let _tokensListener = false
 function ensureAuth() {
   if (fs.existsSync(TOKEN_PATH)) {
     const tokens = JSON.parse(fs.readFileSync(TOKEN_PATH))
     oauth2Client.setCredentials(tokens)
+    if (!_tokensListener) {
+      _tokensListener = true
+      oauth2Client.on('tokens', (t) => {
+        try {
+          const cur = JSON.parse(fs.readFileSync(TOKEN_PATH))
+          fs.writeFileSync(TOKEN_PATH, JSON.stringify({ ...cur, ...t }, null, 2))
+        } catch {}
+      })
+    }
   } else {
     throw new Error('Gmail not authenticated. token.json missing.')
   }

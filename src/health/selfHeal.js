@@ -52,17 +52,36 @@ export async function runSelfHeal({ notify = deliver, force = false } = {}) {
   // weekly; criticals keep the tight cooldown because they escalate to an actual fix.
   const cooldownFor = (issue) => issue.severity === 'critical' ? NAG_COOLDOWN_H : 24 * 7
 
+  // Does THIS machine actually have the code-editing repair agent? On a dev box: yes. On a shipped
+  // user's machine: no — so we must NOT promise "I'm getting it fixed" for a fix we can't run.
+  const { escalateToClaude, hasRepairAgent } = await import('./repairAgent.js')
+  const canRepair = hasRepairAgent()
+
   for (const issue of behavior.filter(i => fresh(`behavior:${i.key}`, cooldownFor(i)))) {
     state[`behavior:${issue.key}`] = now
     console.log(`[selfheal] behavior issue [${issue.severity}] ${issue.key}: ${issue.summary}`)
-    await notify(
-      `Found a problem with my own behavior: ${issue.summary}. ` +
-      (issue.severity === 'critical' ? `I'm getting it fixed and will confirm.` : `Keeping an eye on it — say "heal yourself" to force a fix now.`),
-      { topic: 'system health', title: 'Junior · self-check' }
-    ).catch(() => {})
-    if (issue.severity === 'critical') {
+    const critical = issue.severity === 'critical'
+    // The message tells the TRUTH about what happens next, per whether a repair agent exists here.
+    const msg = !critical
+      ? `Heads up — ${issue.summary}. I'm keeping an eye on it; say "heal yourself" to force a fix now.`
+      : canRepair
+        ? `Found a problem with how I'm behaving: ${issue.summary}. I'm on it — I'll confirm once it's fixed.`
+        : `Found a problem with how I'm behaving: ${issue.summary}. I can't fix this kind of thing myself on this machine — I've logged the details so it can be sorted, and I'll keep it from getting worse where I can.`
+    // No repair agent + a critical → ASK (buttons, not commands: the user won't know what to say).
+    // If they have a Claude subscription, one tap wires it up for real self-repair. Once per 24h.
+    const askBlocks = (critical && !canRepair && fresh('askedClaude', 24)) ? [{
+      type: 'question',
+      question: 'I can fix problems like this myself if Claude Code is available on this Mac. Do you have a Claude subscription?',
+      options: [
+        { label: 'I have Claude — set it up', command: 'use claude for repairs' },
+        { label: 'Not now', command: null },
+      ],
+    }] : null
+    if (askBlocks) state.askedClaude = now
+    await notify(msg, { topic: 'system health', title: 'Junior · self-check', ...(askBlocks ? { blocks: askBlocks } : {}) }).catch(() => {})
+    // Only attempt the code-edit escalation when the agent is actually present (else it's a lie + a no-op).
+    if (critical && canRepair) {
       try {
-        const { escalateToClaude } = await import('./repairAgent.js')
         const r = await escalateToClaude(`Behavior monitor: ${issue.summary}`, issue.detail, force)
         if (r.ok) {
           await notify(`Fixed it — ${issue.key.split(':')[0]} resolved (${r.filesChanged?.length || 0} file(s) changed, backup ${r.backup}).`,
@@ -78,12 +97,22 @@ export async function runSelfHeal({ notify = deliver, force = false } = {}) {
   const brokenNeeds = probe.broken.filter(r => fresh(`broken:${r.name}`))
 
   if (authNeeds.length) {
-    const first = authNeeds[0].name
     const names = authNeeds.map(r => r.name).join(' and ')
+    const googleish = authNeeds.some(r => /email|gmail|calendar/i.test(r.name))
+    // POP-UP with buttons, not a "say fix email" hint — the user won't know commands. Tapping
+    // "Sign in with Google" sends the 'fix email' command, which now runs the REAL OAuth flow.
     await notify(
-      `Quick thing — ${names} ${authNeeds.length > 1 ? 'need' : 'needs'} you to sign in again. ` +
-      `Say "fix ${first}" and I'll open the sign-in right here — one tap and you're done.`,
-      { topic: 'self-heal-auth', title: 'Junior' }
+      `Quick thing — ${names} ${authNeeds.length > 1 ? 'need' : 'needs'} you to sign in again. One tap and you're back.`,
+      { topic: 'self-heal-auth', title: 'Junior',
+        blocks: [{
+          type: 'question',
+          question: `${names} ${authNeeds.length > 1 ? 'have' : 'has'} lost access — reconnect?`,
+          options: [
+            googleish ? { label: 'Sign in with Google', command: 'fix email' }
+                      : { label: `Fix ${authNeeds[0].name}`, command: `fix ${authNeeds[0].name}` },
+            { label: 'Later', command: null },
+          ],
+        }] }
     ).catch(() => {})
     for (const r of authNeeds) state[`auth:${r.name}`] = now
   }
@@ -92,6 +121,31 @@ export async function runSelfHeal({ notify = deliver, force = false } = {}) {
     await notify(`Found an issue I'm working on: ${names}. I'll let you know if I need you.`, { topic: 'self-heal', title: 'Junior' }).catch(() => {})
     for (const r of brokenNeeds) state[`broken:${r.name}`] = now
   }
+
+  // 2.7 CONNECTOR staleness — installed+enabled MCP connectors that are dead (bad token, crashed,
+  // never signed in). Zero proactive detection existed: they silently vanished and Junior answered
+  // "I can't access your Drive" as if the capability never existed. Pop-up with a one-tap reconnect.
+  try {
+    const { probeConnectors } = await import('../mcp/connectorManager.js')
+    const dead = await probeConnectors()
+    const freshDead = dead.filter(d => fresh(`connector:${d.name}`))
+    if (freshDead.length) {
+      const names = freshDead.map(d => d.name).join(', ')
+      await notify(
+        `${freshDead.length > 1 ? 'Some connectors have' : `The ${names} connector has`} stopped working: ${freshDead.map(d => `${d.name} (${d.why})`).join('; ')}.`,
+        { topic: 'system health', title: 'Junior · connectors',
+          blocks: [{
+            type: 'question',
+            question: `Reconnect ${names}?`,
+            options: [
+              { label: 'Reconnect now', command: 'reconnect my connectors' },
+              { label: 'Not now', command: null },
+            ],
+          }] }
+      ).catch(() => {})
+      for (const d of freshDead) state[`connector:${d.name}`] = now
+    }
+  } catch (e) { console.warn('[selfheal] connector probe error:', e.message) }
   saveState(state)
 
   const okCount = probe.results.filter(r => r.ok).length

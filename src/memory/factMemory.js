@@ -24,6 +24,21 @@ const ACTION_KEYS = new Set([
 
 const ACTION_VALUE_RX = /\b(tomorrow|tonight|9am|remind me|open |play |send |search )/i
 
+// Episodic LOG vs durable FACT. Memory should hold stable facts ("prefers window seats", "sister is
+// Simran", "works at LPU") — NOT one-off events ("went to the gym today", "watched Asur last night",
+// "had a meeting at 3"). The realtime extractor leaks these constantly (Manvir: "some entries aren't
+// even memory, just logs"). This gate keeps them out of the durable store. Deliberately CONSERVATIVE:
+// it only fires on a clear time-anchor or a past-tense activity verb, so habitual/attribute facts
+// ("watches cricket", "loves biryani") are never caught (those are present-tense / stative).
+const EPISODIC_TIME_RX = /\b(today|yesterday|this\s+(morning|afternoon|evening)|tonight|last\s+(night|week|weekend|month)|just\s+now|(?:a|\d+)\s+(?:few\s+)?(?:minute|hour|day)s?\s+ago|earlier\s+(?:today|this)|on\s+(?:mon|tue|wed|thu|fri|sat|sun))/i
+const EPISODIC_VERB_RX = /^\s*(?:i\s+|he\s+|she\s+|they\s+|we\s+)?(went|watched|saw|attended|visited|finished|bought|called|texted|ate|met\s+with|had\s+(?:a\s+)?(?:call|meeting|lunch|dinner|chat|appointment)|talked\s+to|listened\s+to|started\s+watching)\b/i
+export function isEpisodicLog(value) {
+  const v = typeof value === 'string' ? value.trim()
+    : (value && typeof value === 'object' && typeof value.value === 'string') ? value.value.trim() : ''
+  if (!v) return false
+  return EPISODIC_TIME_RX.test(v) || EPISODIC_VERB_RX.test(v)
+}
+
 function addDays(date, days) {
   const d = new Date(date)
   d.setDate(d.getDate() + days)
@@ -169,6 +184,7 @@ export function validateFact(key, value) {
     const v = value.trim()
     if (v.length === 0) return false                                            // empty (NOT <2 — "7" is valid)
     if (ACTION_VALUE_RX.test(v)) return false                                   // command/transient text
+    if (isEpisodicLog(v)) return false                                          // one-off event/log, not a durable fact
     if (v.toLowerCase() === String(key).replace(/_/g, ' ').toLowerCase()) return false  // value just echoes the key
   }
 
