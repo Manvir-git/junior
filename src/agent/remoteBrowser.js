@@ -85,9 +85,16 @@ export async function remoteTap(xNorm, yNorm, mode = 'click') {
   }
   try {
     await S.page.mouse.click(x, y)
-    await S.page.waitForTimeout(450)
+    // SMART settle (was a flat 450ms): if the click navigated, wait for the DOM but cap it; if it
+    // didn't, a short beat is enough. Cuts the click→render round-trip roughly in half.
+    await Promise.race([
+      S.page.waitForLoadState('domcontentloaded', { timeout: 1200 }).catch(() => {}),
+      S.page.waitForTimeout(280),
+    ])
     await grabFrame()
-    await detectProduct()                          // side-by-side: if we landed on a product, read it
+    // detectProduct runs OFF the critical path — the click returns now; the readout + a fresher
+    // frame land a beat later and the phone's next /web/session poll picks them up.
+    detectProduct().then(() => grabFrame()).catch(() => {})
     return { ok: true, clicked: { x: Math.round(x), y: Math.round(y) }, url: S.page.url() }
   } catch (e) { return { ok: false, error: e.message } }
 }
@@ -101,14 +108,54 @@ async function detectProduct() {
   if (!/\/(dp|gp\/product|p|product|itm|products)\//i.test(url)) { S.product = null; return }
   try {
     const info = await S.page.evaluate(() => {
-      const pick = sels => { for (const s of sels) { const el = document.querySelector(s); if (el && (el.innerText || el.src)) return el } return null }
-      const title = (pick(['#productTitle', 'h1 span#title', 'h1[class*=title]', 'span.B_NuCI', 'h1']) || {}).innerText?.trim().replace(/\s+/g, ' ').slice(0, 140)
-      const price = (pick(['.a-price .a-offscreen', '._30jeq3', '[class*=selling-price]', '[class*=price] [class*=amount]', '[class*=price]']) || {}).innerText?.trim().slice(0, 24)
-      let img = pick(['#landingImage', '#imgTagWrapperId img', 'img[data-old-hires]', '._396cs4 img', '[class*=product] img', 'img'])
-      const image = img ? (img.getAttribute('data-old-hires') || img.src) : null
-      const ratingTxt = (pick(['[class*=averageStarRating]', '.a-icon-alt', '._3LWZlK', '[class*=rating]']) || {}).innerText || ''
-      const rating = (ratingTxt.match(/([0-5](?:\.\d)?)\s*(?:out of|\/|stars|★)/i) || ratingTxt.match(/^([0-5]\.\d)\b/))?.[1] || null
-      // colour swatch samples — value + thumbnail img if the swatch shows one
+      // DYNAMIC extraction (Manvir: "whatever data we can get, render it formatted, work perfectly").
+      // schema.org JSON-LD FIRST — a cross-site standard (Amazon/Flipkart/Myntra/most stores emit it),
+      // so rating/price/brand come from structured data, not brittle per-site selectors. DOM fills gaps.
+      let ld = null
+      for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
+        try {
+          const j = JSON.parse(s.textContent)
+          const arr = Array.isArray(j) ? j : (j['@graph'] || [j])
+          const prod = arr.find(x => x && (x['@type'] === 'Product' || (Array.isArray(x['@type']) && x['@type'].includes('Product'))))
+          if (prod) { ld = prod; break }
+        } catch {}
+      }
+      const pick = sels => { for (const s of sels) { const el = document.querySelector(s); if (el && (el.innerText || el.getAttribute?.('content') || el.src)) return el } return null }
+      const txt = el => el ? (el.innerText || el.getAttribute?.('content') || '').trim() : ''
+      const ldOffer = ld?.offers ? (Array.isArray(ld.offers) ? ld.offers[0] : ld.offers) : null
+
+      const title = (ld?.name || txt(pick(['#productTitle', 'h1 span#title', 'h1[class*=title]', 'span.B_NuCI', 'h1']))).replace(/\s+/g, ' ').slice(0, 140)
+      let price = ldOffer?.price ? `${ldOffer.priceCurrency === 'INR' ? '₹' : (ldOffer.priceCurrency ? ldOffer.priceCurrency + ' ' : '')}${ldOffer.price}` : null
+      if (!price) price = txt(pick(['.a-price .a-offscreen', '._30jeq3', '[class*=selling-price]', '[class*=price] [class*=amount]', '[class*=price]'])).slice(0, 24) || null
+      let image = ld?.image ? (Array.isArray(ld.image) ? ld.image[0] : (ld.image.url || ld.image)) : null
+      if (!image) { const im = pick(['#landingImage', '#imgTagWrapperId img', 'img[data-old-hires]', '._396cs4 img', '[class*=product] img', 'img']); image = im ? (im.getAttribute('data-old-hires') || im.src) : null }
+
+      // rating + reviews — JSON-LD aggregateRating (universal), else DOM title/aria/text
+      let rating = null, reviews = null
+      if (ld?.aggregateRating) {
+        rating = String(ld.aggregateRating.ratingValue ?? '').match(/[\d.]+/)?.[0] || null
+        reviews = ld.aggregateRating.reviewCount ?? ld.aggregateRating.ratingCount ?? null
+      }
+      if (!rating) {
+        const rEl = pick(['#acrPopover', '[data-hook=rating-out-of-text]', '[class*=averageStarRating]', '.a-icon-alt', '._3LWZlK', '[class*=rating]'])
+        const rTxt = rEl ? (rEl.getAttribute('title') || rEl.getAttribute('aria-label') || rEl.innerText || '') : ''
+        rating = rTxt.match(/([0-5](?:\.\d)?)\s*(?:out of|\/\s*5|stars?|★)/i)?.[1] || rTxt.match(/^\s*([0-5]\.\d)\b/)?.[1] || null
+      }
+      if (!reviews) reviews = txt(pick(['#acrCustomerReviewText', '[class*=review-count]', '[class*=ratings]'])).match(/[\d,]+/)?.[0] || null
+
+      let brand = (ld?.brand?.name || (typeof ld?.brand === 'string' ? ld.brand : null) || txt(pick(['#bylineInfo', '[class*=brand]']))) || null
+      if (brand) brand = brand.replace(/^(visit the|brand:?|by)\s+/i, '').replace(/['’]s\s+store$|\s+store$/i, '').trim().slice(0, 40) || null
+      let availability = ldOffer?.availability ? String(ldOffer.availability).split('/').pop().replace(/([a-z])([A-Z])/g, '$1 $2') : null
+      if (!availability) availability = txt(pick(['#availability', '[class*=availability]', '[class*=stock]'])).replace(/\s+/g, ' ').slice(0, 40) || null
+
+      // generic highlight bullets — whatever the page lists
+      const highlights = []
+      for (const li of document.querySelectorAll('#feature-bullets li, [class*=highlight] li, ul._1xgxCd li, [class*=key-features] li')) {
+        const t = (li.innerText || '').trim().replace(/\s+/g, ' ')
+        if (t && t.length > 4 && t.length < 130) highlights.push(t.slice(0, 120))
+        if (highlights.length >= 5) break
+      }
+      // colour swatch samples — value + thumbnail
       const colours = []
       for (const li of document.querySelectorAll('#variation_color_name li, [id*=color] li, [class*=swatch] li, [class*=colour] li')) {
         const label = (li.getAttribute('title') || li.getAttribute('aria-label') || li.querySelector('img')?.alt || li.innerText || '').trim().replace(/^Colour:?\s*/i, '').slice(0, 40)
@@ -116,7 +163,12 @@ async function detectProduct() {
         if (label && label.length >= 2 && /[a-z0-9]/i.test(label) && !colours.some(c => c.label === label)) colours.push({ label, thumb })
         if (colours.length >= 12) break
       }
-      return title ? { title, price, image, rating, colours } : null
+      // FLEXIBLE fields — the app renders whatever exists, formatted (nothing hardcoded to appear).
+      const fields = []
+      if (rating) fields.push({ k: 'Rating', v: `${rating}★${reviews ? ` · ${reviews} reviews` : ''}` })
+      if (brand) fields.push({ k: 'Brand', v: brand })
+      if (availability) fields.push({ k: 'Availability', v: availability })
+      return title ? { title, price, image, rating, reviews, brand, availability, colours, highlights, fields } : null
     })
     S.product = info
   } catch { S.product = null }
