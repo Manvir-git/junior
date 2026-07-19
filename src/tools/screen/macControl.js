@@ -30,6 +30,7 @@ export const mac = {
   scroll: (dx, dy) => run('scroll', dx, dy),
   findClick: (label) => run('findclick', label),        // press a control by its accessibility label — no coordinates
   activate: (appName) => run('activate', appName),        // raise an app to front (re-focus after HUD steals focus)
+  missionControl: () => run('missioncontrol'),            // show all windows (shortcut-independent)
   frontApp: () => run('frontapp'),
   screenInfo: () => run('screeninfo'),                     // logical point size + scale (for coord mapping)
   screenshot: (path) => run('screenshot', path),

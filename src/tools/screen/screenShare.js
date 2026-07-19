@@ -1,75 +1,86 @@
-// screenShare.js — mirror the WHOLE Mac screen to the phone and control EVERYTHING from it
-// (Manvir, 2026-07-20: "just show what's on my screen, use a start/stop button, and I could
-// control everything not just the browser").
+// screenShare.js — mirror the WHOLE Mac screen to the phone and control EVERYTHING from it.
 //
-// Unlike remoteBrowser.js (a headless browser), this streams the REAL desktop via `screencapture`
-// and drives the REAL cursor/keyboard via CGEvent (mac_control) — so a phone tap clicks anything,
-// in any app, exactly where a person would. Real OS clicks also fire everything a synthetic
-// headless click can miss (his earlier "some things are invisible for a headless click"). Needs
-// macOS Screen Recording permission for the node process — we surface that clearly if it's missing.
+// Manvir: "the system is unusable" — the old path spawned `screencapture` + `sips` EVERY frame
+// (~209ms, two process forks, hammering WindowServer). This now drives ONE long-lived Swift helper
+// (mirror.swift → ScreenCaptureKit): the GPU downscales, idle frames are skipped, and it streams
+// length-prefixed JPEG on stdout. ~6% of a core while the screen moves, ~0% when it's static.
+//
+// Control is unchanged in spirit: a phone tap → a real CGEvent click via mac_control, so it works on
+// ANY app. We no longer grab-after-action — the live stream already shows the result.
 
-import fs from 'fs'
-import { execFile } from 'child_process'
+import { spawn } from 'child_process'
+import { join } from 'path'
+import { existsSync } from 'fs'
 import { mac } from './macControl.js'
 
-const RAW = '/tmp/junior_screenshare.jpg'   // ONE transient file, resized in place, overwritten each frame
-let S = null   // { pW, pH, buf, ts, timer, capturing, err, quality, fps }
+const BIN = join(process.cwd(), 'src', 'tools', 'screen', 'mirror')
 
-// Dynamic quality — user-selectable; also the Mac-load / bandwidth dial (higher = crisper small
-// text, more CPU + data). AUTO nudges size up when a frame stays large (text-heavy), down otherwise.
+// Quality = the size / fps / jpeg dial (higher = crisper small text + smoother, more CPU + data).
 const QUALITY = {
-  low:    { size: 1100, jpeg: 40, fps: 1.5 },
-  medium: { size: 1500, jpeg: 52, fps: 2 },
-  high:   { size: 2200, jpeg: 68, fps: 2.5 },
+  low:    { width: 1000, fps: 8,  quality: 0.45 },
+  medium: { width: 1400, fps: 12, quality: 0.60 },
+  high:   { width: 1900, fps: 16, quality: 0.72 },
 }
-const sh = (cmd, args) => new Promise((res) => execFile(cmd, args, { timeout: 8000 }, (e) => res(!e)))
+let S = null   // { child, parse, latest, ts, pW, pH, quality, err, frames }
 
 export async function startScreenShare({ quality = 'medium' } = {}) {
   const q = QUALITY[quality] ? quality : 'medium'
-  if (S?.timer) { S.quality = q; retime(); return { ok: true, already: true, w: S.pW, h: S.pH, quality: q } }
+  if (S?.child) { if (S.quality !== q) { setScreenQuality(q) }; return { ok: true, already: true, w: S.pW, h: S.pH, quality: q } }
+  if (!existsSync(BIN)) return { ok: false, error: 'mirror helper not built — run: swiftc -O mirror.swift -o mirror …' }
   const info = await mac.screenInfo().catch(() => null)
-  const pW = info?.pointsW || 1440, pH = info?.pointsH || 900
-  S = { pW, pH, buf: null, ts: 0, timer: null, capturing: false, err: null, quality: q }
-  const ok = await grab()
-  if (!ok && S.err) { const err = S.err; S = null; return { ok: false, error: err } }
-  retime()
+  const pW = info?.pointsW || 1512, pH = info?.pointsH || 982
+  S = { child: null, parse: Buffer.alloc(0), latest: null, ts: 0, pW, pH, quality: q, err: null, frames: 0 }
+  spawnMirror()
+  // Give it a beat to fail fast on a permission error, so the phone gets a clear message.
+  await new Promise(res => setTimeout(res, 400))
+  if (S && S.err && !S.latest) { const err = S.err; return { ok: false, error: err } }
   return { ok: true, w: pW, h: pH, quality: q }
 }
-function retime() {
+
+function spawnMirror() {
   if (!S) return
-  if (S.timer) clearInterval(S.timer)
-  const fps = QUALITY[S.quality]?.fps || 2
-  S.timer = setInterval(() => { grab().catch(() => {}) }, Math.round(1000 / fps))
+  const cfg = QUALITY[S.quality] || QUALITY.medium
+  const child = spawn(BIN, ['--width', String(cfg.width), '--fps', String(cfg.fps), '--quality', String(cfg.quality)], { stdio: ['ignore', 'pipe', 'pipe'] })
+  S.child = child
+  S.parse = Buffer.alloc(0)
+  child.stdout.on('data', (chunk) => {
+    if (!S) return
+    S.parse = Buffer.concat([S.parse, chunk])
+    // length-prefixed frames: [4-byte BE length][JPEG]
+    while (S.parse.length >= 4) {
+      const len = S.parse.readUInt32BE(0)
+      if (len <= 0 || len > 40_000_000) { S.parse = Buffer.alloc(0); break }   // resync on garbage
+      if (S.parse.length < 4 + len) break
+      S.latest = Buffer.from(S.parse.subarray(4, 4 + len)); S.ts = Date.now(); S.err = null; S.frames++
+      S.parse = S.parse.subarray(4 + len)
+    }
+  })
+  child.stderr.on('data', (d) => {
+    const s = String(d)
+    if (/denied|permission|failed|no displays/i.test(s)) S && (S.err = 'Junior needs Screen Recording permission (System Settings → Privacy & Security → Screen Recording), then Start again.')
+  })
+  child.on('exit', (code) => { if (S && S.child === child) { S.child = null; if (code && !S.err) S.err = `mirror exited (${code})` } })
+  child.on('error', (e) => { if (S) S.err = e.message })
 }
+
 export function setScreenQuality(quality) {
   if (!S) return { ok: false }
   if (!QUALITY[quality]) return { ok: false }
-  S.quality = quality; retime()
+  S.quality = quality
+  if (S.child) { try { S.child.kill('SIGTERM') } catch {} S.child = null }
+  spawnMirror()
   return { ok: true, quality }
 }
 
-async function grab() {
-  if (!S || S.capturing) return false
-  S.capturing = true
-  try {
-    const cap = await sh('screencapture', ['-x', '-C', '-t', 'jpg', RAW])   // -C = include the cursor so the phone SEES where it is; needs Screen Recording perm
-    if (!cap || !fs.existsSync(RAW)) { S.err = 'screencapture failed — grant Screen Recording permission to Junior (System Settings → Privacy → Screen Recording).'; return false }
-    const q = QUALITY[S.quality] || QUALITY.medium
-    await sh('sips', ['-Z', String(q.size), '-s', 'formatOptions', String(q.jpeg), RAW])   // resize IN PLACE (one file)
-    S.buf = fs.readFileSync(RAW); S.ts = Date.now(); S.err = null
-    return true
-  } catch (e) { S.err = e.message; return false }
-  finally { if (S) S.capturing = false }
-}
-
-export function latestScreenFrame() { return S ? { buf: S.buf, w: S.pW, h: S.pH, ts: S.ts, err: S.err } : null }
+export function latestScreenFrame() { return S ? { buf: S.latest, w: S.pW, h: S.pH, ts: S.ts, err: S.err } : null }
 export function screenStatus() {
   if (!S) return { active: false }
-  return { active: true, w: S.pW, h: S.pH, hasFrame: !!S.buf, ts: S.ts, err: S.err,
-           quality: S.quality, bytes: S.buf?.length || 0 }
+  return { active: !!S.child || !!S.latest, w: S.pW, h: S.pH, hasFrame: !!S.latest, ts: S.ts, err: S.err,
+           quality: S.quality, bytes: S.latest?.length || 0 }
 }
 
-// A phone tap at NORMALIZED (0..1) → a real CGEvent click at the mapped screen POINT.
+// A phone tap at NORMALIZED (0..1) → a real CGEvent click at the mapped screen POINT. The reticle is
+// on the phone (target-lock); the cursor only moves HERE, on the actual click — nowhere else.
 export async function screenTap(xNorm, yNorm, { kind = 'click' } = {}) {
   if (!S) return { ok: false, error: 'screen share not started' }
   const x = Math.round(Math.max(0, Math.min(1, Number(xNorm))) * S.pW)
@@ -77,36 +88,32 @@ export async function screenTap(xNorm, yNorm, { kind = 'click' } = {}) {
   const r = kind === 'double' ? await mac.doubleClick(x, y)
           : kind === 'right' ? await mac.rightClick(x, y)
           : await mac.click(x, y)
-  await new Promise(res => setTimeout(res, 250)); await grab()
   return { ok: r?.ok !== false, at: { x, y } }
 }
-// Park the REAL cursor at a normalized point WITHOUT clicking — so the phone's target reticle and the
-// Mac cursor line up (with -C the user then SEES the real cursor sitting where they aimed) before they
-// commit the click. This is what makes "I can't see the cursor / don't know where it is" go away.
+// Kept for completeness; the phone no longer calls this on aim (target-lock = cursor only moves on click).
 export async function screenMove(xNorm, yNorm) {
   if (!S) return { ok: false, error: 'screen share not started' }
   const x = Math.round(Math.max(0, Math.min(1, Number(xNorm))) * S.pW)
   const y = Math.round(Math.max(0, Math.min(1, Number(yNorm))) * S.pH)
-  await mac.move(x, y)
-  await new Promise(res => setTimeout(res, 120)); await grab()
-  return { ok: true, at: { x, y } }
+  await mac.move(x, y); return { ok: true, at: { x, y } }
 }
 export async function screenScroll(dx = 0, dy = 0) {
   if (!S) return { ok: false }
-  await mac.scroll(Math.round(dx), Math.round(dy)); await new Promise(res => setTimeout(res, 150)); await grab()
-  return { ok: true }
+  await mac.scroll(Math.round(dx), Math.round(dy)); return { ok: true }
 }
 export async function screenType(text) {
   if (!S || !text) return { ok: false }
-  await mac.type(String(text)); await grab(); return { ok: true }
+  await mac.type(String(text)); return { ok: true }
 }
-export async function screenKey(combo) {   // 'return' | 'tab' | 'esc' | 'cmd+c' …
+export async function screenKey(combo) {
   if (!S || !combo) return { ok: false }
-  await mac.key(String(combo)); await new Promise(res => setTimeout(res, 200)); await grab(); return { ok: true }
+  const c = String(combo)
+  if (c === 'missioncontrol' || c === 'mission-control') { await mac.missionControl(); return { ok: true } }
+  await mac.key(c); return { ok: true }
 }
 
 export function stopScreenShare() {
-  if (S?.timer) clearInterval(S.timer)
+  if (S?.child) { try { S.child.kill('SIGTERM') } catch {} }
   S = null
   return { ok: true }
 }

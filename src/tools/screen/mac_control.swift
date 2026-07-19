@@ -33,9 +33,13 @@ let args = Array(CommandLine.arguments.dropFirst())
 guard let cmd = args.first else { out(["ok": false, "error": "no command"]) }
 
 // ── Mouse ─────────────────────────────────────────────────────────────────────
+// ONE event source for the whole gesture — down/up posted from unrelated sources break click-state
+// coalescing, a subtle cause of "clicks don't register" (research finding). hidSystemState matches
+// the existing post().
+let evSource = CGEventSource(stateID: .hidSystemState)
 func post(_ e: CGEvent?) { e?.post(tap: .cghidEventTap) }
 func moveTo(_ x: Double, _ y: Double) {
-    post(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: .left))
+    post(CGEvent(mouseEventSource: evSource, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: .left))
 }
 // TELEPORT the real cursor instantly (no animation) — for the phone remote, which wants clicks to
 // land NOW, not after a ~150ms smoothMove. CGWarpMouseCursorPosition jumps the OS cursor (so apps
@@ -58,14 +62,16 @@ func clickAt(_ x: Double, _ y: Double, button: CGMouseButton = .left, count: Int
     let p = CGPoint(x: x, y: y)
     let down: CGEventType = button == .right ? .rightMouseDown : .leftMouseDown
     let up: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
-    for _ in 0..<count {
-        let d = CGEvent(mouseEventSource: nil, mouseType: down, mouseCursorPosition: p, mouseButton: button)
-        if count > 1 { d?.setIntegerValueField(.mouseEventClickState, value: Int64(count)) }
-        post(d)
-        let u = CGEvent(mouseEventSource: nil, mouseType: up, mouseCursorPosition: p, mouseButton: button)
-        if count > 1 { u?.setIntegerValueField(.mouseEventClickState, value: Int64(count)) }
-        post(u)
-        usleep(40000)
+    // clickState must RAMP 1,2,3… across a multi-click (double-click needs pair1=1, pair2=2 — setting
+    // both to 2 makes some apps reject it). Single click = clickState 1.
+    for i in 0..<count {
+        let cs = Int64(i + 1)
+        let d = CGEvent(mouseEventSource: evSource, mouseType: down, mouseCursorPosition: p, mouseButton: button)
+        d?.setIntegerValueField(.mouseEventClickState, value: cs); post(d)
+        usleep(8000)
+        let u = CGEvent(mouseEventSource: evSource, mouseType: up, mouseCursorPosition: p, mouseButton: button)
+        u?.setIntegerValueField(.mouseEventClickState, value: cs); post(u)
+        usleep(20000)
     }
 }
 
@@ -626,6 +632,11 @@ case "screeninfo":
         out(["ok": true, "pointsW": Int(scr.frame.width), "pointsH": Int(scr.frame.height),
              "scale": scr.backingScaleFactor])
     } else { out(["ok": false, "error": "no main screen"]) }
+case "missioncontrol":
+    // Bulletproof, shortcut-independent (ctrl+up no-ops if the user remapped it). Shows all windows so
+    // the phone can tap the one it wants.
+    let mc = Process(); mc.launchPath = "/usr/bin/open"; mc.arguments = ["-a", "Mission Control"]; try? mc.run(); mc.waitUntilExit()
+    out(["ok": true])
 case "activate":
     // Raise an app to the front (by name) — used to re-focus the task's target app when the HUD or a
     // notification steals focus mid-task.
