@@ -30,6 +30,7 @@ export const MANIFEST = {
   'subscription-review':{ maxGapH: 200, desc: 'weekly unused-subscription review' },
   'data-health':        { maxGapH: 14,  desc: 'data pipeline freshness check' },
   'screen-flow':        { maxGapH: 72,  desc: 'screen awareness (captures flowing)' },   // event-driven — generous
+  'platform-refresh':   { maxGapH: 800, desc: 'monthly shopping-platform knowledge refresh' },
 }
 
 function load() { try { return JSON.parse(fs.readFileSync(FILE, 'utf8')) } catch { return {} } }

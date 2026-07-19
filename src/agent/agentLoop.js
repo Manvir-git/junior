@@ -3842,19 +3842,34 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
       // launched a REAL shopping task from a question (caught live 2026-07-20). Thinking ≠ doing.
       || /^\s*(should|shall|do)\s+(i|we)\b/i.test(userMessage)
       || /\bis\s+it\s+worth\b/i.test(userMessage)
-    // FOOD DELIVERY is a different DOMAIN: "order dinner from swiggy" must never hit the
-    // amazon/flipkart retail comparator (it returned dinnerware sets for "dinner"). Meals and
-    // food-delivery merchants route to their own flow — for now, an honest offer with buttons.
-    const foodish = /\b(swiggy|zomato|blinkit|zepto|instamart|eatclub|dominos)\b/i.test(userMessage)
-      || /\b(dinner|lunch|breakfast|khana|food|meal|snacks?|pizza|burger|biryani)\b/i.test(userMessage)
+    // DOMAIN INTELLIGENCE (Manvir: "each item has its own line of platforms — chips can come from
+    // Amazon, milk can't, it spoils"): classify the ITEM, not keywords. prepared-food/perishables
+    // route to their own platform class; packaged goods + retail ride the comparator.
+    let itemIntel = null
+    if (/\b(buy|order|get)\b/i.test(userMessage)) {
+      try {
+        const { platformsFor } = await import('./platformIntel.js')
+        const probe = userMessage.replace(/^.*?\b(?:buy|order|get)\b\s+/i, '').replace(/\b(from|on)\s+\w+.*$/i, '').replace(/^(me\s+)?(some\s+)?(a\s+|an\s+)?/i, '').trim()
+        if (probe.length >= 2 && probe.length < 60) itemIntel = await platformsFor(probe)
+      } catch {}
+    }
+    const foodish = itemIntel && (itemIntel.domain === 'prepared-food' || itemIntel.domain === 'perishable-grocery')
     // START a conversational shop: "buy me the best <X> under <₹Y>", "find me the best <X>", "order a <X>".
     const wantsShop = !isBehaviourQuestion && !foodish
       && (/\b(buy|order)\b/i.test(userMessage) || /\b(find|get)\s+(me\s+)?(the\s+)?best\b/i.test(userMessage))
       && !/\b(uber|cab|ride|taxi|flight|ticket|movie|song|music|video|table|appointment)\b/i.test(userMessage)
     if (!isBehaviourQuestion && foodish && /\b(buy|order)\b/i.test(userMessage)) {
-      if (opts?.rich?.blocks) opts.rich.blocks.push({ type: 'question', question: 'Food order — how do you want to do it?',
-        options: [ { label: 'Open Swiggy', command: 'open swiggy website' }, { label: 'Open Zomato', command: 'open zomato website' }, { label: 'Never mind', command: null } ] })
-      return `Food orders work differently from product shopping — I'll open the app and we go from there (a proper hands-off food flow is coming). Which one?`
+      // Speak the REASON (spoilage/prep) + offer THIS region's right platforms as buttons.
+      const plats = (itemIntel.platforms || []).slice(0, 3)
+      if (opts?.rich?.blocks) opts.rich.blocks.push({ type: 'question',
+        question: `${itemIntel.item[0].toUpperCase()}${itemIntel.item.slice(1)} — where should I take you?`,
+        options: [...plats.map(pl => ({ label: `Open ${pl[0].toUpperCase()}${pl.slice(1)}`, command: `open ${pl} website` })), { label: 'Never mind', command: null }] })
+      const why = itemIntel.domain === 'perishable-grocery'
+        ? `that spoils in normal shipping, so it needs minutes-fast delivery`
+        : `that's prepared food, so it needs a restaurant network`
+      return plats.length
+        ? `${itemIntel.item[0].toUpperCase()}${itemIntel.item.slice(1)} — ${why}. ${plats.map(pl => pl[0].toUpperCase() + pl.slice(1)).join(', ')} handle that here. Which one? (A proper hands-off flow for these is coming.)`
+        : `${itemIntel.item[0].toUpperCase()}${itemIntel.item.slice(1)} — ${why}, and I don't know the right platforms for your region yet. Give me a minute to look it up, or name one and I'll learn it.`
     }
     if (wantsShop) {
       const query = userMessage

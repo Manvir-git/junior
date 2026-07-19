@@ -18,6 +18,7 @@ const DEFAULTS = {
   phone: '',           // for OTP-first logins
   city: '',            // default location for weather/local ("" → ask, don't guess)
   timezone: 'Asia/Kolkata',
+  country: '',         // ISO-2 (IN/US/GB…) — drives platform intelligence; '' → derived from timezone
   regNumber: '',       // college/reg id (India-specific, optional)
   pronouns: '',        // "he/him" | "she/her" | "they/them" — "" → NEVER guess from the name; use "you"
 }
@@ -37,6 +38,7 @@ export function getProfile() {
     phone:    f.phone    ?? process.env.USER_PHONE          ?? DEFAULTS.phone,
     city:     f.city     ?? process.env.USER_CITY           ?? DEFAULTS.city,
     timezone: f.timezone ?? process.env.USER_TIMEZONE       ?? DEFAULTS.timezone,
+    country:  f.country  ?? DEFAULTS.country,
     regNumber:f.regNumber?? process.env.USER_REG_NUMBER     ?? DEFAULTS.regNumber,
     pronouns: f.pronouns ?? DEFAULTS.pronouns,
   }
@@ -53,7 +55,7 @@ export const ownerCity  = () => getProfile().city
 
 export function setProfile(patch = {}) {
   const cur = readFile_()
-  const allowed = ['name', 'email', 'phone', 'city', 'timezone', 'regNumber', 'pronouns']
+  const allowed = ['name', 'email', 'phone', 'city', 'timezone', 'country', 'regNumber', 'pronouns']
   const next = { ...cur }
   for (const k of allowed) if (patch[k] !== undefined) next[k] = String(patch[k]).trim()
   try {
