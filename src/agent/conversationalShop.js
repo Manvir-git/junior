@@ -189,10 +189,27 @@ async function presentProductOptions(query = 'options', caveat = '') {
   const choices = s.productChoices || []
   S.setPhase('awaiting_product_choice')
   S.setPending({ field: 'product', question: `Which one — 1, 2 or 3?`, options: choices.map((_, i) => String(i + 1)) })
-  const { choice } = await import('./uiBlocks.js')
-  const btns = choices.map((c, i) => ({ label: `${i + 1}. ${c.title.slice(0, 32)} — ${c.price}`, value: String(i + 1) }))
-  btns.push({ label: '💸 Cheapest', value: 'cheapest' }, { label: '⭐ Top rated', value: 'top rated' })
-  return await speak(`${caveat}Here are the best ${query} for what you asked — tap your pick:\n\n${optionLines(choices)}`, choice(btns))
+  // FORMAT, not a text dump (Manvir: "where are the images? links? price? review?") — the app
+  // renders type:'cards' natively: tappable tiles with price/rating/site, [Pick] action + real link.
+  const cardBlock = {
+    type: 'cards',
+    question: `${caveat}Here are the best ${query} — tap your pick:`,
+    cards: choices.map((c, i) => {
+      const pr = c.product || c
+      const site = (c.platform || pr.platform || '').split('.')[0]
+      return {
+        title: `${i + 1}. ${pr.title.slice(0, 70)}`,
+        subtitle: [pr.price, pr.rating ? `${pr.rating}★` : null, site || null, c.worth || null,
+                   (c.pros || []).slice(0, 2).join('; ') || null].filter(Boolean).join(' · '),
+        image: pr.image || null,
+        url: pr.url || null,
+        actions: [{ label: `Pick this`, command: String(i + 1) }],
+      }
+    }),
+    options: [ { label: '💸 Cheapest', command: 'cheapest' }, { label: '⭐ Top rated', command: 'top rated' },
+               { label: 'Cancel', command: 'cancel' } ],
+  }
+  return await speak(`${caveat}Here are the best ${query} — pick from the cards.`, [cardBlock])
 }
 
 // Open a chosen product (navigate the LIVE page to its URL, reusing the same browser context so we never

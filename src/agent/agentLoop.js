@@ -3838,10 +3838,24 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
       /\bif\s+i\s+(ask|tell|say|want|need)\b/i.test(userMessage)
       || /\b(will|do|would|does|can|could|should)\s+(you|junior)\b[^?]*\b(pay|buy|order|charge|save|store|checkout|purchas)/i.test(userMessage)
       || (/\?\s*$/.test(userMessage.trim()) && /\b(pay|save|store|charge|checkout)\b/i.test(userMessage))
+      // DELIBERATION is never a command: "should I order…", "shall we buy…", "is it worth buying…"
+      // launched a REAL shopping task from a question (caught live 2026-07-20). Thinking ≠ doing.
+      || /^\s*(should|shall|do)\s+(i|we)\b/i.test(userMessage)
+      || /\bis\s+it\s+worth\b/i.test(userMessage)
+    // FOOD DELIVERY is a different DOMAIN: "order dinner from swiggy" must never hit the
+    // amazon/flipkart retail comparator (it returned dinnerware sets for "dinner"). Meals and
+    // food-delivery merchants route to their own flow — for now, an honest offer with buttons.
+    const foodish = /\b(swiggy|zomato|blinkit|zepto|instamart|eatclub|dominos)\b/i.test(userMessage)
+      || /\b(dinner|lunch|breakfast|khana|food|meal|snacks?|pizza|burger|biryani)\b/i.test(userMessage)
     // START a conversational shop: "buy me the best <X> under <₹Y>", "find me the best <X>", "order a <X>".
-    const wantsShop = !isBehaviourQuestion
+    const wantsShop = !isBehaviourQuestion && !foodish
       && (/\b(buy|order)\b/i.test(userMessage) || /\b(find|get)\s+(me\s+)?(the\s+)?best\b/i.test(userMessage))
       && !/\b(uber|cab|ride|taxi|flight|ticket|movie|song|music|video|table|appointment)\b/i.test(userMessage)
+    if (!isBehaviourQuestion && foodish && /\b(buy|order)\b/i.test(userMessage)) {
+      if (opts?.rich?.blocks) opts.rich.blocks.push({ type: 'question', question: 'Food order — how do you want to do it?',
+        options: [ { label: 'Open Swiggy', command: 'open swiggy website' }, { label: 'Open Zomato', command: 'open zomato website' }, { label: 'Never mind', command: null } ] })
+      return `Food orders work differently from product shopping — I'll open the app and we go from there (a proper hands-off food flow is coming). Which one?`
+    }
     if (wantsShop) {
       const query = userMessage
         .replace(/^.*?\b(?:buy|order|find|get)\b\s+/i, '')
