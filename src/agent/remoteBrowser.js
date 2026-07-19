@@ -84,18 +84,65 @@ export async function remoteTap(xNorm, yNorm, mode = 'click') {
     return { ok: true, hint: S.hint }
   }
   try {
-    await S.page.mouse.click(x, y)
-    // SMART settle (was a flat 450ms): if the click navigated, wait for the DOM but cap it; if it
-    // didn't, a short beat is enough. Cuts the click→render round-trip roughly in half.
+    // SMART TAP (Manvir: "if I don't precisely click, Junior should look AROUND it and click what's
+    // valuable; if nothing, ask me"). We don't blindly click the pixel — we resolve what's THERE:
+    //   • exact: the tap is on/inside a clickable element → click IT.
+    //   • near:  no clickable at the point but one is within ~85px → SNAP to the nearest.
+    //   • none:  nothing clickable nearby → don't guess; ask the user.
+    // The chosen element is stamped so Playwright's locator click (auto-scroll, actionability wait,
+    // real trusted events) drives it — far more reliable than a raw coordinate click on a headless
+    // page, and it handles off-screen/lazy elements the pixel-click can't see.
+    const target = await S.page.evaluate(({ x, y }) => {
+      const clickable = e => e && e.nodeType === 1 && (
+        e.matches('a[href],button,input,select,textarea,[role=button],[role=link],[onclick],[tabindex]:not([tabindex="-1"])')
+        || (() => { try { return getComputedStyle(e).cursor === 'pointer' } catch { return false } })())
+      const label = e => (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('title') || e.alt || '').trim().replace(/\s+/g, ' ').slice(0, 60)
+      let el = document.elementFromPoint(x, y)
+      // walk up to the nearest clickable ancestor
+      let n = el, up = 0
+      while (n && up < 6 && !clickable(n)) { n = n.parentElement; up++ }
+      if (n && clickable(n)) { n.setAttribute('data-jtap', '1'); return { found: true, exact: true, label: label(n) } }
+      // nothing on the point — nearest clickable within reach
+      let best = null, bd = Infinity
+      for (const e of document.querySelectorAll('a[href],button,[role=button],[role=link],input,select,[onclick]')) {
+        const r = e.getBoundingClientRect()
+        if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.top > innerHeight) continue
+        const ex = r.left + r.width / 2, ey = r.top + r.height / 2
+        const d = Math.hypot(ex - x, ey - y)
+        if (d < bd && d <= 85) { bd = d; best = e }
+      }
+      if (best) { best.setAttribute('data-jtap', '1'); return { found: true, exact: false, dist: Math.round(bd), label: label(best) } }
+      return { found: false }
+    }, { x, y })
+
+    if (!target.found) {
+      // Don't guess. Ask — the same "tap where you mean" surface as the stuck-hint.
+      S.stuck = { prompt: 'I didn\'t see anything to click there. Tap the thing you want, or tell me what to explore.', ts: Date.now() }
+      await grabFrame()
+      return { ok: true, nothingHere: true }
+    }
+
+    const before = S.page.url()
+    try {
+      await S.page.click('[data-jtap="1"]', { timeout: 2500 })     // robust: scrolls in, waits actionable, real events
+    } catch {
+      await S.page.mouse.click(x, y)                               // fallback: raw coordinate
+    }
+    try { await S.page.evaluate(() => document.querySelector('[data-jtap]')?.removeAttribute('data-jtap')) } catch {}
+
     await Promise.race([
       S.page.waitForLoadState('domcontentloaded', { timeout: 1200 }).catch(() => {}),
       S.page.waitForTimeout(280),
     ])
     await grabFrame()
-    // detectProduct runs OFF the critical path — the click returns now; the readout + a fresher
-    // frame land a beat later and the phone's next /web/session poll picks them up.
+    // CHANGE DETECTION (Manvir: "what if something comes up after the render — re-render it"): a
+    // second grab a beat later catches a modal/cookie-wall/lazy content that appears AFTER the
+    // click settled. In manual mode the 3fps stream also keeps re-rendering continuously.
     detectProduct().then(() => grabFrame()).catch(() => {})
-    return { ok: true, clicked: { x: Math.round(x), y: Math.round(y) }, url: S.page.url() }
+    setTimeout(() => grabFrame().catch(() => {}), 900)
+
+    return { ok: true, clicked: target.label || null, snapped: !target.exact, dist: target.dist || 0,
+             navigated: (() => { try { return S.page.url() !== before } catch { return false } })() }
   } catch (e) { return { ok: false, error: e.message } }
 }
 
