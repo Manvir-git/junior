@@ -102,6 +102,8 @@ export const REGISTRY = [
     aliases: ['yesterday in brief', 'yesterday summary', 'yesterday section'] },
   { key: 'capture.screenMemory', desc: 'Searchable screen-text recall (30 days, scrubbed)', default: true,
     aliases: ['screen memory', 'screen recall', 'screen history', 'screen text memory'] },
+  { key: 'proactive.screenCopilot', desc: 'Screen copilot — offers help with what\'s on screen + gentle habit nudges', default: true,
+    aliases: ['screen copilot', 'screen help', 'copilot', 'screen suggestions', 'watch nudges'] },
   { key: 'ambient.memory',       desc: 'Ambient conversation memory (room audio → searchable)', default: false,
     aliases: ['ambient memory', 'ambient recording', 'conversation memory', 'room memory', 'ambient mode'] },
   { key: 'privacy.guestMode',    desc: 'Guest mode — Junior serves without ANY of the owner\'s personal data (family, habits, health, memory)', default: false,

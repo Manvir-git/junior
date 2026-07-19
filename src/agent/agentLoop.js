@@ -759,41 +759,207 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
         }
       }
     }
+    // ── PRONOUNS — set how Junior refers to Manvir. NEVER guessed from the name; he sets it here. ──
+    {
+      const pm = nMsg.match(/\b(?:my\s+pronouns?\s+(?:are|is)|i\s+(?:go\s+by|use)|refer\s+to\s+me\s+(?:as|with|using)|call\s+me)\s+(he\s*\/?\s*him|she\s*\/?\s*her|they\s*\/?\s*them)\b/i)
+        || nMsg.match(/^\s*(?:junior[,: ]+)?i(?:'?m| am)\s+(?:a\s+)?(male|man|guy|boy|female|woman|girl|lady|non[\s-]?binary|nonbinary)\s*\.?\s*$/i)
+      if (pm) {
+        const w = pm[1].toLowerCase().replace(/\s/g, '')
+        const pron = (/^he|^male|^man|^guy|^boy/.test(w)) ? 'he/him'
+          : (/^she|^female|^woman|^girl|^lady/.test(w)) ? 'she/her'
+          : (/they|non-?binary/.test(w)) ? 'they/them' : null
+        if (pron) {
+          const { setProfile } = await import('../profile.js')
+          setProfile({ pronouns: pron })
+          return `Got it — I'll use ${pron} for you from now on.`
+        }
+      }
+    }
+    // ── SELF-REPAIR & CONNECTIONS — the handlers behind the fix-card BUTTONS (the user taps a
+    // button; the button sends these commands — they must always work, voice too). ──────────────
+    {
+      // FIX EMAIL / GOOGLE — the REAL one-tap re-auth (was a dead link for months): opens the
+      // Google consent page on the Mac, catches the redirect, writes token.json → tools live again.
+      if (/^\s*(?:junior[,: ]+)?fix\s+(?:my\s+)?(?:e?mail|gmail|google|calendar|inbox)\s*\.?\s*$/i.test(nMsg)
+          || /\b(?:sign|log)\s*(?:me\s*)?(?:back\s*)?in(?:to)?\s+(?:to\s+)?google\b/i.test(nMsg)) {
+        const { startGoogleAuth } = await import('../features/email/googleAuth.js')
+        const r = startGoogleAuth({ open: true })
+        if (!r.ok) return `I couldn't start the Google sign-in: ${r.error}`
+        return r.alreadyPending
+          ? `The Google sign-in page is already open on your Mac — finish it there and email comes right back.`
+          : `Opened the Google sign-in on your Mac — approve access there and email + calendar are back instantly. Nothing else needed.`
+      }
+      // USE CLAUDE FOR REPAIRS — the "I have a Claude subscription" button. Finds the CLI and
+      // stores it so the self-healer can make real code fixes on THIS machine.
+      if (/\buse\s+claude\s+(?:for|to)\s+repairs?\b/i.test(nMsg) || /\bset\s*up\s+claude\s+(?:for\s+)?repairs?\b/i.test(nMsg)) {
+        const { execSync } = await import('child_process')
+        let found = ''
+        try { found = execSync('which claude', { encoding: 'utf8', timeout: 5000 }).trim() } catch {}
+        if (!found) { try {
+          found = execSync('ls -d ~/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude 2>/dev/null | sort -V | tail -1',
+            { encoding: 'utf8', shell: '/bin/zsh', timeout: 8000 }).trim()
+        } catch {} }
+        if (found) {
+          const { setControl } = await import('../config/controls.js')
+          setControl('selfheal.claudeBin', found)
+          return `Found Claude Code at ${found} — I'll use it to repair myself from now on. When I hit something I can't fix with a restart, Claude makes the actual code fix (with a backup first, always revertible).`
+        }
+        return `I couldn't find Claude Code on this Mac. Install it with "npm install -g @anthropic-ai/claude-code" (needs your Claude subscription), then tap this again — or tell me where it is: "claude is at /path/to/claude".`
+      }
+      // CLAUDE IS AT <path> — manual pointer.
+      const cp = userMessage.match(/\bclaude\s+is\s+(?:at|in)\s+(\/\S+)/i)
+      if (cp) {
+        const fsMod = await import('fs')
+        if (fsMod.existsSync(cp[1])) {
+          const { setControl } = await import('../config/controls.js')
+          setControl('selfheal.claudeBin', cp[1])
+          return `Got it — Claude at ${cp[1]} is now my repair agent.`
+        }
+        return `I don't see anything at ${cp[1]} — double-check the path?`
+      }
+      // RECONNECT CONNECTORS — the connector fix-card button (also "reconnect notion" etc.).
+      if (/^\s*(?:junior[,: ]+)?reconnect(?:\s+(?:my|the|all))?\s*(?:connectors?|integrations?)?\s*\.?\s*$/i.test(nMsg)
+          || /^\s*(?:junior[,: ]+)?reconnect\s+(\w[\w-]*)\s*(?:connector)?\s*\.?\s*$/i.test(nMsg)) {
+        const { reconnect, probeConnectors } = await import('../mcp/connectorManager.js')
+        await reconnect()
+        const stillDead = await probeConnectors()
+        if (!stillDead.length) return `Reconnected — all your connectors are live again.`
+        return `Reconnected what I could. Still down: ${stillDead.map(d => `${d.name} (${d.why})`).join('; ')}. `
+          + `If it needs a new token, open Settings → Connectors in the app to update it.`
+      }
+      // CONNECT <name> — "connect github", optionally with the token inline ("connect github ghp_x…").
+      const cn = nMsg.match(/^\s*(?:junior[,: ]+)?(?:connect|add|set\s*up)\s+(?:my\s+)?(github|notion|slack|brave|airtable|todoist|gmaps|google\s*maps|postgres|sqlite|obsidian|linear|gdrive|google\s*drive|filesystem|files|memory|puppeteer|browser)\s*(?:connector)?\s*(\S{16,})?\s*\.?\s*$/i)
+      if (cn) {
+        const { CATALOG, addConnector, listConnectors } = await import('../mcp/connectorManager.js')
+        const want = cn[1].toLowerCase().replace(/\s+/g, '')
+        const idMap = { googlemaps: 'gmaps', googledrive: 'gdrive', files: 'filesystem', browser: 'puppeteer' }
+        const id = idMap[want] || want
+        const cat = CATALOG.find(c => c.id === id)
+        if (!cat) return `I don't know a "${cn[1]}" connector — open Settings → Connectors to see everything available.`
+        const { installed } = await listConnectors()
+        const already = installed.find(c => c.name === cat.id)
+        if (already?.connected) return `${cat.name} is already connected (${already.tools} tools live).`
+        const needs = (cat.needs || []).filter(n => n.default === undefined)
+        const tokenNeed = needs.length === 1 && !needs[0].arg ? needs[0] : null
+        if (cn[2] && tokenNeed) {
+          const r = await addConnector(id, { [tokenNeed.key]: cn[2] })
+          return r.ok ? `${cat.name} connected — ${r.tools} tools live. Try me.` : `Hmm: ${r.error || r.message}`
+        }
+        if (!needs.length) {
+          const r = await addConnector(id, {})
+          return r.ok ? (r.needsAuth ? r.message : `${cat.name} connected — ${r.tools} tools live.`)
+                      : `Hmm: ${r.error || r.message}`
+        }
+        if (tokenNeed) {
+          const fsMod = await import('fs'); const os = await import('os'); const p = await import('path')
+          fsMod.writeFileSync(p.join(os.homedir(), '.junior', 'pending_connector.json'),
+            JSON.stringify({ id, key: tokenNeed.key, ts: Date.now() }))
+          return `To connect ${cat.name} I need your ${tokenNeed.label} — ${tokenNeed.hint}. Paste it here and I'll do the rest.`
+        }
+        return `${cat.name} needs a couple of settings — open Settings → Connectors in the app, tap ${cat.name}, and fill them in there.`
+      }
+      // PENDING TOKEN CAPTURE — the very next paste after "connect X" completes it.
+      try {
+        const fsMod = await import('fs'); const os = await import('os'); const p = await import('path')
+        const pcPath = p.join(os.homedir(), '.junior', 'pending_connector.json')
+        if (fsMod.existsSync(pcPath)) {
+          const pc = JSON.parse(fsMod.readFileSync(pcPath, 'utf8'))
+          if (Date.now() - (pc.ts || 0) < 10 * 60000) {
+            const tok = userMessage.trim()
+            if (/^\S{16,}$/.test(tok)) {                        // token-shaped: one long unbroken string
+              fsMod.unlinkSync(pcPath)
+              const { addConnector, CATALOG } = await import('../mcp/connectorManager.js')
+              const cat = CATALOG.find(c => c.id === pc.id)
+              const r = await addConnector(pc.id, { [pc.key]: tok })
+              return r.ok ? `${cat?.name || pc.id} connected — ${r.tools} tools live. Try me.`
+                          : `That token didn't work: ${r.error || r.message} It's saved — fix it in Settings → Connectors, or say "connect ${pc.id}" to retry.`
+            }
+            if (/\b(cancel|never\s*mind|forget|stop)\b/i.test(tok)) { fsMod.unlinkSync(pcPath); return `No problem — cancelled.` }
+          } else fsMod.unlinkSync(pcPath)                       // stale ask — don't eat normal messages
+        }
+      } catch {}
+    }
     // ── CONVERSATION THREADS — park the current topic, resume others with pre-loaded context + recap.
     // Manvir: "I can park N convos; come back to conv 1 and Junior starts with the context we had and
     // reminds me where we were." Explicit (needs a conversation word) so normal commands aren't hijacked.
+    // Thread commands ALWAYS require an explicit conversation word (conversation/convo/chat/topic/
+    // thread/discussion) so they can NEVER hijack "resume the music", "back to the homepage", "pause",
+    // "save this", etc. (Manvir: it was eating normal commands and saying "no parked conversation".)
     if (userId !== 'taskbrain') {
       const raw = nMsg.trim()
-      const CONV = /\b(conversations?|convos?|topics?|threads?|chats?|discussions?)\b/i
-      // PARK
-      if (/^(?:junior[,: ]+)?(?:park|shelve|save|pause)\s+(?:this|that|the|our|it)?\s*(?:conversation|convo|chat|topic|thread|discussion)?\s*(?:for\s+later|aside)?\s*$/i.test(raw)
-          || /^(?:junior[,: ]+)?(?:hold\s+(?:that|this)\s+thought|set\s+(?:this|that)\s+aside|come\s+back\s+to\s+this\s+later|remember\s+where\s+we\s+are|note\s+where\s+we\s+are)\s*$/i.test(raw)) {
+      const CONV = /\b(conversations?|convos?|topics?|threads?|discussions?)\b/i   // NOT "chat" alone (too broad)
+      const mentionsConv = CONV.test(raw)
+      // UNDO a mis-resume — "no, wrong one" / "that's not it" / "put me back". Gated on an ACTUAL recent
+      // switch (undoResume returns null otherwise), so it never fires on a normal "go back".
+      if (/^(?:junior[,: ]+)?(?:no[,.! ]*)?(?:that'?s\s+the\s+)?(?:wrong\s+(?:one|convo|conversation|thread|chat)|not\s+that\s+one|that'?s\s+not\s+(?:it|the\s+(?:one|right\s+one))|undo\s+that|undo\s+the\s+switch|put\s+me\s+back|go\s+back\s+to\s+(?:what|where)\s+we\s+were)\b/i.test(raw)) {
+        const { undoResume } = await import('./threads.js')
+        const u = await undoResume()
+        if (u) return `Sorry about that — you're back on "${u.title}".`
+        // nothing to undo → fall through and treat it as a normal message
+      }
+      // DISAMBIGUATION PICK — only when Junior actually asked "did you mean 1/2/3?". A bare "2" / "the
+      // amazon one" / "the first" resolves it; a non-pick clears the question and falls through normally.
+      const { pendingDisambig } = await import('./threads.js')
+      if (pendingDisambig()) {
+        const { resolveDisambig, clearDisambig } = await import('./threads.js')
+        const picked = await resolveDisambig(raw)
+        if (picked) return `Back on "${picked.title}". Where we left off — ${picked.recap || 'we were just getting into it'}.`
+        clearDisambig()   // they didn't pick one → don't leave the question hanging
+      }
+      // PARK — needs an explicit conversation word, or an unambiguous park phrase.
+      if ((mentionsConv && /^(?:junior[,: ]+)?(?:park|shelve|set\s+aside|pause|hold|save)\b/i.test(raw))
+          || /^(?:junior[,: ]+)?(?:park\s+(?:this|that|it)|hold\s+(?:that|this)\s+thought|come\s+back\s+to\s+this\s+later|remember\s+where\s+we\s+are)\s*$/i.test(raw)) {
         const { parkConversation } = await import('./threads.js')
         const t = await parkConversation()
-        return t ? `Parked "${t.title}" — I've got the whole thread. Say "back to ${t.title.split(' ').slice(0, 3).join(' ')}…" anytime and I'll pick up exactly where we left off.`
+        return t ? `Parked "${t.title}" — I've got the whole thread. Say "back to the ${t.title.split(' ').slice(0, 3).join(' ')} conversation" anytime and I'll pick up where we left off.`
                  : `We haven't really started a topic yet — nothing to park.`
       }
-      // LIST
-      if ((/\b(list|show|which|what)\b/i.test(raw) && CONV.test(raw) && /\b(list|show|which|what|parked|open|going|have|my|are\s+we)\b/i.test(raw))
-          || /^(?:junior[,: ]+)?(?:my\s+)?parked\s+(?:conversations?|convos?|chats?|topics?|threads?)\s*$/i.test(raw)) {
-        const { listThreads } = await import('./threads.js')
-        const th = listThreads()
-        if (!th.length) return `Nothing parked — we're just on this one.`
-        return `Parked conversations (${th.length}${th.length >= 50 ? ', at the 50 cap — oldest/least-used decay out' : ''}):\n`
-          + th.slice(0, 12).map((t, i) => `${i + 1}. ${t.title}${t.turns ? ` — ${t.turns} turns` : ''}`).join('\n')
-          + `\n\nSay "back to <name>" to reopen any.`
+      // START NEW / FRESH — clean slate: parks whatever's live, then only personal + sensor context
+      // carries over (no other conversation data). Junior NEVER refuses to start a topic.
+      const nt = raw.match(/^(?:junior[,: ]+)?(?:start\s+(?:a\s+)?(?:new\s+|fresh\s+)?(?:conversation|convo|topic|chat|discussion)(?:\s+(?:about|on)\s+(.+))?|new\s+(?:conversation|convo|topic|chat)(?:\s+about\s+(.+))?|fresh\s+(?:start|conversation|topic)|let'?s\s+start\s+(?:over|fresh|a\s+new\s+(?:conversation|topic))|clear\s+(?:this|the|our)\s+(?:conversation|convo|chat|context))\s*\.?\s*$/i)
+      if (nt) {
+        const { startTopic } = await import('./threads.js')
+        const topic = (nt[1] || nt[2] || '').trim()
+        await startTopic(topic || null)
+        return topic ? `Alright — ${topic}. Clean slate, go ahead.`
+                     : `Fresh start — what's on your mind?`
       }
-      // RESUME — "resume/reopen X" (unambiguous verbs) OR "back to / return to the X conversation"
-      const rm = raw.match(/^(?:junior[,: ]+)?(?:resume|reopen|(?:go|get|come)\s+back\s+to|back\s+to|return\s+to|switch\s+back\s+to|let'?s\s+(?:get\s+back\s+to|resume|return\s+to))\s+(?:the\s+|our\s+|that\s+|my\s+)?(.+?)\s*(?:conversation|convo|chat|topic|thread|discussion)?\s*$/i)
-      if (rm && (/^(?:junior[,: ]+)?(?:resume|reopen)\b/i.test(raw) || CONV.test(raw))) {
-        const { resumeConversation } = await import('./threads.js')
-        const topic = (rm[1] || '').replace(CONV, '').replace(/\b(the|our|that|my|about|on)\b/gi, '').trim()
-        const t = await resumeConversation(topic)
-        if (t) return `Back on "${t.title}". Where we left off — ${t.recap || "we were just getting into it"}.`
-        return `I don't have a parked conversation matching "${topic}". Say "list conversations" to see what's parked.`
+      if (mentionsConv) {
+        // LIST
+        if (/\b(list|show|which|what|my\s+parked|parked|open)\b/i.test(raw) && /\b(list|show|which|what|parked|open|going|have|my|are\s+we)\b/i.test(raw)) {
+          const { listThreads } = await import('./threads.js')
+          const th = listThreads()
+          if (!th.length) return `Nothing parked — we're just on this one.`
+          return `Parked conversations (${th.length}${th.length >= 50 ? ', at the 50 cap' : ''}):\n`
+            + th.slice(0, 12).map((t, i) => `${i + 1}. ${t.title}${t.turns ? ` — ${t.turns} turns` : ''}`).join('\n')
+            + `\n\nSay "back to the <name> conversation" to reopen any.`
+        }
+        // RESUME — match a parked topic if there is one; if NOT, don't refuse — just START FRESH on
+        // whatever he named (Manvir: "it's not Junior's place to stop me — start a new one on whatever
+        // I say"). Either way, exactly one thread's context is loaded, never two mixed.
+        const rm = raw.match(/^(?:junior[,: ]+)?(?:resume|reopen|(?:go|get|come)\s+back\s+to|back\s+to|return\s+to|switch\s+(?:back\s+)?to|let'?s\s+(?:get\s+back\s+to|resume|return\s+to|continue))\s+(?:the\s+|our\s+|that\s+|my\s+)?(.+?)\s*(?:conversation|convo|topic|thread|discussion)\s*$/i)
+        if (rm) {
+          const { resumeConversation, startTopic, recapActive } = await import('./threads.js')
+          const topic = (rm[1] || '').replace(/\b(the|our|that|my|about|on)\b/gi, '').trim()
+          const t = await resumeConversation(topic)
+          // Several parked topics match closely → ASK instead of guessing the wrong one.
+          if (t && t.ambiguous) {
+            return `A few match "${topic}":\n`
+              + t.candidates.map((c, i) => `${i + 1}. ${c.title}`).join('\n')
+              + `\nWhich one — say the number.`
+          }
+          if (t) return `Back on "${t.title}". Where we left off — ${t.recap || "we were just getting into it"}.`
+          // No match → don't refuse; start fresh on it, but be HONEST that the live topic got parked.
+          const hadLive = !!(await recapActive())
+          await startTopic(topic || null)
+          if (!topic) return `Fresh start — what's up?`
+          return hadLive
+            ? `Couldn't find a "${topic}" conversation — I've parked what we were on and started fresh on ${topic}.`
+            : `Sure — let's get into ${topic}.`
+        }
       }
-      // RECAP the active topic
-      if (/^(?:junior[,: ]+)?(?:what\s+(?:were|are)\s+we\s+(?:talking\s+about|discussing|on|saying)|where\s+(?:were|are)\s+we|remind\s+me\s+where\s+we\s+(?:are|left\s+off)|recap(?:\s+(?:this|our\s+(?:chat|conversation)))?)\s*\??\s*$/i.test(raw)) {
+      // RECAP the active topic (specific phrasings only — never grabs a normal command).
+      if (/^(?:junior[,: ]+)?(?:what\s+(?:were|are)\s+we\s+(?:talking\s+about|discussing|on|saying)|where\s+(?:were|are)\s+we|remind\s+me\s+where\s+we\s+(?:are|left\s+off))\s*\??\s*$/i.test(raw)) {
         const { recapActive } = await import('./threads.js')
         const r = await recapActive()
         return r ? `We're on — ${r}` : `We just started, no real thread yet — what's on your mind?`
@@ -803,7 +969,7 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
     // task ("commitment to Harmander") then nags it forever; this drops it for good so it never returns.
     {
       const raw = nMsg.trim()
-      const kill    = /^(?:junior[,: ]+)?(?:forget|drop|cancel|remove|delete|clear|scrap|ignore)\b/i.test(raw) && /\b(commitment|task|nudge|plan|to.?do|follow.?up|thing)\b/i.test(raw)
+      const kill    = /^(?:junior[,: ]+)?(?:forget|drop|cancel|remove|delete|clear|scrap)\b/i.test(raw) && /\b(commitment|reminder\s+about|nudge|follow.?up|the\s+(?:harmander|.+?)\s+(?:commitment|plan))\b/i.test(raw)
       const stopIt  = /^(?:junior[,: ]+)?stop\s+(?:reminding|nagging|poking|bugging|pinging|telling|prompting)\s+me\b/i.test(raw)
       const notTask = /\b(?:that'?s|this\s+is|it'?s|its)\s+not\s+(?:a\s+|my\s+|even\s+a\s+)?(?:task|commitment|thing|to.?do|deal)\b/i.test(raw)
       if (kill || stopIt || notTask) {

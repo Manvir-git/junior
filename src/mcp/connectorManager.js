@@ -37,6 +37,26 @@ export const CATALOG = [
     needs: [{ key: 'BRAVE_API_KEY', label: 'Brave API key', hint: 'brave.com/search/api' }] },
   { id: 'gdrive', name: 'Google Drive', icon: '📄', desc: 'Search & read Drive files',
     command: 'npx', args: ['-y', '@modelcontextprotocol/server-gdrive'], needs: [], oauth: 'Google' },
+  { id: 'notion', name: 'Notion', icon: '📝', desc: 'Read & write Notion pages and databases',
+    command: 'npx', args: ['-y', '@notionhq/notion-mcp-server'],
+    needs: [{ key: 'NOTION_TOKEN', label: 'Notion integration token', hint: 'notion.so/my-integrations → internal integration secret (ntn_…)' }] },
+  { id: 'linear', name: 'Linear', icon: '📐', desc: 'Issues, projects & cycles in Linear',
+    command: 'npx', args: ['-y', 'mcp-remote', 'https://mcp.linear.app/sse'], needs: [], oauth: 'Linear' },
+  { id: 'todoist', name: 'Todoist', icon: '✅', desc: 'Tasks & projects in Todoist',
+    command: 'npx', args: ['-y', '@abhiz123/todoist-mcp-server'],
+    needs: [{ key: 'TODOIST_API_TOKEN', label: 'Todoist API token', hint: 'todoist.com/app/settings/integrations/developer' }] },
+  { id: 'airtable', name: 'Airtable', icon: '🗂️', desc: 'Query & update Airtable bases',
+    command: 'npx', args: ['-y', 'airtable-mcp-server'],
+    needs: [{ key: 'AIRTABLE_API_KEY', label: 'Airtable personal access token', hint: 'airtable.com/create/tokens (pat…)' }] },
+  { id: 'gmaps', name: 'Google Maps', icon: '🗺️', desc: 'Places, directions, distances',
+    command: 'npx', args: ['-y', '@modelcontextprotocol/server-google-maps'],
+    needs: [{ key: 'GOOGLE_MAPS_API_KEY', label: 'Maps API key', hint: 'console.cloud.google.com → APIs & credentials' }] },
+  { id: 'sqlite', name: 'SQLite', icon: '🗄️', desc: 'Query a local SQLite database file',
+    command: 'npx', args: ['-y', 'mcp-server-sqlite-npx'],
+    needs: [{ key: 'path', label: 'Database file', hint: '/path/to/data.sqlite', arg: true }] },
+  { id: 'obsidian', name: 'Obsidian', icon: '💎', desc: 'Search & read your Obsidian vault notes',
+    command: 'npx', args: ['-y', 'mcp-obsidian'],
+    needs: [{ key: 'path', label: 'Vault folder', hint: 'e.g. ~/Documents/MyVault', arg: true }] },
 ]
 
 function readConfig() {
@@ -141,6 +161,25 @@ export async function toggleConnector(name, enabled) {
 export async function reconnect() {
   await reload()
   return listConnectors()
+}
+
+// Health view for self-heal: which installed+ENABLED connectors are actually dead right now —
+// either they never connected (bad token / npx failure) or they connected and later died (the
+// zombie case getMcpStatus can't see; probeMcp really pings each one). Returns [{name, why}].
+export async function probeConnectors() {
+  const cfg = readConfig().mcpServers || {}
+  const enabled = Object.entries(cfg).filter(([, c]) => c && !c.disabled).map(([n]) => n)
+  if (!enabled.length) return []
+  let probes = []
+  try { const { probeMcp } = await import('./mcpClient.js'); probes = await probeMcp() } catch {}
+  const probeByName = new Map(probes.map(p => [p.name, p]))
+  const dead = []
+  for (const name of enabled) {
+    const p = probeByName.get(name)
+    if (!p) dead.push({ name, why: 'never connected (bad token, sign-in needed, or install failure)' })
+    else if (!p.alive) dead.push({ name, why: `stopped responding (${p.error || 'no reply'})` })
+  }
+  return dead
 }
 
 async function reload() {

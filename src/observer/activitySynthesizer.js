@@ -695,6 +695,11 @@ function processScreenFile() {
     // Before the cooldowns — those only throttle the LLM, not the archive.
     import('./screenMemory.js').then(m => m.appendScreenCapture(sc)).catch(() => {})
 
+    // Screen copilot: cheap deterministic checks (error on screen → offer help; binge → gentle
+    // nudge) that only ENQUEUE candidates — the proactive reasoner + all its gates decide if any
+    // of it is worth voicing. Before the cooldowns too: it makes no LLM calls of its own.
+    import('./screenCopilot.js').then(m => m.screenCopilotCheck(sc)).catch(() => {})
+
     const type     = sc.contentType || 'document'
     const cooldown = SCREEN_COOLDOWNS[type] ?? 60_000
     if (Date.now() - (_screenCallTs[type] ?? 0) < cooldown) return

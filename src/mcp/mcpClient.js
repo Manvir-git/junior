@@ -71,6 +71,25 @@ export function getMcpStatus() {
   return [...clients.keys()].map(name => ({ name, connected: true, tools: counts[name] || 0 }))
 }
 
+// REAL liveness probe. getMcpStatus() above only reports Map membership — a server that crashed
+// AFTER connecting still shows "connected" forever. This actually pings each client (listTools
+// with a timeout) so health checks can tell live from zombie and offer a reconnect.
+export async function probeMcp({ timeoutMs = 4000 } = {}) {
+  const out = []
+  for (const [name, client] of clients) {
+    try {
+      await Promise.race([
+        client.listTools(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('probe timeout')), timeoutMs)),
+      ])
+      out.push({ name, alive: true })
+    } catch (e) {
+      out.push({ name, alive: false, error: e.message })
+    }
+  }
+  return out
+}
+
 // Close every client and reconnect from the (freshly edited) config — this is what makes
 // add/remove/toggle a connector take effect LIVE, with no pm2 restart. Re-warms tool embeddings
 // so the new tools are actually selectable by the router.

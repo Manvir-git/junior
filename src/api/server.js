@@ -2002,6 +2002,39 @@ app.post('/approvals/respond', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
+// ── Parked conversations — the in-app "conversations" list. GET /threads → rows (title, summary,
+// turn count, when). GET /threads/:id → the full thread so the app can render it as chat bubbles.
+// POST /threads/:id/resume → make it the live topic. DELETE /threads/:id → drop it. ─────────────
+app.get('/threads', auth, async (req, res) => {
+  try {
+    const { listThreads } = await import('../agent/threads.js')
+    res.json({ threads: listThreads() })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.get('/threads/:id', auth, async (req, res) => {
+  try {
+    const { getThread } = await import('../agent/threads.js')
+    const t = getThread(req.params.id)
+    if (!t) return res.status(404).json({ error: 'no such conversation' })
+    res.json({ thread: t })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/threads/:id/resume', auth, async (req, res) => {
+  try {
+    const { getThread, resumeConversation } = await import('../agent/threads.js')
+    const t = getThread(req.params.id)
+    if (!t) return res.status(404).json({ error: 'no such conversation' })
+    const r = await resumeConversation(t.title)   // fuzzy-matches its own title → restores turns
+    res.json({ ok: !!r, title: t.title, recap: r?.recap || null })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.delete('/threads/:id', auth, async (req, res) => {
+  try {
+    const { deleteThread } = await import('../agent/threads.js')
+    res.json({ ok: deleteThread(req.params.id) })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 app.post('/livetask/respond', auth, async (req, res) => {
   try {
     const verdict = String(req.body?.verdict) === 'deny' ? 'deny' : 'approve'
@@ -4365,6 +4398,7 @@ app.listen(PORT, () => {
 const RELAY_URL    = process.env.RELAY_URL    // e.g. https://junior-relay.YOUR-SUBDOMAIN.workers.dev
 const RELAY_SECRET = process.env.RELAY_SECRET // shared secret, set in .env + wrangler secret
 
+let _relayAuthNotified = 0
 async function relayFetch(path, method = 'GET', body = null) {
   if (!RELAY_URL || !RELAY_SECRET) return null
   try {
@@ -4374,6 +4408,23 @@ async function relayFetch(path, method = 'GET', body = null) {
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(5000),
     })
+    // A rotated/mismatched RELAY_SECRET makes the worker 401 — which used to be swallowed as a plain
+    // null, silently killing the offline phone→Mac path with NO error and NO notice. Make it LOUD:
+    // log every time, tell Manvir at most once / 6h with the exact reconcile steps.
+    if (res.status === 401 || res.status === 403) {
+      console.error(`[relay] auth rejected (${res.status}) — this Mac's RELAY_SECRET doesn't match the worker's`)
+      const now = Date.now()
+      if (now - _relayAuthNotified > 6 * 3600_000) {
+        _relayAuthNotified = now
+        try {
+          const { deliver } = await import('../utils/deliver.js')
+          await deliver(
+            `My relay link is being rejected — the RELAY_SECRET on this Mac no longer matches the Cloudflare worker's, so the offline phone→Mac path is down. Fix: set the SAME value in .env (RELAY_SECRET) and via \`wrangler secret put RELAY_SECRET\`, then restart me.`,
+            { topic: 'system health', title: 'Junior · relay' })
+        } catch {}
+      }
+      return null
+    }
     return res.ok ? await res.json() : null
   } catch { return null }
 }
