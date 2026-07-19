@@ -53,12 +53,18 @@ function alreadyKnown(name) {
 // The full NOTICE → INVESTIGATE → INTEGRATE → SURFACE pass over fresh validated news items.
 // Called after every worldMonitor scan (event-driven — the stream IS the trigger). Max 2 deep
 // investigations per pass so a busy news day never floods the model or the web.
-export async function adaptFromWorld(freshItems = [], { maxInvestigations = 2 } = {}) {
+export async function adaptFromWorld(freshItems = [], { maxInvestigations = null } = {}) {
   try { const { beat } = await import('../health/capabilityHeartbeat.js'); beat('world-adapt') } catch {}
   const state = loadJson(STATE, { seen: [] })
   const seen = new Set(state.seen)
   const out = { noticed: 0, investigated: 0, integrated: 0 }
+  // Presence-scaled: light while Manvir is using the machine (never break the flow), deeper when
+  // Junior has the device to itself. Investigation itself is pure HTTP — no window, no focus.
   let budget = maxInvestigations
+  if (budget == null) {
+    try { const { autonomyBudget } = await import('../utils/presence.js'); budget = autonomyBudget({ activeBudget: 1, idleBudget: 3 }) }
+    catch { budget = 2 }
+  }
 
   for (const item of freshItems) {
     const key = (item.key || '') + '|' + (item.headline || '').slice(0, 60)

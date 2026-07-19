@@ -446,7 +446,19 @@ async function act(page, d, snap, usedCodes, otpState, hint, log, secrets = null
 }
 
 // ── The loop ──────────────────────────────────────────────────────────────────
-export async function launchBrowser() { return launch() }   // for session recovery (reopen the product)
+// POLICY (Manvir): a VISIBLE browser may only open for user-initiated flows (shopping, web tasks
+// he asked for). Autonomous/background work must stay headless — and if it ever genuinely needs a
+// headful window, it waits for an idle machine (presence.userLooksActive() === false). Callers
+// pass {autonomous:true} to enforce this at the door.
+export async function launchBrowser({ autonomous = false } = {}) {
+  if (autonomous) {
+    try {
+      const { userLooksActive } = await import('../utils/presence.js')
+      if (userLooksActive()) throw new Error('autonomous headful launch refused — user is active (policy: never break the flow)')
+    } catch (e) { if (/refused/.test(e.message)) throw e }
+  }
+  return launch()
+}   // for session recovery (reopen the product)
 
 // GEMMA-DRIVEN LOGIN — one AUTONOMOUS task. gemma looks at whatever login UI the site shows and drives the
 // WHOLE thing itself (id/phone → continue → password OR "sign in with OTP" → read+enter OTP → submit). No
