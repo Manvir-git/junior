@@ -487,6 +487,7 @@ schedule('*/10 * * * *', async () => {
   const h = hourIST()
   if (h < 8 || h >= 23) return   // don't speak at night
   try {
+    try { const { beat } = await import('./health/capabilityHeartbeat.js'); beat('proactive-reasoner') } catch {}
     const { runProactiveReasoner } = await import('./recommendations/proactiveReasoner.js')
     const r = await runProactiveReasoner()
     if (r.spoke) console.log(`[proactive] spoke: "${r.message}"`)
@@ -618,6 +619,7 @@ import('./observer/routineObserver.js')
 schedule('*/45 * * * *', async () => {
   try {
     const { runSelfHeal } = await import('./health/selfHeal.js')
+    try { const { beat } = await import('./health/capabilityHeartbeat.js'); beat('selfheal') } catch {}
     await runSelfHeal()
   } catch (e) {
     console.warn('[scheduler] selfHeal error:', e.message)
@@ -756,6 +758,7 @@ schedule('50 20 * * *', async () => {   // 20:50 UTC ≈ 02:20 IST
 // ~/.junior/memory_hygiene_log.jsonl. Safe — only cleans/merges, never invents data.
 schedule('50 21 * * *', async () => {   // 21:20 UTC ≈ 02:50 IST
   try {
+    try { const { beat } = await import('./health/capabilityHeartbeat.js'); beat('memory-hygiene') } catch {}
     const { runMemoryHygiene } = await import('./memory/dedupMerge.js')
     const r = await runMemoryHygiene({ apply: true })
     const n = r.sanitize.length + r.merged.length
@@ -786,6 +789,7 @@ schedule('50 21 * * *', async () => {   // 21:20 UTC ≈ 02:50 IST
 // recording is Junior's job, no user involvement. Money-moving actions always ask (butler cards).
 schedule('*/10 * * * *', async () => {
   try {
+    try { const { beat } = await import('./health/capabilityHeartbeat.js'); beat('money-scan') } catch {}
     const { scanMessages, enrichMerchants, extractWithModel } = await import('./features/money/moneyWatchdog.js')
     const r = scanMessages()
     if (r.txns || r.offers || r.queued) console.log(`[money] +${r.txns} txns, +${r.offers} offers, ${r.queued || 0} queued for model`)
@@ -800,6 +804,7 @@ schedule('*/10 * * * *', async () => {
 // Daily 10:00 IST: offers expiring within 48h → one proactive candidate (value bar applies).
 schedule('30 4 * * *', async () => {   // 04:30 UTC = 10:00 IST
   try {
+    try { const { beat } = await import('./health/capabilityHeartbeat.js'); beat('money-offers') } catch {}
     const { expiringOffers } = await import('./features/money/moneyWatchdog.js')
     const exp = expiringOffers(2)
     if (exp.length) {
@@ -815,6 +820,7 @@ schedule('30 4 * * *', async () => {   // 04:30 UTC = 10:00 IST
 // Weekly Sunday 11:00 IST: subscription review — unused paid subs → butler cancel-cards (ASK, never auto).
 schedule('30 5 * * 0', async () => {   // 05:30 UTC Sun = 11:00 IST
   try {
+    try { const { beat } = await import('./health/capabilityHeartbeat.js'); beat('subscription-review') } catch {}
     const { subscriptionReview } = await import('./features/money/moneyWatchdog.js')
     const cards = await subscriptionReview()
     if (cards.length) console.log(`[money] subscription review → ${cards.length} cancel card(s): ${cards.join(', ')}`)
@@ -825,7 +831,10 @@ schedule('30 5 * * 0', async () => {   // 05:30 UTC Sun = 11:00 IST
 // Junior goes passive during a calendar event and resumes after. Was silently DEAD for months
 // (the osascript version fired permission popups on every restart, so its import was removed).
 schedule('*/5 * * * *', async () => {
-  try { const { checkCalendarModeCached } = await import('./observer/modeManager.js'); await checkCalendarModeCached() }
+  try {
+    const { beat } = await import('./health/capabilityHeartbeat.js'); beat('calendar-autoquiet')
+    const { checkCalendarModeCached } = await import('./observer/modeManager.js'); await checkCalendarModeCached()
+  }
   catch (e) { console.warn('[mode] cached calendar check error:', e.message) }
 })
 
@@ -834,6 +843,7 @@ schedule('*/5 * * * *', async () => {
 // and asks about the top TWO via Decisions-Center cards — never a flood, never auto-confirmed.
 schedule('0 5 * * 6', async () => {   // 05:00 UTC Sat = 10:30 IST
   try {
+    try { const { beat } = await import('./health/capabilityHeartbeat.js'); beat('family-seed') } catch {}
     const { seedFamilyFromContacts, pendingFamily } = await import('./family/familyModel.js')
     const r = seedFamilyFromContacts()
     if (r.seeded.length) console.log(`[family] seeded ${r.seeded.length}: ${r.seeded.slice(0, 3).join('; ')}`)
@@ -894,6 +904,7 @@ schedule('15 */6 * * *', async () => {
       }
       for (const e of enrolled.filter(x => !x.ok)) console.warn(`[faces] ${e.person}/${e.file}: ${e.error}`)
     } catch {}
+    try { const { beat } = await import('./health/capabilityHeartbeat.js'); beat('data-health') } catch {}
     // Whole-system self-heal: supervisor checks processes + pipelines + tools + deps,
     // auto-restarts what's safe, and makes ONE budgeted Claude call for anything left.
     const { getControl } = await import('./config/controls.js')

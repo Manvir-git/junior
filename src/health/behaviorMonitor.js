@@ -23,6 +23,7 @@ import { join } from 'path'
 import { homedir } from 'os'
 import { JUNIOR_DIR, FILES } from '../constants.js'
 import { categoryOf, factsOf, wordOverlap } from '../recommendations/proactiveDedup.js'
+import { checkHeartbeats, beat as capBeat } from './capabilityHeartbeat.js'
 
 const OUTCOMES = join(JUNIOR_DIR, 'delivery_outcomes.jsonl')
 const STATE    = join(JUNIOR_DIR, 'behavior_monitor_state.json')
@@ -264,6 +265,8 @@ function checkErrorBursts(state) {
 
 // ── Main ─────────────────────────────────────────────────────────────────────
 export function runBehaviorChecks() {
+  // heartbeat: the watchdog itself must be watchable (a dead watchdog is the worst silent death)
+  try { capBeat('behavior-checks') } catch {}
   const state = loadState()
   if (!state.logOffsets) state.logOffsets = {}
   const issues = []
@@ -271,6 +274,10 @@ export function runBehaviorChecks() {
     try { const r = check(); if (r) issues.push(r) } catch (e) { console.warn(`[behavior] ${check.name} error:`, e.message) }
   }
   try { issues.push(...checkErrorBursts(state)) } catch (e) { console.warn('[behavior] checkErrorBursts error:', e.message) }
+  // capability heartbeats — the "silently unwired feature" detector. THE answer to "why do
+  // features die and Junior never notices": unwired code emits nothing, but its heartbeat
+  // going stale is loud. Flows into the same notify/escalate path as every other defect.
+  try { issues.push(...checkHeartbeats()) } catch (e) { console.warn('[behavior] checkHeartbeats error:', e.message) }
   saveState(state)
   return issues
 }

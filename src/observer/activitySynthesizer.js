@@ -694,6 +694,7 @@ function processScreenFile() {
     // Screen memory: every distinct capture becomes searchable recall (scrubbed).
     // Before the cooldowns — those only throttle the LLM, not the archive.
     import('./screenMemory.js').then(m => m.appendScreenCapture(sc)).catch(() => {})
+    import('../health/capabilityHeartbeat.js').then(m => m.beat('screen-flow')).catch(() => {})
 
     // Screen copilot: cheap deterministic checks (error on screen → offer help; binge → gentle
     // nudge) that only ENQUEUE candidates — the proactive reasoner + all its gates decide if any
