@@ -106,28 +106,34 @@ export async function onIphonePing(ping) {
   if (!ping?.battery) return
   const pct      = Math.round(ping.battery.level * 100)
   const charging = !!ping.battery.charging
-  if (charging) return  // already charging — no alert
 
   const state = readState()
-  const place = ping.location?.area || ping.location?.place || null
+  // Re-arm ONLY when the phone has RECOVERED above the low tier — NOT the instant it's plugged in.
+  // Otherwise plugging in/out quickly at low battery re-spoke the alert every single cycle (Manvir:
+  // "I plug in and out n times, it speaks n times"). A real charge past 25% is what resets it.
+  if (pct > 25) { if (state.iphone_low_armed === false) { state.iphone_low_armed = true; writeState(state) } }
+  if (charging) return  // charging → no alert
 
-  if (pct <= 20 && canFire(state, 'iphone_low')) {
+  const place = ping.location?.area || ping.location?.place || null
+  if (pct <= 20 && state.iphone_low_armed !== false && canFire(state, 'iphone_low')) {
     const config    = getConfig()
     const isAtHome  = place && config.homeLocation
       ? place.toLowerCase().includes(config.homeLocation.toLowerCase())
       : true  // assume home if no config
 
+    const pick = arr => arr[Math.floor(Math.random() * arr.length)]
     const events = getUpcomingEvents(2)
-    let msg = `iPhone at ${pct}%.`
+    let msg
     if (!isAtHome && events.length) {
-      msg += ` You're out and have "${events[0].title}" in ${events[0].minsAway} min — charge when you can.`
+      msg = `Your phone's at ${pct}% and you've got "${events[0].title}" in ${events[0].minsAway} min — grab a charge when you can.`
     } else if (!isAtHome) {
-      msg += ` You're away from home — find a charger.`
+      msg = pick([`Phone's down to ${pct}% and you're out — worth finding a charger.`, `Heads up — phone's at ${pct}% while you're away from home.`])
     } else {
-      msg += ` Plug in your iPhone.`
+      msg = pick([`Phone's getting low, ${pct}% — might want to plug it in.`, `Heads up — your phone's down to ${pct}%.`, `${pct}% on the phone — worth charging soon.`])
     }
 
     await deliver(msg, { topic: 'battery', title: 'Battery' })
+    state.iphone_low_armed = false   // disarm until it charges back above 25%
     markFired(state, 'iphone_low')
     writeState(state)
     console.log(`[proactiveHooks] iPhone battery alert: ${pct}% (${place ?? 'unknown place'})`)

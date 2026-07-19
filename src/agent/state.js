@@ -42,7 +42,10 @@ function loadState() {
 // entries come from disk, the saver's own userId is authoritative (so it can also DELETE its own).
 const USERID_KEYED = ['pendingEmails', 'pendingEmailList', 'activeSessions', 'pendingAttachments', 'pendingAttachmentList', 'pendingOutbound']
 
-function saveState(state, ownerId = null) {
+// opts.clearingConversation: the caller is DELIBERATELY emptying state.conversation (park / switch /
+// undo in threads.js). Without this hint, a concurrent turn's disk tail could be unioned back in and
+// resurrect the topic we just parked — so on an intentional clear we honour the empty write.
+function saveState(state, ownerId = null, opts = {}) {
   if (!fs.existsSync(STATE_DIR)) fs.mkdirSync(STATE_DIR, { recursive: true })
   // RACE-SAFE (mirrors workingContext.saveWC): re-read disk and merge before the atomic write, so
   // two overlapping turns don't clobber each other's conversation tail or pending state.

@@ -32,6 +32,8 @@ function writeState(s) {
   try { fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2)) } catch {}
 }
 
+const pick = arr => arr[Math.floor(Math.random() * arr.length)]
+
 function canFire(state, key, cooldownMs) {
   const last = state[key]
   if (!last) return true
@@ -207,23 +209,29 @@ async function check() {
   // long unplugged session (Manvir received ~100 "consider plugging in" messages). Seeing the
   // Mac charging re-arms the alerts; until then, one "low" and one "critical" per discharge.
   const _armedBefore = `${state.mac_low_armed}|${state.mac_critical_armed}`
-  if (mac?.charging) { state.mac_low_armed = true; state.mac_critical_armed = true }
+  // Re-arm ONLY when the battery has actually RECOVERED above the tier — NOT the instant it's plugged
+  // in. Otherwise a quick plug in/out at low battery re-fires the alert every cycle (Manvir: "I plug
+  // in and out quickly, it speaks again n times"). Charging up past the tier = a genuine reset.
+  if (mac) {
+    if (mac.level > 30) state.mac_low_armed = true        // recovered above the 25% tier
+    if (mac.level > 15) state.mac_critical_armed = true   // recovered above the 10% tier
+  }
   if (mac && !mac.charging) {
     if (mac.level <= 10 && state.mac_critical_armed !== false && canFire(state, 'mac_critical', COOLDOWNS.mac_critical)) {
       state.mac_critical_armed = false
       const timeNote = mac.timeRemaining ? ` (${mac.timeRemaining} left)` : ''
-      alerts.push({ key: 'mac_critical', msg: `Mac battery critical: ${mac.level}%${timeNote}. Plug in now.` })
+      alerts.push({ key: 'mac_critical', msg: pick([`Mac's down to ${mac.level}%${timeNote} — plug it in now or it'll drop.`, `Careful — Mac's at ${mac.level}%${timeNote}, get it on a charger.`]) })
     } else if (mac.level <= 25 && state.mac_low_armed !== false && canFire(state, 'mac_low', COOLDOWNS.mac_low)) {
       state.mac_low_armed = false
       if (goingOutSoon) {
         const eventName = events[0]?.title || 'upcoming event'
         alerts.push({
           key: 'going_out',
-          msg: `Mac is at ${mac.level}% and you have "${eventName}" in ${minsToEvent} min. Charge before you leave — or grab the power bank.`,
+          msg: `Mac's at ${mac.level}% and you've got "${eventName}" in ${minsToEvent} min — top it up before you head out, or grab the power bank.`,
         })
       } else {
-        const timeNote = mac.timeRemaining ? ` (~${mac.timeRemaining} remaining)` : ''
-        alerts.push({ key: 'mac_low', msg: `Mac battery at ${mac.level}%${timeNote}. Consider plugging in.` })
+        const timeNote = mac.timeRemaining ? ` (~${mac.timeRemaining} left)` : ''
+        alerts.push({ key: 'mac_low', msg: pick([`Heads up — Mac's down to ${mac.level}%${timeNote}, might want to plug in.`, `Mac's getting low, ${mac.level}%${timeNote} — worth charging soon.`]) })
       }
     }
   }

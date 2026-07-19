@@ -19,6 +19,7 @@ const DEFAULTS = {
   city: '',            // default location for weather/local ("" → ask, don't guess)
   timezone: 'Asia/Kolkata',
   regNumber: '',       // college/reg id (India-specific, optional)
+  pronouns: '',        // "he/him" | "she/her" | "they/them" — "" → NEVER guess from the name; use "you"
 }
 
 let _cache = null, _cacheAt = 0
@@ -37,10 +38,12 @@ export function getProfile() {
     city:     f.city     ?? process.env.USER_CITY           ?? DEFAULTS.city,
     timezone: f.timezone ?? process.env.USER_TIMEZONE       ?? DEFAULTS.timezone,
     regNumber:f.regNumber?? process.env.USER_REG_NUMBER     ?? DEFAULTS.regNumber,
+    pronouns: f.pronouns ?? DEFAULTS.pronouns,
   }
   _cache = p; _cacheAt = Date.now()
   return p
 }
+export const ownerPronouns = () => getProfile().pronouns
 
 // Convenience getters. NO hardcoded person anywhere — Junior is a product; identity comes from
 // ~/.junior/profile.json (setup wizard) or env. Pre-setup, address generically.
@@ -50,7 +53,7 @@ export const ownerCity  = () => getProfile().city
 
 export function setProfile(patch = {}) {
   const cur = readFile_()
-  const allowed = ['name', 'email', 'phone', 'city', 'timezone', 'regNumber']
+  const allowed = ['name', 'email', 'phone', 'city', 'timezone', 'regNumber', 'pronouns']
   const next = { ...cur }
   for (const k of allowed) if (patch[k] !== undefined) next[k] = String(patch[k]).trim()
   try {

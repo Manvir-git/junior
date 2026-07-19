@@ -6,18 +6,64 @@
 // A thread is just a named SNAPSHOT of the conversation array (role/content turns) + a summary. Park =
 // save the live conversation into a thread and clear the slate; resume = restore that thread's turns
 // into the live conversation (so the agent's normal context-injection carries the whole history back).
+//
+// ROBUSTNESS (2026-07-19): resume RANKS by relevance (not first-inserted), ASKS when ambiguous, is
+// UNDOABLE ("wrong one"), never injects malformed turns, and the store is written ATOMICALLY with a
+// .bak/.corrupt safety net so a bad byte can't silently erase every parked conversation.
 
 import fs from 'fs'
 import path from 'path'
 import { homedir } from 'os'
+import { writeJsonAtomic } from '../utils/atomicWrite.js'
 
 const FILE = path.join(homedir(), '.junior', 'threads.json')
+const BAK  = `${FILE}.bak`
 const MAX_THREADS = 50
 
-function read() { try { return JSON.parse(fs.readFileSync(FILE, 'utf8')) } catch { return { threads: {}, activeId: null } } }
-function write(s) { try { fs.writeFileSync(FILE, JSON.stringify(s, null, 1)) } catch {} }
+// Read the store. NEVER silently nuke parked conversations on a bad parse: stash the corrupt file,
+// then fall back to the last-known-good .bak (state.js does the same for state.json). Only a truly
+// unrecoverable situation returns the empty store.
+function read() {
+  try {
+    return JSON.parse(fs.readFileSync(FILE, 'utf8'))
+  } catch (e) {
+    if (fs.existsSync(FILE)) {
+      try { fs.copyFileSync(FILE, `${FILE}.corrupt`) } catch {}
+      console.error('[threads] threads.json unreadable — trying .bak (corrupt copy saved):', e.message)
+      try {
+        const bak = JSON.parse(fs.readFileSync(BAK, 'utf8'))
+        console.error('[threads] recovered parked conversations from .bak')
+        return bak
+      } catch {}
+    }
+    return { threads: {}, activeId: null }
+  }
+}
+// Write the store ATOMICALLY (temp + rename — a crash mid-write can't leave truncated JSON), rotating
+// the current VALID file to .bak first so one bad write can never erase history. Errors are logged,
+// not swallowed, so the behavior monitor's error-burst scan can see a persistent write failure.
+function write(s) {
+  try {
+    try {
+      if (fs.existsSync(FILE)) {
+        JSON.parse(fs.readFileSync(FILE, 'utf8'))   // only back up a VALID current file
+        fs.copyFileSync(FILE, BAK)
+      }
+    } catch {}
+    writeJsonAtomic(FILE, s)
+  } catch (e) { console.error('[threads] write failed:', e.message) }
+}
 function uid() { return `th_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}` }
 const iso = () => new Date().toISOString()
+
+// A live conversation is [{role, content}]. Restoring garbage (wrong shape / non-string content) into
+// state.conversation would poison the LLM context — so every restore path filters through this.
+function validTurns(arr) {
+  if (!Array.isArray(arr)) return []
+  return arr.filter(m => m && typeof m === 'object'
+    && (m.role === 'user' || m.role === 'assistant' || m.role === 'system')
+    && typeof m.content === 'string')
+}
 
 function titleFrom(turns, hint) {
   if (hint) return hint.replace(/\s+/g, ' ').trim().slice(0, 60)
@@ -36,6 +82,38 @@ function summaryFrom(turns) {
   else if (lastU && lastU !== firstU) parts.push(`you last said "${clip(lastU.content)}"`)
   return parts.join('; ')
 }
+
+// ── Relevance ranking (fixes "picked the wrong / oldest-inserted convo") ─────────────────────────
+const STOP = new Set(['the', 'our', 'that', 'this', 'my', 'a', 'an', 'to', 'on', 'about', 'of', 'with',
+  'conversation', 'conversations', 'chat', 'topic', 'thread', 'back', 'return', 'go', 'we', 'were', 'was'])
+function tokens(s) { return String(s || '').toLowerCase().match(/[a-z0-9]+/g) || [] }
+
+// Score how well thread t answers query q. 0 = no match. Whole-word title hits dominate; summary hits
+// count weakly (the summary bakes in Junior's OWN replies, which contaminate substring matching); a
+// small recency nudge breaks ties among genuine matches — NEVER insertion order.
+function scoreThread(t, q) {
+  const ql = String(q || '').toLowerCase().trim()
+  if (!ql) return 0
+  const title = (t.title || '').toLowerCase()
+  const summary = (t.summary || '').toLowerCase()
+  let score = 0
+  if (title === ql) score += 100
+  else if (title.includes(ql)) score += 40
+  const qWords = tokens(ql).filter(w => !STOP.has(w))
+  const tWords = new Set(tokens(title))
+  const sWords = new Set(tokens(summary))
+  for (const w of qWords) {
+    if (tWords.has(w)) score += 12          // whole-word title hit (strong)
+    else if (title.includes(w)) score += 5  // substring title hit (weaker — 'car' in 'carnival')
+    if (sWords.has(w)) score += 3           // summary word hit (low weight — contaminated)
+  }
+  if (score > 0) {
+    const ageDays = (Date.now() - new Date(t.lastActive || t.createdAt).getTime()) / 86400000
+    score += Math.max(0, 3 - ageDays * 0.1)
+  }
+  return score
+}
+
 // higher = keep. rewards use (accessCount), depth (turns), recency; penalises age.
 function priorityOf(t) {
   const ageDays = (Date.now() - new Date(t.lastActive || t.createdAt).getTime()) / 86400000
@@ -58,7 +136,7 @@ async function liveTurns() {
 export async function parkConversation({ title = null } = {}) {
   const { loadState, saveState } = await import('./state.js')
   const st = loadState()
-  const turns = (st.conversation || []).slice(-40)
+  const turns = validTurns((st.conversation || []).slice(-40))
   if (!turns.length) return null
   const store = read()
   const existing = store.activeId && store.threads[store.activeId]
@@ -71,7 +149,7 @@ export async function parkConversation({ title = null } = {}) {
   store.activeId = null
   decay(store); write(store)
   st.conversation = []
-  saveState(st)
+  saveState(st, null, { clearingConversation: true })   // intentional clear — don't resurrect from disk
   return t
 }
 
@@ -84,33 +162,115 @@ export async function startTopic(title = null) {
   return title
 }
 
-// Resume a parked topic by fuzzy title/summary match (or the most recent if no query). Parks the
-// current topic first so nothing is lost. Returns the resumed thread (with .recap) or null.
-export async function resumeConversation(query) {
+// Actually switch to a thread: park the current live topic (recording where we came FROM so the switch
+// is undoable), then load the target's turns into the live conversation. Self-switch (already active)
+// is a no-op so we never drop the newest turns. Returns { ...thread, recap } or null.
+async function switchTo(id) {
+  const { loadState, saveState } = await import('./state.js')
+  const pre = read()
+  const target = pre.threads[id]
+  if (!target) return null
+  if (pre.activeId === id) {                             // already on this one — keep the live turns
+    return { ...target, recap: summaryFrom(validTurns(target.turns || [])), alreadyActive: true }
+  }
+  // remember exactly what we're leaving (raw turns) so "wrong one / undo" restores it verbatim
+  const leavingTurns = validTurns(loadState().conversation || [])
+  const parked = await parkConversation()               // stash current live topic into a thread
+  const st = loadState()
+  st.conversation = validTurns(target.turns || [])
+  saveState(st, null, { clearingConversation: true })
+  const s2 = read()
+  s2.threads[id] = { ...target, lastActive: iso(), accessCount: (target.accessCount || 0) + 1 }
+  s2.activeId = id
+  s2._lastSwitchedFrom = leavingTurns.length
+    ? { turns: leavingTurns, title: titleFrom(leavingTurns), parkedId: parked?.id || null, ts: Date.now() }
+    : null
+  delete s2._pendingDisambig
+  write(s2)
+  return { ...target, recap: summaryFrom(validTurns(target.turns || [])) }
+}
+
+// Resume a parked topic. Ranks by relevance (best match wins, recency breaks ties — never insertion
+// order). Returns:
+//   { ambiguous:true, candidates:[{id,title}] }  when 2+ matches are close & none decisive — NO switch
+//   { ...thread, recap }                          on a confident pick (current topic parked first)
+//   null                                          when there are no threads / nothing matches
+// force:true skips the ambiguity check (used when the user has just picked from a disambiguation list).
+export async function resumeConversation(query, { force = false } = {}) {
   const store = read()
   const list = Object.values(store.threads)
   if (!list.length) return null
-  const q = String(query || '').toLowerCase().trim()
-  let t = null
+  const q = String(query || '').trim()
+
+  let picked = null
   if (q) {
-    const words = q.split(/\s+/).filter(w => w.length > 3)
-    t = list.find(x => x.title.toLowerCase().includes(q))
-      || list.find(x => (x.summary || '').toLowerCase().includes(q))
-      || list.find(x => words.some(w => x.title.toLowerCase().includes(w) || (x.summary || '').toLowerCase().includes(w)))
+    const scored = list.map(t => ({ t, s: scoreThread(t, q) }))
+      .filter(x => x.s > 0)
+      .sort((a, b) => b.s - a.s || new Date(b.t.lastActive) - new Date(a.t.lastActive))
+    if (!scored.length) return null                       // no match → caller starts fresh, never a dead-end
+    // ambiguous when the runner-up is within 80% of the top — UNLESS the top is an exact full-title
+    // match (score ≥ 100), which is decisive. Two threads that both contain the query word ("amazon")
+    // land here and get asked about, instead of silently grabbing whichever was created first.
+    if (!force && scored.length > 1 && scored[0].s < 100 && scored[1].s >= scored[0].s * 0.8) {
+      const candidates = scored.slice(0, 3).filter(x => x.s >= scored[0].s * 0.8).map(x => ({ id: x.t.id, title: x.t.title }))
+      const s2 = read(); s2._pendingDisambig = { candidates, ts: Date.now() }; write(s2)
+      return { ambiguous: true, candidates }
+    }
+    picked = scored[0].t
   } else {
-    t = list.sort((a, b) => new Date(b.lastActive) - new Date(a.lastActive))[0]
+    picked = list.sort((a, b) => new Date(b.lastActive) - new Date(a.lastActive))[0]
   }
-  if (!t) return null
-  await parkConversation()                          // stash the current topic before switching
+  return await switchTo(picked.id)
+}
+
+// Reverse the last resume/switch: put the user back on the topic they were on before, and keep the
+// wrongly-loaded thread parked (nothing lost). Returns { title } of the restored topic or null.
+export async function undoResume() {
+  const store = read()
+  const snap = store._lastSwitchedFrom
+  if (!snap || !Array.isArray(snap.turns) || !snap.turns.length) return null
   const { loadState, saveState } = await import('./state.js')
+  await parkConversation()                                // park the wrong topic so it's not lost either
   const st = loadState()
-  st.conversation = t.turns || []
-  saveState(st)
+  st.conversation = validTurns(snap.turns)
+  saveState(st, null, { clearingConversation: true })
   const s2 = read()
-  s2.threads[t.id] = { ...t, lastActive: iso(), accessCount: (t.accessCount || 0) + 1 }
-  s2.activeId = t.id
+  s2.activeId = null                                      // restored topic is the live (unparked) slate
+  if (snap.parkedId && s2.threads[snap.parkedId]) delete s2.threads[snap.parkedId]  // it's live again → drop the dupe
+  s2._lastSwitchedFrom = null                             // one level of undo
   write(s2)
-  return { ...t, recap: summaryFrom(t.turns || []) }
+  return { title: snap.title || 'your previous topic' }
+}
+
+// A pending "did you mean 1/2/3?" (set by resumeConversation when ambiguous), or null if none/stale.
+export function pendingDisambig() {
+  const store = read()
+  const p = store._pendingDisambig
+  if (!p || Date.now() - (p.ts || 0) > 5 * 60000) return null
+  return p
+}
+export function clearDisambig() { const s = read(); if (s._pendingDisambig) { delete s._pendingDisambig; write(s) } }
+
+// Resolve a pending disambiguation — pick is a 1-based number ("1"/"2"), "first"/"second"/"third",
+// or a word matching one of the candidate titles. Returns the resumed thread, or null if unresolvable.
+export async function resolveDisambig(pick) {
+  const pend = pendingDisambig()
+  if (!pend) { clearDisambig(); return null }
+  const raw = String(pick || '').toLowerCase().trim()
+  // "wrong one / neither / none / not that" is a REJECTION, not a pick — 'one' must not read as ordinal.
+  if (/\b(wrong|neither|none|not|nope|nvm|never\s*mind|forget)\b/.test(raw)) return null
+  const cands = pend.candidates
+  const toks = tokens(raw)
+  const ord = { first: 1, second: 2, third: 3 }          // NOT one/two/three (collide with "which one")
+  let n = null
+  for (const t of toks) { if (/^\d+$/.test(t)) { n = +t; break } if (ord[t]) { n = ord[t]; break } }
+  let chosen = null
+  if (n && n >= 1 && n <= cands.length) chosen = cands[n - 1]
+  else chosen = cands.find(c => c.title.toLowerCase().includes(raw) && raw.length > 2)
+      || cands.find(c => tokens(c.title).some(w => w.length > 2 && toks.includes(w)))
+  if (!chosen) return null
+  clearDisambig()
+  return await switchTo(chosen.id)
 }
 
 export function listThreads() {
@@ -118,6 +278,22 @@ export function listThreads() {
   return Object.values(store.threads)
     .sort((a, b) => new Date(b.lastActive) - new Date(a.lastActive))
     .map(t => ({ id: t.id, title: t.title, summary: t.summary, turns: t.turns?.length || 0, lastActive: t.lastActive }))
+}
+
+// Full thread (all turns) for the in-app "read this parked conversation" view.
+export function getThread(id) {
+  const store = read()
+  const t = store.threads[id]
+  return t ? { id: t.id, title: t.title, summary: t.summary, lastActive: t.lastActive, turns: validTurns(t.turns || []) } : null
+}
+// Drop a parked thread (user swiped it away in the list).
+export function deleteThread(id) {
+  const store = read()
+  if (!store.threads[id]) return false
+  delete store.threads[id]
+  if (store.activeId === id) store.activeId = null
+  write(store)
+  return true
 }
 
 export async function recapActive() {
