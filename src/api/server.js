@@ -4438,6 +4438,12 @@ app.listen(PORT, () => {
       ] }]
       try {
         appendChat('assistant', msg, { blocks: askBlocks, category: 'system' })
+      try {
+        const { recordDecision } = await import('../utils/decisions.js')
+        recordDecision({ title: 'WhatsApp needs a re-link', question: 'How do you want to re-link WhatsApp?',
+          text: 'Its web session disconnected — one tap brings your messages back.',
+          options: askBlocks[0].options })
+      } catch {}
         sendToPhone('llm_done', { reply: msg, blocks: askBlocks })
       } catch {}
       try { maybePushReply('WhatsApp disconnected — open Junior chat and pick QR or pairing code to re-link.', { source: 'health', sourceDevice: 'mac' }) } catch {}
@@ -4483,8 +4489,8 @@ async function relayFetch(path, method = 'GET', body = null) {
         try {
           const { deliver } = await import('../utils/deliver.js')
           await deliver(
-            `My relay link is being rejected — the RELAY_SECRET on this Mac no longer matches the Cloudflare worker's, so the offline phone→Mac path is down. Fix: set the SAME value in .env (RELAY_SECRET) and via \`wrangler secret put RELAY_SECRET\`, then restart me.`,
-            { topic: 'system health', title: 'Junior · relay' })
+            `I've lost the secure line that reaches your phone when you're away from home — the shared key on this Mac no longer matches the relay's. Until it's fixed, away-from-home messages won't get through. (Admin fix: set the same RELAY_SECRET in .env and the relay worker, then restart me.)`,
+            { topic: 'system health', title: 'Junior · connection' })
         } catch {}
       }
       return null

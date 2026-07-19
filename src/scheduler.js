@@ -58,7 +58,8 @@ schedule('47 3 * * *', async () => {
       console.log(`[scheduler] nightly reliability: ${summary}`)
       if (code !== 0 && failed) {
         const { deliver } = await import('./utils/deliver.js')
-        await deliver(`Heads up — overnight self-check found a problem: ${failed} failing (${summary}). Everything else is fine; worth a look when you're up.`, { topic: 'system', title: '🔧 Junior', transactional: true })
+        await deliver(`Overnight check: one part of me isn't responding right (${failed}). Everything else is fine — want me to try fixing it?`, { topic: 'system', title: '🔧 Junior', transactional: true,
+          blocks: [{ type: 'question', question: 'Try an automatic fix?', options: [ { label: 'Fix it now', command: 'heal yourself' }, { label: 'Leave it', command: null } ] }] })
       }
     })
   } catch (e) { console.warn('[scheduler] nightly reliability error:', e.message) }

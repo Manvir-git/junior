@@ -727,6 +727,22 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
     // Typo/short-form/half-spell-tolerant copy for the INFO-query intercepts below (news / sleep /
     // health). Content intercepts (save contact, downloads, WhatsApp) keep the raw text — names.
     const nMsg = normalizeMsg(userMessage)
+    // ── CONFIRM-ACTION gate — a destructive tool ask (overwrite file / forget memory / clear all
+    // reminders) owns the very next yes/no (5-min TTL). Anything else leaves it pending.
+    try {
+      const { getPendingConfirm, clearPendingConfirm, executeConfirmed } = await import('../tools/confirmAction.js')
+      const pc = getPendingConfirm()
+      if (pc) {
+        if (/^\s*(yes|yeah|yep|haan|ha|sure|do it|go ahead|confirm)\s*[.!]?\s*$/i.test(nMsg)) {
+          clearPendingConfirm()
+          return await executeConfirmed(pc)
+        }
+        if (/^\s*(no|nah|nope|nahi|cancel|don'?t|leave it|keep it)\s*[.!]?\s*$/i.test(nMsg)) {
+          clearPendingConfirm()
+          return `Okay — left as it was.`
+        }
+      }
+    } catch {}
     // ── CARDS ON/OFF — user controls whether replies get structured UI or stay plain text
     const cardsToggle = userMessage.match(/^(?:(?:turn|switch)\s+)?(?:cards?|ui)\s+(on|off)\s*$|^plain\s+text\s+mode\s*$/i)
     if (cardsToggle) {
@@ -824,8 +840,9 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
         await reconnect()
         const stillDead = await probeConnectors()
         if (!stillDead.length) return `Reconnected — all your connectors are live again.`
-        return `Reconnected what I could. Still down: ${stillDead.map(d => `${d.name} (${d.why})`).join('; ')}. `
-          + `If it needs a new token, open Settings → Connectors in the app to update it.`
+        const { CATALOG } = await import('../mcp/connectorManager.js')
+        const pretty = stillDead.map(d => CATALOG.find(c => c.id === d.name)?.name || d.name)
+        return `Reconnected what I could — ${pretty.join(' and ')} still ${pretty.length > 1 ? 'need' : 'needs'} a fresh sign-in or key. Open Settings → Connectors and I'll take it from there.`
       }
       // CONNECT <name> — "connect github", optionally with the token inline ("connect github ghp_x…").
       const cn = nMsg.match(/^\s*(?:junior[,: ]+)?(?:connect|add|set\s*up)\s+(?:my\s+)?(github|notion|slack|brave|airtable|todoist|gmaps|google\s*maps|postgres|sqlite|obsidian|linear|gdrive|google\s*drive|filesystem|files|memory|puppeteer|browser)\s*(?:connector)?\s*(\S{16,})?\s*\.?\s*$/i)
@@ -1195,7 +1212,7 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
         // model failed → still give something real, not a deflection
         return `Here's the gist:\n${rows.slice(0, 3).map(r => `• ${r.title}`).join('\n')}`
       }
-      return `Ask me for the news first (say "news"), then I can summarize those headlines.`
+      return `I couldn't pull fresh headlines just now — I'll have them next time you ask, or in your next brief.`
     }
     // ── SLEEP — answer from the SAME health_history the chart shows, BROAD. COMPARE
     // phrasings get a real week-vs-week comparison, not the same last-night line.
@@ -1425,7 +1442,7 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
       try {
         const fss = await import('fs'); const os = await import('os'); const p = await import('path')
         const sec = JSON.parse(fss.readFileSync(p.join(os.homedir(), '.junior', 'secrets.json'), 'utf8'))
-        if (!sec.ownerPhone) return `I need your number first — say "my number is +91…" once.`
+        if (!sec.ownerPhone) return `What's your WhatsApp number? Tell me once and I'll remember it.`
         const r = await fetch(`http://127.0.0.1:3850/pair-code?phone=${encodeURIComponent(sec.ownerPhone)}`, { signal: AbortSignal.timeout(20000) })
         const j = await r.json().catch(() => ({}))
         if (!j.code) return `❌ Couldn't get a pairing code (${(j.error || 'bridge not in link mode').slice(0, 60)}) — the QR is still an option: "send me the whatsapp qr".`
@@ -2331,7 +2348,7 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
         state.pendingAttachments[userId].push(chosen.path)
         delete state.pendingAttachmentList[userId]
         saveState(state, userId)
-        return `Got it — *${chosen.name}* (${chosen.modified}) added. Say 'email it to [address]'.`
+        return `Got it — *${chosen.name}* (${chosen.modified}) is attached. Who should I email it to?`
       }
     }
   }
@@ -4219,7 +4236,9 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
       const { listChromeProfiles, getChosenProfile } = await import('../tools/realChrome.js')
       const profs = listChromeProfiles(); const cur = getChosenProfile()
       if (!profs.length) return `I don't see any Chrome profiles.`
-      return `Your Chrome profiles:\n${profs.map(p => `• ${p.name} (${p.dir})${p.dir === cur ? '  ← currently using' : ''}`).join('\n')}\nSay "use chrome profile <name or Profile N>" to switch — pick the one you're signed into LeetCode on.`
+      if (opts?.rich?.blocks) opts.rich.blocks.push({ type: 'question', question: 'Which Chrome profile should I use?',
+        options: profs.slice(0, 4).map(p2 => ({ label: p2.name.slice(0, 26), command: `use chrome profile ${p2.name}` })) })
+      return `Your Chrome profiles:\n${profs.map(p => `• ${p.name}${p.dir === cur ? '  ← currently using' : ''}`).join('\n')}\nPick the one you're signed in with.`
     }
     const up = userMessage.match(/use chrome profile\s+(.+?)\s*$/i)
     if (up) {

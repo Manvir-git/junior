@@ -1,0 +1,408 @@
+# Origin-bound audit — 2026-07-20
+
+THE LAW: no function may be origin-bound (devices, language, currency, region, identity).
+**132 findings.** Universal pattern: structure → behavior → local-model fallback → config.
+
+## devices-transport — 20
+- [ ] **high** `src/features/media/deviceRegistry.js:16-30` — SEED registry hardcodes Manvir's exact devices iphone_x and iphone_6s (with their service maps); read() re-merges these seeds into every reg
+  - breaks: Any user with different devices: phantom iphone_x/iphone_6s appear as addressable music targets in deviceMatchers ('on x', 'on 6s'), and fallback rout
+  - fix: Seed only 'mac'; let push devices enter the registry exclusively via their first authenticated check-in (upsertDevice), with services declared by the device or set in pro
+- [ ] **high** `src/features/media/deviceRegistry.js:65` — upsertDevice only admits deviceIds matching Apple name prefixes /^(?:iphone|ipad|ipod|homepod|watch|mac|macbook)/i
+  - breaks: A user's Android phone, Pixel, Windows laptop, or any non-Apple-named device checks in — it is silently rejected from the registry, so it can never be
+  - fix: Behavioral gate, not a name list: accept any id that arrives through the authenticated device check-in endpoint with a declared reachMethod/role; keep only the explicit p
+- [ ] **high** `src/features/media/deviceCommands.js:109-131` — resolveDeviceId hardcodes iphone_* as the canonical-id shape, model aliases 'x'/'6s' → iphone_x/iphone_6s, and 'iphone_x' as the last-resort
+  - breaks: User's phone is iphone_15, a Pixel, or an iPad: 'play on phone' with no device_roles.json resolves to nonexistent iphone_x — the command is enqueued i
+  - fix: Resolve aliases dynamically against registry-derived names (reuse agentLoop's deviceMatchers logic); fallback chain = configured playback role → first reachable push devi
+- [ ] **high** `src/agent/agentLoop.js:192` — defaultMusicDevice() final fallback returns literal 'iphone_x'
+  - breaks: Fresh install or no reachable push device: generic 'play music' targets phantom iphone_x — enqueued phone commands never deliver, user gets a success-
+  - fix: Fall back to 'mac' (always present) or return null and ask the user / point to setup, never a Manvir-specific device id
+- [ ] **med** `src/api/server.js:1849` — speakOnBestDevice's ultimate fallback is byId.get('iphone_13') — Manvir's daily phone — before an arbitrary first SSE client; comment codifi
+  - breaks: Any other user: the preference is dead code and spoken proactivity lands on whichever SSE client happens to be first in set-iteration order (nondeterm
+  - fix: Replace with configured 'speaker' role from device_roles.json, then last-active device, then most-recently-seen reachable device from the registry
+- [ ] **med** `src/api/server.js:1841` — Stationary-node detection includes id.includes('6s') — Manvir's 6s-Plus-as-kiosk convention baked into id matching
+  - breaks: Another user has a device whose id merely contains '6s' (e.g. iphone_16s) used mobile — it's misclassified as the home stationary speaker; conversely 
+  - fix: Drop the id substring test; trust only the role field ('display'/'stationary') from device config/check-in
+- [ ] **med** `src/api/server.js:1493` — /voice endpoint defaults missing sourceDevice to 'iphone_x'
+  - breaks: A client omitting sourceDevice on any other install: replies, push routing, and music targeting all attribute the command to a phantom iphone_x — musi
+  - fix: Default to the registry's first reachable push device or 'unknown' (and treat unknown as mac-origin); require clients to send their real deviceId
+- [ ] **med** `src/api/server.js:427, 1751` — fromPhone / isPhoneSource decided by name prefix /^iphone/i on sourceDevice
+  - breaks: Command originates from an iPad, HomePod, Android, or any non-'iphone'-prefixed push device: lock-screen reply pushes are skipped (reply vanishes when
+  - fix: Behavioral test: registry lookup reachMethod === 'push' (isPushDevice-style), not a device-name prefix
+- [ ] **med** `src/agent/agentLoop.js:292` — autoplay routing picks the phone via sourceDevice?.startsWith('iphone'), else generic 'phone'
+  - breaks: Autoplay toggle from an iPad or non-iphone-named push device: deviceId becomes 'phone', which resolveDeviceId then maps through roles or to hardcoded 
+  - fix: Use isPushDevice(sourceDevice) (registry reachMethod) to keep the real source id; fall back to defaultMusicDevice()
+- [ ] **med** `src/agent/agentLoop.js:29` — isPushDevice fast-path treats any id starting with iphone/ipad/ipod/homepod/watch as push without consulting the registry
+  - breaks: Non-Apple-named push devices depend entirely on the registry lookup (which finding at deviceRegistry.js:65 blocks); meanwhile any stray 'iphone_*' str
+  - fix: Single behavioral source of truth: registry reachMethod === 'push'; delete the Apple prefix list once registration accepts all devices
+- [ ] **med** `src/agent/agentLoop.js:1234` — Ambiguous 'status' quick-reply hardcodes the option command 'iphone 13 status'
+  - breaks: User without an iPhone 13 taps the 'iPhone' button — the follow-up command names a device they don't own and the card filters to nothing
+  - fix: Generate one option per registered device from getAllDevices() (label = humanized id, command = '<id> status')
+- [ ] **med** `src/agent/agentLoop.js:1753` — namesDevice regex hardcodes model tokens 13|x|6s (plus en-only 'on the/my …') to detect that a transport command names a device
+  - breaks: User with an iPhone 15 or Pixel says 'pause on the 15' — not recognized as device-targeted, so state-aware transport routes to whatever is playing ins
+  - fix: Derive the model-token alternation from deviceMatchers()/registry at runtime; add language-neutral patterns or local-model fallback for non-English device phrases
+- [ ] **med** `src/agent/agentLoop.js:4453` — IS_DEVICE regex hardcodes model tokens x|13|6s to distinguish device targets from websites/streaming services
+  - breaks: 'play X on the 15' (or any unlisted model/device name): the token fails IS_DEVICE and the message can fall into site-resolution, opening a website ins
+  - fix: Build IS_DEVICE dynamically from registry ids/model names plus the generic nouns; keep the generic class words only
+- [ ] **med** `src/agent/agentLoop.js:150-151, 173` — Device-suffix stripping (DEVICE_PH_RE/DEVICE_MAC_RE and generated matchers) only understands English '… on (my|the) <device>' trailing synta
+  - breaks: Hindi/Punjabi (or any non-English) phrasing — '13 te gaana chalao', 'phone pe bajao' — the device is never extracted, so the command routes to the def
+  - fix: Add language-parallel device-postposition patterns (te/pe/par/ute) generated alongside the English ones from the same registry names, with local-model fallback for unanti
+- [ ] **med** `src/observer/proactiveHooks.js:105-141, 176, 297-300` — Single-iPhone world: one global iphone_low armed flag, one lastIphonePct cache, and user-facing copy saying 'iPhone'/'phone' — pings from al
+  - breaks: User carries two or more phones (the product's own multi-node design): batteries overwrite each other, the low-battery alert arms/disarms based on whi
+  - fix: Key battery state and cadence per deviceId (state.battery[deviceId] = {pct, armed}); name the device from its registry label in the message instead of 'iPhone'
+- [ ] **med** `src/api/server.js:3850` — Legacy alias activity.context.iphone prefers the literal id 'iphone_x' over the actual first portable device
+  - breaks: A stale seeded iphone_x row exists (guaranteed by the registry SEED) while the user's real phone has a different id: legacy readers (stateSynthesizer,
+  - fix: Alias to the most-recently-seen online device with role 'portable'; drop the hardcoded id preference (and eventually the alias)
+- [ ] **med** `src/features/media/deviceRegistry.js:8-15` — Mac seed hardcodes services catalog: ['spotify'] because Manvir has Spotify Premium confirmed
+  - breaks: A user without Spotify (or with YT Music only): catalog-track routing on the Mac targets a service they don't have and playback fails
+  - fix: Populate the Mac's service map from the setup wizard / profile.js (detected or user-chosen services), not a seeded constant
+- [ ] **low** `src/features/media/deviceCommands.js:171` — nudgePhone hardcodes the API origin http://127.0.0.1:4521
+  - breaks: The API port/host is changed in config on another install: the SSE nudge silently no-ops and phones fall back to slow battery-saver polling for every 
+  - fix: Read host/port from constants/profile config (same source the API server binds from)
+- [ ] **low** `src/agent/agentLoop.js:1290` — System-status intent regex enumerates only Apple device words (mac|macbook|iphone) with model tokens 13|x
+  - breaks: 'pixel status' or another non-Apple device name: falls past the deterministic card to the slow generic model path; generic 'device status' still works
+  - fix: Match device names from the registry dynamically plus the generic 'device(s) status' form
+- [ ] **low** `src/agent/agentLoop.js:1307-1309` — Phone Wi-Fi guard reply asserts the user's phone is an iPhone running iOS ('your iPhone's Wi-Fi — iOS doesn't let apps…')
+  - breaks: Android user asks Junior to switch their phone's Wi-Fi: the refusal cites the wrong platform and wrong settings path
+  - fix: Phrase platform-neutrally ('your phone's settings') or look up the source device's platform from the registry before choosing the wording
+
+## language-parsing — 25
+- [ ] **high** `src/agent/agentLoop.js:876-936` — All money-watchdog intercepts (spend summary, last/biggest payment, offers, subscriptions, cancel) match English-only phrasings ('how much d
+  - breaks: A Hindi/Punjabi speaker asks 'maine is mahine kitna kharch kiya' or 'mera Netflix band karo' — falls through to the general LLM path which lacks the l
+  - fix: Add romanized hi/pa alternates (kitna kharch/spend kiya, kinna kharchya, band karo for cancel) to the deterministic regexes, widen merchant capture to \p{L} with the u fl
+- [ ] **high** `src/agent/agentLoop.js:915, 931` — Last-payment and subscription replies hardcode '₹' and toLocaleString('en-IN') even though each ledger entry carries a currency field and cu
+  - breaks: User's bank is in USD/EUR/AED — 'your biggest payment: ₹14.99' misstates the currency of a real transaction
+  - fix: Use the existing curFmt(pick.amount, pick.currency) / curFmt(s.amount, s.currency) instead of the literal ₹ + en-IN formatting
+- [ ] **high** `src/tools/speakNumbers.js:71-73` — The 'rs|inr|usd' word-currency pass verbalizes EVERY match as 'rupees'
+  - breaks: Text contains 'USD 50' — spoken aloud as 'fifty rupees'; wrong currency read to the user for any non-INR word-prefixed amount
+  - fix: Capture the currency token and map it through the CURRENCY table (usd→dollars) instead of returning the hardcoded 'rupees' string
+- [ ] **high** `src/tools/tts.js:136` — Fallback speech is hardcoded to macOS voice 'Reed (English (US))'; Kokoro default voice 'am_echo' (ttsServer/kokoro_server.py:16) is also an
+  - breaks: Junior replies in Hindi/Punjabi/Spanish (which the persona explicitly supports 'register every language') — an en-US voice mangles or refuses the text
+  - fix: Detect reply script/language and select a matching voice (say -v supports per-language voices; Kokoro voice per language), with the voice choice surfaced in config/contro
+- [ ] **high** `src/agent/agentLoop.js:1560-1566` — AFFIRM (^yes|yep|ok…$), DECLINE (^no|nope|cancel…) and NEW_COMMAND escape-hatch for pending confirmations are English-only
+  - breaks: User answers a send-confirmation with 'haan'/'haanji' (yes) or 'nahi'/'na' (no) — the gate matches neither, so the confirmation flow misfires (message
+  - fix: Add romanized hi/pa (and easily-extended per-language) affirm/decline sets (haan, haanji, ji, theek hai, kar do / nahi, na, nai, rehne do, mat karo), or route non-matchin
+- [ ] **high** `src/agent/agentLoop.js:1614-1619` — Order-approval gate for real purchases matches only English phrases ('approve', 'place the order', 'pay now', 'cancel')
+  - breaks: User says 'order kar do' / 'haan pay karo' or 'rehne do' at the pay gate — neither approve nor cancel fires and the money-gated flow stalls
+  - fix: Extend the approve/cancel alternation with romanized hi/pa equivalents and keep the strict anchored shape; unanticipated phrasings fall to a local-model yes/no check
+- [ ] **high** `src/agent/agentLoop.js:2472-2476` — Job-search city extraction recognizes only a hardcoded list of Indian cities plus 'south india', with canonicalization baked into CITY_CANON
+  - breaks: A user anywhere else says 'find jobs in Berlin' — city silently dropped, search runs with null/default locations; even Indian cities outside the list 
+  - fix: Extract any capitalized/location-shaped token after in/at/for (or via gemma), validate against the job API itself, and move preferred-city typo canon into per-user profil
+- [ ] **high** `src/agent/agentLoop.js:1753, 190 (defaultMusicDevice)` — Device-naming regex hardcodes Manvir's device tokens '13|x|6s' and defaultMusicDevice() falls back to the literal 'iphone_x'
+  - breaks: A new user has an iphone_15 and no configured musicDevice — 'play it on the 15' isn't recognized by this regex, and generic music targets a nonexisten
+  - fix: Derive the token alternation from deviceMatchers()/getAllDevices() (the dynamic machinery already exists 20 lines up) and make the last-resort default the first registere
+- [ ] **med** `src/agent/agentLoop.js:1113` — Commitment-dismiss regex embeds the literal personal name 'harmander' ('the\s+(?:harmander|.+?)\s+commitment')
+  - breaks: Any other user (or any other contact) — the hardcoded name is dead weight from one incident and a Manvir-specific value living in shipped code
+  - fix: Drop the literal name; the adjacent generic '.+?' alternative already covers it, or match names against the user's own relationships/commitments store
+- [ ] **med** `src/agent/agentLoop.js:1144-1173` — News/fact-check intercept phrasings are English-only ('news on X', 'is it true that', 'what's happening with') and bare-topic capture is [a-
+  - breaks: 'Tesla ki khabar sunao' or 'kya ye sach hai ki …' — never hits the deterministic RSS path, so the model narrates instead of fetching (the exact failur
+  - fix: Add hi/pa alternates (khabar/khabra/taaza khabrein, sach hai, sunao/batao) and widen topic capture to \p{L}; keep gemma classify as the unanticipated-language fallback in
+- [ ] **med** `src/agent/agentLoop.js:1026-1106` — Every conversation-thread command — park, resume ('back to the X conversation'), list, recap, undo, start-fresh — plus the CONV noun gate is
+  - breaks: 'us wali baat pe wapas chalo' or 'ye topic park karo' — thread engine never engages; parked-context feature is invisible to non-English speakers
+  - fix: Add romanized hi/pa verbs (park karo, wapas chalo, nayi baat, kithe si assi) to the anchored regexes and include hi/pa thread nouns (baat, gal, topic) in CONV; unmatched 
+- [ ] **med** `src/agent/agentLoop.js:1213-1226` — Health and workout intercepts (nouns and question-words) are English-only apart from none — 'heart rate', 'steps', 'how/show/my'
+  - breaks: 'meri neend theek si?' works (sleep block has hi words) but 'mere steps kinne hoye' / 'dil di dhadkan dasso' misses the deterministic card path and ge
+  - fix: Mirror the sleep block's approach: add romanized hi/pa nouns (kadam/steps, dhadkan, sehat) and question words (kinne, kiddan, dasso, batao) to both gates
+- [ ] **med** `src/agent/agentLoop.js:2431, 1312-1330` — MESSAGE_RE contact capture and contact-save regexes require [a-z]/[A-Za-z] Latin-script names
+  - breaks: 'message मम्मी that I'll be late' or saving a contact typed in Devanagari/Gurmukhi/Arabic script — name group fails, whole intercept dead
+  - fix: Use Unicode letter classes (\p{L} with u flag) for name captures; names are user data, never ASCII by assumption
+- [ ] **med** `src/agent/agentLoop.js:938-941` — CANCEL_URLS hardcodes India-region cancellation endpoints (amazon.in, hotstar.com/in, support.apple.com/en-in)
+  - breaks: A user outside India gets sent to amazon.in to cancel a Prime membership that lives on amazon.com — wrong storefront, cancellation fails
+  - fix: Store region-neutral paths and derive the TLD/locale from a profile.js region setting, or open the service's universal account URL and let the site geo-route
+- [ ] **med** `src/features/money/moneyWatchdog.js:314, 319-320` — whenLabel/curFmt format dates and numbers with hardcoded 'en-IN' locale and default currency 'INR' when an entry lacks one
+  - breaks: Non-Indian user: bare amounts from their bank get labeled ₹ (INR default at parse, line 94) and dates/groupings render Indian-style regardless of loca
+  - fix: Take locale and default currency from profile.js (the parse layer is otherwise genuinely multi-currency); pass them into toLocaleDateString/toLocaleString
+- [ ] **med** `src/features/normalizeMsg.js:191` — CONTENT_CMD (the guard that protects song/contact/query payloads from fuzzy 'correction') recognizes only English verbs (play/search/call…),
+  - breaks: 'newz chalao' (play the song 'Newz') — not detected as a content command, so GUARDED_SWAPS rewrites it to 'news' and the fuzzy pass may mangle other t
+  - fix: Add the romanized hi/pa content verbs already canonicalized above (chalao, laga, lagao, baja, bajao, suna, sunao, dhundo, labh, bhej) to CONTENT_CMD
+- [ ] **med** `src/features/normalizeMsg.js:111-125` — Native-script→romanized mapping covers only ~11 Devanagari/Gurmukhi command words; all downstream gates are romanized/English
+  - breaks: Whisper transcribes 'आवाज़ बढ़ाओ' — 'volume' maps but 'बढ़ाओ' doesn't, and any command word outside the 11 (रोशनी, बैठक, संदेश) stays native so every 
+  - fix: This is the right structural spot — grow the map data-driven (per-language JSON like punjabi_glossary.json, loadable per user) rather than inline literals, and let unmapp
+- [ ] **med** `src/intentClassifier.js:371` — First-person fact-statement router ('i was born', 'my birthday', 'i live in') is English-only, unlike the neighboring self-question override
+  - breaks: 'mera janamdin 16 January hai' or 'main Ludhiana rehnda haan' — fact isn't routed to memory, so it gets chatted at and dropped (the exact silent-drop 
+  - fix: Add romanized hi/pa fact patterns (mera naam, mera janamdin, main … rehnda/rehta hoon, yaad rakh already exists at line 112) to this gate
+- [ ] **med** `src/messaging/messageReader.js:239` — Extraction prompt asserts 'Most messages are Romanized Punjabi or Hindi' and the only glossary shipped is punjabi_glossary.json
+  - breaks: A user whose chats are in Spanish/Tamil/Arabic — the prompt primes the model with a false claim about their data; glossary hints contribute nothing an
+  - fix: Make the language claim generic ('messages may be in any language or romanized script — translate mentally, never skip') and load glossaries per-user from a configurable 
+- [ ] **low** `src/agent/agentLoop.js:1203-1204` — Sleep intercept has partial hi coverage (soya/soi/neend/नींद, kitna/kinni) but no Gurmukhi ਨੀਂਦ, no Punjabi 'sutta/sonda', and the wantsComp
+  - breaks: 'ਮੈਂ ਕਿੰਨਾ ਸੁੱਤਾ' misses the trigger noun; 'pichle hafte nalo behtar?' never gets the comparison answer, always last-night's line
+  - fix: Add Gurmukhi/romanized Punjabi sleep words to the trigger and hi/pa compare words (pichle hafte, behtar, kharab) to wantsCompare
+- [ ] **low** `src/agent/agentLoop.js:2099` — CORRECTION_RE recognizes only English correction prefixes ('no wait', 'actually', 'i meant')
+  - breaks: 'nahi yaar, mera matlab tha …' — correction not detected, previous command's context not repaired
+  - fix: Add romanized hi/pa correction openers (nahi nahi, arey nahi, mera matlab, matlab) to the prefix alternation
+- [ ] **low** `src/agent/agentLoop.js:1654` — Going-out voice check matches English-only phrasings ('am i good to go out', 'before i head out')
+  - breaks: 'main bahar ja riha, sab theek?' — the instant voice bundle never fires for the languages the user actually speaks at the door
+  - fix: Add hi/pa alternates (bahar ja raha/riha, nikal raha, chalna hai) to the voice gate
+- [ ] **low** `src/agent/agentLoop.js:707, 2578, 3274, 3281, 3389` — Multi-command splitting (isQuestion/chainMarker/ACTION_VERB) and the behavior guards (PROMISE_RE narration-catch, FALSE_LIMIT_RE false-refus
+  - breaks: User chains commands in Hindi ('gaana chalao aur screenshot bhejo') → not split; model narrates in Hindi ('main dhundh raha hoon') or refuses in Hindi
+  - fix: For user text add hi/pa chain markers (aur, phir, uske baad) and verbs; for model-output guards, either instruct the model to keep tool-narration English or add hi/pa pro
+- [ ] **low** `src/agent/agentLoop.js:742-762` — Task-brain enqueue/list phrasings ('add X to your list', 'what's on your plate', 'do X later') are English-only
+  - breaks: 'ye baad mein kar dena' / 'tere kol ki kamm ne' — task parking invisible outside English
+  - fix: Add romanized hi/pa alternates (baad mein, list vich pao, ki kamm) or fall through to gemma classify for queue-shaped requests
+- [ ] **low** `src/agent/agentLoop.js:150-151` — DEVICE_PH_RE/DEVICE_MAC_RE match only English postpositions ('on my phone', 'on the mac')
+  - breaks: 'phone te chalao' / 'mac par lagao' — device targeting words in hi/pa never strip, so the device name pollutes the music query
+  - fix: Accept hi/pa location particles (phone te/pe/par/utte, mac te/par) in the device-suffix regexes
+
+## region-money-time — 55
+- [ ] **high** `src/scheduler.js:377-388` — hourIST()/isWeekdayIST() hardcode the IST offset as literal +330 minutes (getTimezoneOffset()+330); every hour-gated job (morning brief 69, 
+  - breaks: any user outside UTC+5:30 — briefs fire at 3am local, 'weekday' is wrong across the dateline, and DST zones drift twice a year since a fixed offset ca
+  - fix: replace with a tz-aware helper: hourIn(getProfile().timezone) via toLocaleString(..., { timeZone: profile.timezone }); delete the +330 literal
+- [ ] **high** `src/scheduler.js:579, 712, 741, 759, 805, 821, 844` — cron expressions are UTC literals pre-converted for IST ('0 0 * * *' ≈ 05:30 IST, '40 21 * * *' ≈ 02:40 IST, '50 20 * * *', '50 21 * * *', '
+  - breaks: any other timezone: nightly memory hygiene/person enrichment run mid-day, the 10:00 offers digest arrives at night, Sunday jobs land on Saturday/Monda
+  - fix: express schedules as LOCAL wall-clock times and pass the cron library the user's tz (node-cron timezone option = getProfile().timezone), or compute the UTC cron at boot f
+- [ ] **high** `src/scheduler.js:36, 114, 220, 266, 305, 374, 396` — todayISTStr() and all day-key/leave-time formatting hardcode timeZone: 'Asia/Kolkata' (plus en-IN at 305)
+  - breaks: non-IST user: 'today' flips at 05:30/other local offsets, dedupe-by-day keys split or merge days wrongly, leave-time shown in a foreign clock
+  - fix: one shared dayKey(tz)/clock(tz) util reading getProfile().timezone; keep en-CA only as the ISO-structure trick
+- [ ] **high** `src/features/system/systemTools.js:477-486` — getCurrentDateTime() — the tool answering 'what time is it' — computes time as Date.now() + 5.5h fixed offset
+  - breaks: any non-IST user gets the wrong time from the assistant's canonical time tool; also wrong for any DST zone even if the constant were swapped
+  - fix: format with Intl.DateTimeFormat(locale, { timeZone: getProfile().timezone }); never add fixed-offset ms
+- [ ] **high** `src/memory/timeContext.js:4` — module-wide const TZ = 'Asia/Kolkata' — all 'human-readable' time utilities emit IST by design (header comment states it)
+  - breaks: non-IST user: every memory timestamp, day boundary, and 'tomorrow' computation is in someone else's timezone
+  - fix: const TZ = getProfile().timezone (re-read on profile change, not frozen at import)
+- [ ] **high** `src/agent/agentLoop.js:914, 4586, 4706, 4718, 4732, 4752` — payment/ledger/watchlist answers hardcode ₹, en-IN grouping (lakh/crore commas) and Asia/Kolkata timestamps
+  - breaks: non-INR user: their $120 payment is read back as '₹120', grouping like 1,00,000 confuses non-Indian users, times shown in IST
+  - fix: route all money strings through moneyWatchdog.curFmt with the transaction's stored currency, and all times through the shared tz helper; locale from profile
+- [ ] **high** `src/features/money/moneyWatchdog.js:94, 142` — transactions with no currency marker default to 'INR' ('debited by 85.0' → ₹85)
+  - breaks: any non-India bank whose SMS/mail omits the symbol: entire ledger, spend summaries and subscription math get labeled the wrong currency
+  - fix: default to a profile.currency (set in setup wizard / features config), not a literal 'INR'
+- [ ] **high** `src/intelligence/priceWatch.js:101, 103, 130, 142` — MARKET regex is Indian retailers only (croma, reliancedigital, vijaysales, tatacliq) and price harvesting matches only ₹/Rs figures; alerts 
+  - breaks: non-India user: zero prices ever harvested (regex never matches $/€/£), so price-watch feature is silently dead; any alert that did fire says ₹
+  - fix: currency-token structure like moneyWatchdog's CUR_TOKEN (symbol+code table) instead of ₹-only; retailer set from region config; format via curFmt
+- [ ] **high** `src/tools/contactBook.js:17-21` — cleanNum() prefixes any bare 10-digit phone with '+91'
+  - breaks: US/Canada (also 10-digit national) user saves '4155551234' → '+914155551234'; every downstream WhatsApp/iMessage send goes to a wrong Indian number
+  - fix: default country code from profile.phone's own prefix or a profile.countryCode setting (libphonenumber-style national→E.164 using the user's region)
+- [ ] **high** `src/tools/screen/screenLogin.js:65-66` — phoneLocal strips a leading '91' (with or without +) to derive the national number for web login forms
+  - breaks: non-India numbers: a US '9175551234' (NYC) loses its leading 91 → '75551234'; a +44 user keeps the full code where the site pre-selects the country
+  - fix: parse E.164 against profile country (strip only the profile's own country code), never a literal 91
+- [ ] **high** `src/tools/screen/computerUse.js:229` — PAY_BTN money-gate regex recognises only 'pay ₹', 'pay $', 'pay rs' amounts
+  - breaks: 'Pay €49' / 'Pay £20' / '¥を支払う' checkout buttons: the hard stop-before-pay gate can fail to recognise a payment button (safety gate weaker abroad) 
+  - fix: extend with the shared currency-symbol/code token and non-English pay verbs; treat unknown-currency 'pay <amount>' as gated
+- [ ] **high** `src/recommendations/morningBrief.js:27, 254, 401` — brief's 'current hour', clock rendering, and yesterday-key all hardcode en-IN/Asia/Kolkata
+  - breaks: non-IST user: morning brief content computed against IST 'yesterday' and shown in IST clock
+  - fix: profile.timezone via shared helper
+- [ ] **high** `src/recommendations/proactiveEngine.js:252, 507, 548` — quiet-hours/context hour and delivered-time strings hardcode en-IN + Asia/Kolkata
+  - breaks: non-IST user: proactive quiet-hours guard uses IST → nudges at 3am local
+  - fix: profile.timezone
+- [ ] **high** `src/agent/contextRouter.js:103` — 'Current time' context line hardcodes Asia/Kolkata
+  - breaks: non-IST user: model told the wrong current time every turn
+  - fix: profile.timezone
+- [ ] **med** `src/agent/memory.js:43-48` — nowIST() hardcodes timeZone: 'Asia/Kolkata' for memory-entry timestamps
+  - breaks: non-IST user: remembered facts get foreign-day timestamps, 'yesterday' queries mis-bucket
+  - fix: use profile timezone; ideally store ISO-UTC and localize only at display
+- [ ] **med** `src/constants.js:232` — MEMORY_REBUILD_HOUR: 2 documented and consumed as an hour in IST
+  - breaks: other timezones: the 'quiet 2am' rebuild runs during the user's active day
+  - fix: interpret the hour in profile.timezone at the consumer
+- [ ] **med** `src/telegram.js:68` — email digest header date formatted en-IN + Asia/Kolkata
+  - breaks: non-Indian user sees DD/MM IST header regardless of their locale/zone
+  - fix: toLocaleString(getProfile().locale || undefined, { timeZone: getProfile().timezone })
+- [ ] **med** `src/features/money/moneyWatchdog.js:314, 320, 491` — whenLabel/curFmt/subscription nag hardcode en-IN date+number formatting and a ₹-literal question string at 491
+  - breaks: non-India user: subscription card says '₹199/mo' about a $ or € sub; Indian digit grouping everywhere
+  - fix: curFmt already takes a currency — pass the sub's real currency at 491 instead of literal ₹; use profile locale for toLocaleString/DateString
+- [ ] **med** `src/features/money/moneyWatchdog.js:196, 388-391` — KNOWN_MERCHANTS and spend-category regexes are an India-only name list (swiggy, zomato, blinkit, meesho, bigbasket, rapido, jiomart…)
+  - breaks: user in another country: merchant recognition and food/shopping categorisation silently return nothing (DoorDash, Tesco, Uber Eats unclassified)
+  - fix: behavioral categorisation first (MCC-style keywords + local-model classify fallback) with the name list as a per-region seed loaded from config
+- [ ] **med** `src/intelligence/priceWatch.js:24-31` — INDIA_SALES hardcoded sale calendar (Republic Day, Big Billion Days, Diwali…) drives buy-window advice
+  - breaks: any non-India user: told to wait for Diwali sales; misses Black Friday/Boxing Day/Singles' Day entirely
+  - fix: per-region sale calendars keyed by profile.country (data file, not code) + local-model/web fallback for unknown regions
+- [ ] **med** `src/observer/priceWatch.js:94, 123` — proactive price-drop and check-in messages hardcode ₹ + en-IN
+  - breaks: non-INR product being watched is announced in rupees
+  - fix: store currency with the watch baseline and format via curFmt(amount, currency)
+- [ ] **med** `src/tools/webSearch.js:242, 249, 303` — page price extraction matches ₹/Rs./INR first (plus $), and a DOM-scraped price with no meta currency defaults currency to 'INR'
+  - breaks: European/UK sites (€/£ never matched at 242's fallback chain) and any non-Indian store gets its price tagged INR at 303
+  - fix: one shared currency-token regex (all symbols+ISO codes) and default the fallback currency from site TLD/lang or profile.currency, never literal 'INR'
+- [ ] **med** `src/tools/speakNumbers.js:57, 91-92` — phone read-out rule targets 10-digit / +91-prefixed numbers; currency map is a small fixed set
+  - breaks: users with 9/11-digit national numbers (e.g. many EU) read as cardinals ('nine billion…'); AED/CAD/JPY amounts read wrong or not as money
+  - fix: detect phones behaviorally (E.164 '+' prefix or phone-context word + 8-12 digits, region-agnostic); reuse moneyWatchdog's fuller CUR_MAP
+- [ ] **med** `src/tools/resolveSite.js:23` — spoken 'amazon' resolves to amazon.in (myntra/flipkart India-only sites as defaults)
+  - breaks: any non-India user asking to open/search Amazon lands on the Indian marketplace with ₹ prices and no shipping
+  - fix: marketplace TLD from profile.country map (amazon.{com,co.uk,de,in…}); India-only brands only when country=IN
+- [ ] **med** `src/agent/actionLayer.js:96, 178-207` — default allowedRetailers and site adapters are amazon.in/flipkart.com/myntra.com/croma.com/reliancedigital.in; SITE_ALIASES maps amazon→amaz
+  - breaks: non-India user: ordering/shopping flows are locked to Indian stores that won't ship to them
+  - fix: retailer allowlist seeded per profile.country; adapter keys parameterized by marketplace domain
+- [ ] **med** `src/agent/platforms.js:13-28` — known-platform fast-paths hardcode https://www.amazon.in and flipkart.com search URLs
+  - breaks: other regions: fast-path searches the wrong country store; Flipkart doesn't exist outside India
+  - fix: platform table takes the marketplace domain from region config; unknown regions fall through to the generic web agent
+- [ ] **med** `src/agent/taskRunner.js:255` — shopping-plan prompt mandates price-compare queries against 'amazon.in', 'flipkart', 'croma'
+  - breaks: non-India user gets research and wait-vs-buy advice from Indian retailers/prices
+  - fix: inject retailer names from the region config into the prompt instead of literals
+- [ ] **med** `src/observer/activitySynthesizer.js:585-601` — food/shopping proactive cards link Zomato/Swiggy/amazon.in/Flipkart
+  - breaks: outside India the suggested apps don't operate; links are dead value
+  - fix: per-region provider map (food-delivery + marketplace) chosen by profile.country, Google-Shopping/Maps as the universal fallback
+- [ ] **med** `src/memory/behavioral/learningPass.js:225, 362` — habit clock-minutes and messaging-hour histograms computed in hardcoded Asia/Kolkata
+  - breaks: non-IST user: learned routines ('sleeps at 2am') are shifted by the offset delta, poisoning proactive timing
+  - fix: profile.timezone in both toLocaleTimeString calls
+- [ ] **med** `src/observer/events.js:709, 1103-1104` — hour-of-day gating and time/date strings in proactive events hardcode en-IN + Asia/Kolkata
+  - breaks: non-IST user: 'evening' logic and displayed times wrong
+  - fix: shared tz helper from profile
+- [ ] **med** `src/observer/memorySynthesizer.js:147, 353` — synthesis hour buckets and 'now in IST' derived via hardcoded Asia/Kolkata
+  - breaks: non-IST user: daily synthesis day-boundaries and hour patterns wrong
+  - fix: profile.timezone
+- [ ] **med** `src/recommendations/nightRecap.js:12, 63-66` — todayIST()/tomorrow computed in hardcoded Asia/Kolkata
+  - breaks: non-IST user: recap covers the wrong day; 'tomorrow' events mis-selected
+  - fix: profile.timezone
+- [ ] **med** `src/recommendations/wakeDetector.js:13, 18` — wake-day key and hour hardcode Asia/Kolkata
+  - breaks: non-IST user: wake detection fires on IST day boundaries
+  - fix: profile.timezone
+- [ ] **med** `src/family/familyCare.js:27, 51` — todayIST and birthday MM-DD keys computed in hardcoded Asia/Kolkata
+  - breaks: non-IST family: birthday nudges fire a day early/late across the date line
+  - fix: profile.timezone
+- [ ] **med** `src/observer/routineObserver.js:111, 133` — sleep day-keys hardcode Asia/Kolkata
+  - breaks: non-IST user: sleep sessions bucketed to wrong days
+  - fix: profile.timezone
+- [ ] **med** `src/observer/dayLedger.js:68, 144` — ledger day-key and hh:mm clock hardcode en-IN + Asia/Kolkata
+  - breaks: non-IST user: day ledger splits days at 18:30/other local offset
+  - fix: profile.timezone
+- [ ] **med** `src/observer/proactiveHooks.js:200, 262` — today-key and hour gate hardcode Asia/Kolkata
+  - breaks: non-IST user: hooks gate on IST hours
+  - fix: profile.timezone
+- [ ] **med** `src/state/currentState.js:66, 376` — state day-keys hardcode Asia/Kolkata
+  - breaks: non-IST user: world_state 'today' wrong
+  - fix: profile.timezone
+- [ ] **med** `src/agent/systemPrompt.js:272` — prompt time formatter hardcodes en-IN + Asia/Kolkata
+  - breaks: non-IST user: system-prompt schedule times in IST
+  - fix: profile.timezone
+- [ ] **med** `src/agent/liveStats.js:37-38, 182, 203` — IST_H/istClock/day-keys hardcode en-IN/en-GB + Asia/Kolkata
+  - breaks: non-IST user: sleep/activity stats reported on IST clock and IST day buckets
+  - fix: profile.timezone
+- [ ] **med** `src/api/cards.js:151-152, 172, 193` — HUD card day/clock formatting hardcodes Asia/Kolkata
+  - breaks: non-IST user: app UI shows IST times/day groupings
+  - fix: profile.timezone (or format client-side in the viewer's zone)
+- [ ] **med** `src/observer/mailObserver.js:23` — recent-orders mail detection regex is an India merchant list (amazon.in, flipkart, blinkit, zepto, swiggy…)
+  - breaks: non-India user: order/delivery mails never classified — observation pipeline blind to their purchases
+  - fix: behavioral subject patterns (order/shipped/delivered already present) should suffice alone; merchant list becomes an optional per-region booster from config
+- [ ] **med** `src/observer/notificationMiner.js:34` — DELIVERY_APPS regex is India-only couriers/apps (delhivery, bluedart, ekart, instamart…)
+  - breaks: non-India user: delivery notifications unmined (FedEx, UPS, DHL, Deliveroo missing)
+  - fix: behavioral cues ('out for delivery', 'arriving', tracking-number shapes) + region app list from config
+- [ ] **med** `src/profile.js:20` — DEFAULTS.timezone = 'Asia/Kolkata' (and regNumber is an India-specific field)
+  - breaks: fresh non-India install that skips the wizard silently becomes IST
+  - fix: default to Intl.DateTimeFormat().resolvedOptions().timeZone (the machine's own zone), keep Asia/Kolkata only as Manvir's legacy env fallback
+- [ ] **low** `src/tools/index.js:920` — getCurrentDateTime tool description tells the model the result is 'in IST'
+  - breaks: non-India user: the model asserts IST in replies or converts times wrongly
+  - fix: describe as 'in the user's configured timezone'
+- [ ] **low** `src/webhook/index.js:145-147` — /ping health endpoint builds time via +5.5h offset and labels it 'IST'
+  - breaks: any other timezone: health output shows wrong clock and wrong tz label
+  - fix: toLocaleTimeString with getProfile().timezone and derive the tz abbreviation from Intl
+- [ ] **low** `src/tools/index.js:567, 751, 1093` — tool-parameter descriptions use '+91…' example phone numbers
+  - breaks: small local model copies the example bias and prepends +91 to non-Indian contacts it half-knows
+  - fix: neutral examples ('+14155551234' or '+<countrycode>…') or example built from profile.phone's prefix
+- [ ] **low** `src/tools/applescript.js:158, 164` — user-facing error copy instructs 'remember X's phone number is +91XXXXXXXXXX'
+  - breaks: non-India user is told to save an Indian-format number
+  - fix: build the hint from profile.countryCode
+- [ ] **low** `src/tools/screen/executionRouter.js:16` — WEB_HINT routing regex keys on India apps (flipkart, zomato, swiggy, ola, hotstar) and \.in domains
+  - breaks: other regions: local brands (doordash, deliveroo, ebay) don't trigger web routing — commands fall to the wrong executor
+  - fix: keep generic verbs/behavioral cues; load brand keywords from the same region provider map
+- [ ] **low** `src/recommendations/proactiveReasoner.js:178` — prompt time string formatted en-IN with NO timeZone — uses server-local time but Indian locale
+  - breaks: locale wrong abroad; also inconsistent with the rest of the codebase's IST assumption if the Mac's zone differs
+  - fix: profile locale + timezone explicitly
+- [ ] **low** `src/observer/focusDecay.js:153` — IST now via toLocaleString en-US/Asia/Kolkata round-trip
+  - breaks: non-IST user: focus decay clock wrong
+  - fix: profile.timezone
+- [ ] **low** `src/observer/goingOutWeather.js:74` — today-key hardcodes Asia/Kolkata
+  - breaks: non-IST user: weather-check dedupe day wrong
+  - fix: profile.timezone
+- [ ] **low** `src/memory/closureMatcher.js:38` — meeting-join time formatted en-IN + Asia/Kolkata
+  - breaks: non-IST user: closure summaries show IST clock
+  - fix: profile.timezone
+- [ ] **low** `src/money/moneyWatchdog.js:27, 43` — legacy money module: todayIST hardcodes Asia/Kolkata; due dates via en-CA local-zone
+  - breaks: non-IST user: bill due-day math off by one across zone boundaries
+  - fix: profile.timezone (or delete if superseded by features/money/moneyWatchdog.js)
+- [ ] **low** `src/config/features.js:39` — stocks market options limited to a fixed 4-region list (IN/US/CA/UK) — config-driven (good pattern) but the catalog itself is a short name l
+  - breaks: user in EU/JP/AU etc. has no valid market option
+  - fix: keep the config pattern; extend the catalog or accept a free-form exchange+currency pair with sensible presets
+
+## identity-paths — 32
+- [ ] **high** `src/scheduler.js:377-390 (used by ~20 cron gates: 69,80,91,422-424,435,447,487,507,567,635,655,727)` — hourIST()/isWeekdayIST() bake the IST offset (+330 min) into every schedule; cron comments and gating windows are all designed around IST
+  - breaks: Any user outside India: morning brief, night recap, discovery windows, weekday checks all fire at wrong local hours (e.g. 3am briefs in Europe)
+  - fix: Replace hourIST/isWeekdayIST with hourIn(getProfile().timezone) using Intl/toLocaleString with the profile timezone; schedule windows in user-local time
+- [ ] **high** `src/memory/timeContext.js:4` — const TZ = 'Asia/Kolkata' — all human-readable time output pinned to IST
+  - breaks: Non-India user: every displayed date/time and day-boundary calculation is shifted
+  - fix: Accept tz param defaulting to getProfile().timezone instead of the constant
+- [ ] **high** `src/tools/contactBook.js:19` — A 10-digit phone number gets '+91' prepended by default
+  - breaks: US/UK/anywhere user stores a local 10-digit number — it becomes an Indian number and messages/calls go nowhere
+  - fix: Derive default country code from profile (add defaultCountryCode to profile.js) or from the user's own saved phone prefix; never assume +91
+- [ ] **high** `src/tools/screen/screenLogin.js:65-66` — phoneLocal strips ^+?91 specifically ('web shows +91 already')
+  - breaks: Login flows for users with any other country code: the number keeps its country code (site rejects) or a +44 number is never localized
+  - fix: Strip the country-code prefix generically (parse E.164 by matching the profile phone's own prefix), or try both raw and local forms behaviorally
+- [ ] **high** `src/recommendations/morningBrief.js:26-44` — Greeting strings hardcode 'Morning, Manvir.' / 'Subah ho gayi, Manvir.' and compute hour in Asia/Kolkata
+  - breaks: Any other owner is greeted as Manvir every morning, in Hindi regardless of their language, at IST-derived times
+  - fix: Use ownerName() (omit name when empty), pick language from persona/user-language config, hour from profile timezone
+- [ ] **high** `src/outreachEngine.js:303-305, 344` — Job-outreach fallbacks: name 'Manvir Singh', github.com/Manvir-git, linkedin.com/in/manvir291, candidate line 'Manvir Singh — B.Tech CSE 202
+  - breaks: A new user with an incomplete job profile sends real outreach emails signed as Manvir with Manvir's GitHub/LinkedIn links
+  - fix: Fall back to getProfile()/job-profile values only; if missing, omit the line or block send with a 'complete your profile' prompt — never another person's identity
+- [ ] **high** `src/features/payments/cardVision.js:67` — Card-vision save falls back to cardholder name 'Manvir Singh'
+  - breaks: Another user's card without a readable name is vaulted and later filled into payment forms as 'Manvir Singh' — payments rejected or wrong identity sub
+  - fix: Fall back to ownerName(); if profile name empty, ask instead of guessing
+- [ ] **high** `src/agent/agentLoop.js:3894` — savePaymentProfile hardcodes name: 'Manvir Singh' when saving a card from chat
+  - breaks: Same as cardVision — any other owner's card is stored under Manvir's name and auto-filled at checkout
+  - fix: Use ownerName() with an ask-if-empty fallback
+- [ ] **high** `src/tools/screen/igDmLoop.js:149, 163, 177-179, 218, 229, 253` — DM personas hardcode 'You are Manvir — a 22-year-old CSE student in India' and 'Junior, Manvir's assistant'; strip-regex and looksAI() key o
+  - breaks: Any other owner: Junior texts their friends claiming to be/represent Manvir, a 22-year-old Indian student
+  - fix: Template the persona from getProfile() (name, age, one-line bio from memory identity); build the name-strip regex from ownerName()
+- [ ] **high** `src/tools/screen/dmHarvest.js:32-34, 48` — WhatsApp-export parsing identifies the owner's messages by sender matching /manvir/i
+  - breaks: Any other owner's export: no sender matches, harvest returns ok:false ('no /manvir/ sender') and style learning is dead
+  - fix: Match sender against ownerName() tokens; fallback behavioral heuristic (the sender with outgoing-style majority, or ask once)
+- [ ] **high** `src/agent/taskRunner.js:238` — AUTOPILOT decision prompt asserts the user is 'budget-conscious, family with kids, based in Punjab'
+  - breaks: Autonomous decisions (purchases, plans) for any other user are optimized for a Punjabi family profile that isn't theirs
+  - fix: Inject gatherSelfContext()/memory identity facts only; drop the hardcoded persona sentence entirely
+- [ ] **high** `src/recommendations/proactiveEngine.js:570-571` — Proactive phrasing prompt states 'Manvir: 22, Punjabi, CSE at LPU, SDE intern at Myntra'
+  - breaks: All proactive nudges for another user are framed around Manvir's biography
+  - fix: Build the bio line from memory identity + getProfile(); empty → omit
+- [ ] **high** `src/recommendations/habitTracker.js:299` — Habit analysis prompt hardcodes 'He is 22, a developer building an AI OS, based in Punjab' (plus male pronoun)
+  - breaks: Different age/occupation/region/gender user gets habit insights reasoned from the wrong life
+  - fix: Compose from memory identity + ownerPronouns(); no literal biography
+- [ ] **high** `src/observer/worldMonitor.js:44, 75` — Watch topics include hardcoded { key:'punjab', query:'Punjab India news today' } and local query template `${loc} Punjab local news weather`
+  - breaks: User in another state/country still gets Punjab news; their own city query is corrupted with the word 'Punjab'
+  - fix: Derive region topic from getProfile().city/timezone; local template = `${loc} local news weather` with region from profile
+- [ ] **high** `src/agent/agentLoop.js:2777-2782` — NICKNAMES map hardcodes Manvir's contacts: harry/harmander/bhaji→harmander_bhaji, karam/karam paji→karam_chd
+  - breaks: Other users' nicknames never resolve; worse, an unrelated contact named Karam resolves to Manvir's karam_chd summaries
+  - fix: Learn nickname→person mappings into people memory (behavioral: observed address forms), read from there; delete the literal map
+- [ ] **high** `src/agent/taskRunner.js:pervasive pattern — same in src/agent/{deepResearch.js:175-210, research.js:16, agentLoop.js:2547, aspectResearch.js:76, productResearch.js:162-264, taskEngine.js:149,286-299, voiceTaskRouter.js:63, workingContext.js:331-355}, src/memory/{conversationMiner.js:58-86, closureMatcher.js:59-126}, src/observer/{personEnricher.js:67-84, activitySynthesizer.js:274-291, events.js:905-1106, chatObserver.js:71}, src/synthesis/{weeklyReflection.js:167-169, dailySummary.js:429}, src/recommendations/morningBriefing.js:151` — Dozens of LLM prompts hardcode 'Manvir' as the user's name and male pronouns instead of interpolating ownerName()/ownerPronouns() — systemPr
+  - breaks: Every other owner: extracted memories are 'facts about Manvir', drafted texts are signed as Manvir, briefings/reflections/research address Manvir, tas
+  - fix: Mechanical sweep: replace literal 'Manvir' in template strings with ${ownerName()} and pronoun refs with ownerPronouns(); add a lint/grep gate to keep it out
+- [ ] **med** `src/outreachEngine.js:415-421` — university defaults to 'LPU' and salaryTarget to '25-40 LPA' (India-only compensation unit)
+  - breaks: Non-LPU/non-India user gets outreach claiming LPU education and rupee-LPA salary expectations
+  - fix: Default to empty/omitted; read from job profile config; express salary in profile currency
+- [ ] **med** `src/agent/taskRunner.js:109` — Self-context hardcodes device fleet: 'iPhone 13 (daily), iPhone X + iPhone 6s Plus (Junior nodes), MacBook'
+  - breaks: Users with different devices get recommendations/answers referencing phones they don't own
+  - fix: Enumerate from the live device registry (presence/devicePresence) instead of a literal string
+- [ ] **med** `src/agent/taskRunner.js:108` — Location intelligence special-cases /punjab|nawanshahr|pathlawa|jalandhar|ludhiana/ → '(Punjab — flat plains, no mountain terrain nearby)'
+  - breaks: Only Manvir's home region gets terrain context; every other city gets none — per-origin knowledge in code
+  - fix: Drop the hardcoded gazetteer; let the model/web derive terrain from the profile city when relevant
+- [ ] **med** `src/agent/router.js:222` — Routing regex hardcodes contact names: 'text (mom|dad|karam|bhai)' as messaging triggers
+  - breaks: 'text sarah hello' misses the fast-path that 'text karam' gets — behavior differs per Manvir's contacts; also en-only kin terms
+  - fix: Match the verb pattern generically ('text <name>') and resolve the name against the live contact book, not a name list
+- [ ] **med** `src/integrations/whatsappImport.js:23` — Import map hardcodes 'Karam Chd' → 'karam' (Manvir's chat filenames)
+  - breaks: Any other user's WhatsApp import: their chats don't canonicalize; stale Manvir aliases linger
+  - fix: Canonicalize by normalization rules (strip location suffix — timeContext already has this) + people.json lookup, no literal names
+- [ ] **med** `src/synthesis/dailySummary.js:133` — Communication-detection window titles include the literal contact 'Karam'
+  - breaks: Other users' chat time isn't classified as communication unless they also know a Karam
+  - fix: Match app/domain signals (Gmail, Slack, WhatsApp) plus names drawn dynamically from the user's people store
+- [ ] **med** `src/observer/chatObserver.js:21` — SKIP_NAMES = ['you','me','manvir','manvir singh','yourself'] to exclude the owner from person-profiling
+  - breaks: Different owner: their own name isn't skipped (Junior profiles the owner as a stranger) and 'manvir' is skipped wrongly
+  - fix: Build the skip set from ownerName() variants at runtime
+- [ ] **med** `src/agent/memory.js:116 (same pattern src/memory/factMemory.js:54)` — Self-reference key regex ^(manvir|me|my|self|user)$ hardcodes the owner's first name
+  - breaks: Other owners' name-keyed facts aren't normalized to the self record; 'manvir' keys of an unrelated contact named Manvir are misfiled as self
+  - fix: Include ownerName() tokens dynamically in the self-alias set
+- [ ] **med** `src/api/cards.js:35, 376` — DEVICE_NAMES map and matching hardcode iphone_13/iphone_x/iphone_6splus/mac as the device universe
+  - breaks: User with an iPhone 15 or Android node: status cards can't name or match their devices
+  - fix: Read id→label from the live device registry (devices report their own names); keep the map only as last-resort formatting of unknown ids
+- [ ] **med** `src/agent/agentLoop.js:165, 1234` — Device alias expansion and status quick-options hardcode 'iphone 13' ('iPhone' button runs 'iphone 13 status')
+  - breaks: User without an iPhone 13 taps the button → status of a nonexistent device
+  - fix: Generate options from currently-registered devices
+- [ ] **med** `src/agent/systemPrompt.js:367` — Instructs the model to store identity facts under the literal memory key addMemory('personal','manvir',field,value)
+  - breaks: Other owners' identity facts are filed under key 'manvir'; retrieval by their own name misses
+  - fix: Template the key from ownerName() slug (or a fixed neutral 'self' key everywhere)
+- [ ] **med** `src/config/personas.js:194, 211` — renderPersonaBlock/personaVoiceLine default userName='Manvir' when caller passes nothing
+  - breaks: Any call site that omits userName addresses the new owner as Manvir
+  - fix: Default to ownerName() (which already falls back to 'the user')
+- [ ] **med** `src/telegram.js:68 (same pattern: src/webhook/index.js:147 'IST' label, src/tools/index.js:920 getTime described as 'in IST')` — Timestamps rendered with en-IN locale + Asia/Kolkata and labeled IST
+  - breaks: Non-India user sees wrong-zone times labeled IST; the model is told the time tool returns IST
+  - fix: Format with getProfile().timezone and label with its abbreviation; make the tool description timezone-neutral
+- [ ] **low** `src/constants.js:71 (consumers: src/health/dataSourceMonitor.js:91, src/observer/activitySynthesizer.js:1286, src/agent/systemPrompt.js:36, src/agent/juniorContext.js:39, src/observer/worldMonitor.js:56)` — Profile store filename is manvir_profile.json (MANVIR_PROFILE), read directly by five live modules
+  - breaks: Cosmetic-plus: new installs create a file named after Manvir; migrations/scripts keyed to the name; dataSourceMonitor bypasses the constant with its o
+  - fix: Rename to user_profile.json with legacy fallback read; route all consumers through the constant
+- [ ] **low** `src/api/landing.html:53` — Served landing page footer hardcodes 'Punjab, India' and mailto:manvir@juniordesign.uk
+  - breaks: A sold/self-hosted install's landing page advertises Manvir's location and email as the point of contact
+  - fix: Template footer from profile/config (or a product-level SUPPORT_CONTACT constant that installers can set)
+- [ ] **low** `src/tools/files.js:51 (plus src/utils/phoneOrigin.js:15-45 India-circle-only prefix table; src/tools/applescript.js:158,164 '+91XXXXXXXXXX' user-facing examples; src/recommendations/proactiveDedup.js:43,62 'manvir' stopwords; src/tools/index.js contact/phone examples 'Karam'/'+919876543210')` — Assorted low-stakes origin residue: HOME fallback '/Users/manvirsingh', India-only telecom-circle map (does fall back generically), +91 exam
+  - breaks: Mostly cosmetic or biasing: wrong fallback path on odd envs, +91 examples confuse non-India users, 'manvir' stopword misses other owners' names, examp
+  - fix: HOME→homedir() only; examples→neutral placeholders or profile-derived; stopwords/skip-lists from ownerName(); phoneOrigin already degrades gracefully — keep but mark data

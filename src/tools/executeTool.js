@@ -74,7 +74,7 @@ async function withToolDeadline(fn, name) {
   } catch (e) {
     if (String(e?.message).startsWith('__TOOL_TIMEOUT__')) {
       console.warn(`[tool] "${name}" exceeded ${TOOL_DEADLINE_MS / 1000}s — abandoning so the turn can continue`)
-      return `The ${name} step took too long, so I stopped waiting on it — try again in a moment.`
+      return `That was taking too long, so I've moved on — ask me again in a moment and I'll have another go.`
     }
     throw e   // real tool errors propagate to the caller's existing handling, unchanged
   } finally { clearTimeout(timer) }
@@ -275,15 +275,34 @@ async function dispatchTool(name, args, userId) {
     case 'listReminders':
       return listReminders(args)
 
-    case 'completeReminders':
+    case 'completeReminders': {
+      // Clearing EVERYTHING is destructive — one plain confirm; single/overdue dismissals stay instant.
+      if (args?.all) {
+        const { setPendingConfirm } = await import('./confirmAction.js')
+        setPendingConfirm({ kind: 'dismissAllReminders', args, question: 'Clear ALL your reminders?' })
+        return `That clears every reminder you have — sure? (yes / no)`
+      }
       return completeReminders(args)
+    }
 
     case 'readFile':
       return await readFile(args)
 
-    case 'writeFile':
+    case 'writeFile': {
+      // Destructive-overwrite guard: an EXISTING file is never silently replaced — Junior asks
+      // once ("yes" executes via the confirm-action gate in the agent loop; anything else drops it).
+      try {
+        const fsx = await import('fs')
+        if (fsx.existsSync(args.path) && !args.overwrite) {
+          const { setPendingConfirm } = await import('./confirmAction.js')
+          const base = String(args.path).split('/').pop()
+          setPendingConfirm({ kind: 'writeFile', args, question: `"${base}" already exists — overwrite it?` })
+          return `"${base}" already exists — overwrite it? (yes / no)`
+        }
+      } catch {}
       await writeFile(args)
       return `File written to ${args.path}`
+    }
 
     case 'findFile': {
       const matches = await findFile(args)
@@ -487,7 +506,7 @@ async function dispatchTool(name, args, userId) {
             const sec = JSON.parse(fss.readFileSync(p.join(os.homedir(), '.junior', 'secrets.json'), 'utf8'))
             if (sec.ownerPhone && /\d{7,}/.test(String(sec.ownerPhone))) phone = String(sec.ownerPhone)
           } catch {}
-          if (!phone) return `I don't have your own WhatsApp number saved yet, so I can't message "you". Tell me your number once (e.g. "my number is +91…") and I'll remember it for self-sends.`
+          if (!phone) return `I don't know your own WhatsApp number yet — what is it? Tell me once and I'll remember it.`
         }
       }
       // check memory for phone number before hitting Contacts
@@ -523,7 +542,7 @@ async function dispatchTool(name, args, userId) {
             const sec = JSON.parse(fss.readFileSync(p.join(os.homedir(), '.junior', 'secrets.json'), 'utf8'))
             if (sec.ownerPhone) phone = String(sec.ownerPhone)
           } catch {}
-          if (!phone) return `I don't have your own WhatsApp number saved yet — say "my number is +91…" once.`
+          if (!phone) return `I don't know your own number yet — what is it? I'll remember it.`
         }
       }
       if (!phone && args.contactName) {
@@ -672,8 +691,15 @@ async function dispatchTool(name, args, userId) {
     case 'updateMemory':
       return await updateMemory(args.category, args.key, args.field, args.value)
 
-    case 'deleteMemory':
+    case 'deleteMemory': {
+      // Whole-entry forgets are irreversible — confirm first. Single-field deletes stay instant.
+      if (!args.field) {
+        const { setPendingConfirm } = await import('./confirmAction.js')
+        setPendingConfirm({ kind: 'deleteMemory', args, question: `I'll forget everything I have under "${args.key}" — that can't be undone. Sure?` })
+        return `I'll forget everything I have under "${args.key}" — that can't be undone. Sure? (yes / no)`
+      }
       return await deleteMemory(args.category, args.key, args.field || null)
+    }
 
     case 'loadContext': {
       // Hardened: a malformed identity/context file must never error the whole tool — fall
@@ -682,7 +708,8 @@ async function dispatchTool(name, args, userId) {
       try {
         raw = await loadContext(args.categories || [], args.query || '')
       } catch (e) {
-        return `(memory unavailable: ${e.message})`
+        console.warn('[tools] loadContext failed:', e.message)
+        return `I couldn't reach my notes just now — going from what I remember.`
       }
       let safe = raw
       try {
@@ -740,7 +767,8 @@ async function dispatchTool(name, args, userId) {
     }
 
     default:
-      return `Unknown tool: ${name}`
+      console.warn(`[tools] unknown tool requested: ${name}`)
+      return `I couldn't do that one — something on my side isn't wired up right. I've noted it.`
   }
 }
 

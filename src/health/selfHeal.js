@@ -135,9 +135,15 @@ export async function runSelfHeal({ notify = deliver, force = false } = {}) {
     const dead = await probeConnectors()
     const freshDead = dead.filter(d => fresh(`connector:${d.name}`))
     if (freshDead.length) {
-      const names = freshDead.map(d => d.name).join(', ')
+      // Display names + human reasons — never internal ids ('gdrive') or raw probe errors.
+      let pretty = freshDead.map(d => d.name)
+      try {
+        const { CATALOG } = await import('../mcp/connectorManager.js')
+        pretty = freshDead.map(d => CATALOG.find(c => c.id === d.name)?.name || d.name)
+      } catch {}
+      const names = pretty.join(' and ')
       await notify(
-        `${freshDead.length > 1 ? 'Some connectors have' : `The ${names} connector has`} stopped working: ${freshDead.map(d => `${d.name} (${d.why})`).join('; ')}.`,
+        `${names} ${freshDead.length > 1 ? 'have' : 'has'} stopped working — usually a sign-in or key expired.`,
         { topic: 'system health', title: 'Junior · connectors',
           blocks: [{
             type: 'question',
