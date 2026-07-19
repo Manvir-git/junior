@@ -786,9 +786,15 @@ schedule('50 21 * * *', async () => {   // 21:20 UTC ≈ 02:50 IST
 // recording is Junior's job, no user involvement. Money-moving actions always ask (butler cards).
 schedule('*/10 * * * *', async () => {
   try {
-    const { scanMessages } = await import('./features/money/moneyWatchdog.js')
+    const { scanMessages, enrichMerchants, extractWithModel } = await import('./features/money/moneyWatchdog.js')
     const r = scanMessages()
-    if (r.txns || r.offers) console.log(`[money] +${r.txns} txns, +${r.offers} offers`)
+    if (r.txns || r.offers || r.queued) console.log(`[money] +${r.txns} txns, +${r.offers} offers, ${r.queued || 0} queued for model`)
+    // universality guarantee: model-extract what the deterministic parser couldn't read, then
+    // teach Junior what unknown merchants ARE (local model, cached forever) — a few per cycle
+    const x = await extractWithModel(3)
+    if (x) console.log(`[money] model-extracted ${x} queued message(s)`)
+    const n = await enrichMerchants(4)
+    if (n) console.log(`[money] learned ${n} merchant(s)`)
   } catch (e) { console.warn('[money] scan error:', e.message) }
 })
 // Daily 10:00 IST: offers expiring within 48h → one proactive candidate (value bar applies).

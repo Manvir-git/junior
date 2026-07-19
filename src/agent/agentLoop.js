@@ -878,18 +878,40 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
         const { spendSummary, ledgerEntries, scanMessages } = await import('../features/money/moneyWatchdog.js')
         try { scanMessages() } catch {}                            // freshest picture before answering
         const period = (sq[3] || 'this month').toLowerCase()
-        const days = period === 'today' ? 1 : period === 'yesterday' ? 2 : period.includes('week') ? 7 : 31
+        // CALENDAR semantics, not sliding windows — "this month" = the 1st onward; "last month" =
+        // that month's exact window. (Manvir: a payment from last month must never count here.)
+        const now = new Date()
+        let since = null, until = null, days = null
+        if (period === 'today') since = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+        else if (period === 'yesterday') { since = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime(); until = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() }
+        else if (period.includes('this week')) { const dow = (now.getDay() + 6) % 7; since = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dow).getTime() }
+        else if (period === 'last month') { since = new Date(now.getFullYear(), now.getMonth() - 1, 1).getTime(); until = new Date(now.getFullYear(), now.getMonth(), 1).getTime() }
+        else since = new Date(now.getFullYear(), now.getMonth(), 1).getTime()   // this month
         const merchant = (sq[2] || '').trim() || null
         const isCredit = /receive|got|earn/i.test(sq[1] || '')
-        const s = spendSummary({ days, merchant })
+        const { curFmt } = await import('../features/money/moneyWatchdog.js')
+        const s = spendSummary({ since, until, merchant })
         if (!s.count) return merchant
-          ? `Nothing in the ledger for ${merchant} in the last ${days === 1 ? 'day' : days + ' days'}. (I read bank SMS on the Mac — if your bank alerts land only on the phone, enable text-forwarding and I'll see everything.)`
+          ? `Nothing in the ledger for ${merchant} ${period}. (I read bank SMS on the Mac — if your bank alerts land only on the phone, enable text-forwarding and I'll see everything.)`
           : `No transactions recorded ${period} yet. I track every bank SMS/mail that reaches this Mac — as they come in, ask me anytime.`
-        if (isCredit) return `You received ₹${s.received.toLocaleString('en-IN')} ${period}${merchant ? ` from ${merchant}` : ''} (${s.count} transactions tracked).`
-        const topLine = s.top.length ? ` Biggest: ${s.top.map(([m, a]) => `${m} ₹${Math.round(a).toLocaleString('en-IN')}`).join(', ')}.` : ''
+        const extra = s.others?.length ? ` (plus ${s.others.map(o => `${curFmt(o.spent, o.currency)} spent / ${curFmt(o.received, o.currency)} in`).join(', ')})` : ''
+        if (isCredit) return `You received ${curFmt(s.received, s.currency)} ${period}${merchant ? ` from ${merchant}` : ''}${extra} (${s.count} transactions tracked).`
+        const topLine = s.top.length ? ` Biggest: ${s.top.map(([m, a]) => `${m} ${curFmt(a, s.currency)}`).join(', ')}.` : ''
         return merchant
-          ? `You've spent ₹${s.spent.toLocaleString('en-IN')} on ${merchant} ${period} (${ledgerEntries({ days, merchant, dir: 'debit' }).length} payments).`
-          : `${period[0].toUpperCase()}${period.slice(1)}: spent ₹${s.spent.toLocaleString('en-IN')}, received ₹${s.received.toLocaleString('en-IN')}.${topLine}`
+          ? `You've spent ${curFmt(s.spent, s.currency)} on ${merchant} ${period} (${ledgerEntries({ since, until, merchant, dir: 'debit' }).length} payments).`
+          : `${period[0].toUpperCase()}${period.slice(1)}: spent ${curFmt(s.spent, s.currency)}, received ${curFmt(s.received, s.currency)}${extra}.${topLine}`
+      }
+      // LAST / BIGGEST payment — answered with the REAL date, never assumed recent.
+      const lp = nMsg.match(/\b(?:my\s+)?(last|latest|recent|biggest|largest)\s+(payment|transaction|debit|purchase|expense)\b/i)
+      if (lp) {
+        const { ledgerEntries, whenLabel, scanMessages } = await import('../features/money/moneyWatchdog.js')
+        try { scanMessages() } catch {}
+        const rows = ledgerEntries({ days: 90, dir: 'debit' })
+        if (!rows.length) return `No payments in my ledger yet — I build it from the bank SMS that reach this Mac.`
+        const pick = /biggest|largest/i.test(lp[1])
+          ? rows.reduce((a, b) => (b.amount > a.amount ? b : a))
+          : rows.reduce((a, b) => (b.ts > a.ts ? b : a))
+        return `Your ${/biggest|largest/i.test(lp[1]) ? 'biggest recent' : 'last'} payment: ₹${pick.amount.toLocaleString('en-IN')}${pick.merchant ? ` to ${pick.merchant}` : ''}, ${whenLabel(pick.ts)}.`
       }
       // OFFERS — "any offers / my coupons / offers for swiggy"
       if (/\b(?:my|any|active|available)\s+(?:offers?|coupons?|deals?)\b|\boffers?\s+(?:for|on)\s+\w+/i.test(nMsg) && !/\bjob|work\b/i.test(nMsg)) {
