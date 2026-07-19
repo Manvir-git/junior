@@ -2066,6 +2066,59 @@ app.post('/decisions/respond', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
+// ── WEB TASK — "my phone becomes my Mac": a headless browser Junior drives, streamed to the phone
+// as JPEG frames; the phone's taps map back to real clicks. MANUAL = few-FPS stream + tap-to-click;
+// AUTOPILOT = Junior drives, on-demand stills, stuck→hint. Frame is served binary for low latency.
+app.get('/web/frame.jpg', auth, async (req, res) => {
+  try {
+    const { latestFrame } = await import('../agent/remoteBrowser.js')
+    const f = latestFrame()
+    if (!f?.buf) return res.status(404).end()
+    res.set('Content-Type', 'image/jpeg'); res.set('Cache-Control', 'no-store')
+    res.send(f.buf)
+  } catch (e) { res.status(500).end() }
+})
+app.get('/web/session', auth, async (req, res) => {
+  try { const { remoteStatus } = await import('../agent/remoteBrowser.js'); res.json(remoteStatus()) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/web/open', auth, async (req, res) => {
+  try {
+    const { startRemote } = await import('../agent/remoteBrowser.js')
+    let url = String(req.body?.url || '').trim()
+    if (!url) return res.status(400).json({ error: 'url required' })
+    if (!/^https?:\/\//i.test(url)) url = 'https://' + url
+    res.json(await startRemote(url, { mode: req.body?.mode === 'autopilot' ? 'autopilot' : 'manual' }))
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/web/tap', auth, async (req, res) => {
+  try {
+    const { remoteTap } = await import('../agent/remoteBrowser.js')
+    const b = req.body || {}
+    res.json(await remoteTap(b.x, b.y, b.mode === 'hint' ? 'hint' : 'click'))
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/web/scroll', auth, async (req, res) => {
+  try { const { remoteScroll } = await import('../agent/remoteBrowser.js'); res.json(await remoteScroll(Number(req.body?.dy) || 400)) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/web/type', auth, async (req, res) => {
+  try { const { remoteType } = await import('../agent/remoteBrowser.js'); res.json(await remoteType(req.body?.text)) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/web/back', auth, async (req, res) => {
+  try { const { remoteBack } = await import('../agent/remoteBrowser.js'); res.json(await remoteBack()) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/web/mode', auth, async (req, res) => {
+  try { const { setRemoteMode } = await import('../agent/remoteBrowser.js'); res.json(setRemoteMode(req.body?.mode)) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/web/close', auth, async (req, res) => {
+  try { const { stopRemote } = await import('../agent/remoteBrowser.js'); await stopRemote(); res.json({ ok: true }) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 // ── Parked conversations — the in-app "conversations" list. GET /threads → rows (title, summary,
 // turn count, when). GET /threads/:id → the full thread so the app can render it as chat bubbles.
 // POST /threads/:id/resume → make it the live topic. DELETE /threads/:id → drop it. ─────────────
