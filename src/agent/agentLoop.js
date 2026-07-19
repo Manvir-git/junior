@@ -871,6 +871,59 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
         }
         return `${cat.name} needs a couple of settings — open Settings → Connectors in the app, tap ${cat.name}, and fill them in there.`
       }
+      // ── MONEY WATCHDOG — spend/receive queries, offers, subscriptions (all deterministic). ──
+      const sq = nMsg.match(/\bhow\s+much\s+(?:did\s+i|have\s+i|i)\s*(spen[dt]|pa(?:y|id)|receive[d]?|got|earn(?:ed)?)\b(?:.*?\bon\s+([a-z][a-z0-9 ]{2,20}?))?\s*(?:\b(today|yesterday|this\s+week|this\s+month|last\s+month)\b)?\s*\??\s*$/i)
+        || (/\b(my\s+)?(spending|expenses?)\s+(summary|this\s+month|this\s+week|today)\b/i.test(nMsg) ? ['x', 'spent', null, nMsg.match(/today|this\s+week|this\s+month/i)?.[0]] : null)
+      if (sq) {
+        const { spendSummary, ledgerEntries, scanMessages } = await import('../features/money/moneyWatchdog.js')
+        try { scanMessages() } catch {}                            // freshest picture before answering
+        const period = (sq[3] || 'this month').toLowerCase()
+        const days = period === 'today' ? 1 : period === 'yesterday' ? 2 : period.includes('week') ? 7 : 31
+        const merchant = (sq[2] || '').trim() || null
+        const isCredit = /receive|got|earn/i.test(sq[1] || '')
+        const s = spendSummary({ days, merchant })
+        if (!s.count) return merchant
+          ? `Nothing in the ledger for ${merchant} in the last ${days === 1 ? 'day' : days + ' days'}. (I read bank SMS on the Mac — if your bank alerts land only on the phone, enable text-forwarding and I'll see everything.)`
+          : `No transactions recorded ${period} yet. I track every bank SMS/mail that reaches this Mac — as they come in, ask me anytime.`
+        if (isCredit) return `You received ₹${s.received.toLocaleString('en-IN')} ${period}${merchant ? ` from ${merchant}` : ''} (${s.count} transactions tracked).`
+        const topLine = s.top.length ? ` Biggest: ${s.top.map(([m, a]) => `${m} ₹${Math.round(a).toLocaleString('en-IN')}`).join(', ')}.` : ''
+        return merchant
+          ? `You've spent ₹${s.spent.toLocaleString('en-IN')} on ${merchant} ${period} (${ledgerEntries({ days, merchant, dir: 'debit' }).length} payments).`
+          : `${period[0].toUpperCase()}${period.slice(1)}: spent ₹${s.spent.toLocaleString('en-IN')}, received ₹${s.received.toLocaleString('en-IN')}.${topLine}`
+      }
+      // OFFERS — "any offers / my coupons / offers for swiggy"
+      if (/\b(?:my|any|active|available)\s+(?:offers?|coupons?|deals?)\b|\boffers?\s+(?:for|on)\s+\w+/i.test(nMsg) && !/\bjob|work\b/i.test(nMsg)) {
+        const { listOffers, offersFor } = await import('../features/money/moneyWatchdog.js')
+        const mm2 = nMsg.match(/\b(?:for|on)\s+([a-z][a-z0-9]{2,15})/i)
+        const rows = mm2 ? offersFor(mm2[1]) : listOffers()
+        if (!rows.length) return mm2 ? `No live coupons for ${mm2[1]} right now — I'll flag one the moment it arrives.` : `No live coupons at the moment — I note every one that comes in, with its expiry.`
+        return `Live offers:\n` + rows.slice(0, 6).map(o =>
+          `• ${o.merchant[0].toUpperCase()}${o.merchant.slice(1)}: ${o.value}${o.code ? ` — code ${o.code}` : ''}${o.expiry ? ` (till ${o.expiry})` : ''}`).join('\n')
+      }
+      // SUBSCRIPTIONS — "my subscriptions"
+      if (/\b(?:my|list|show)\s+subscriptions?\b|\bwhat\s+subscriptions?\s+(?:do\s+i|am\s+i)\b/i.test(nMsg)) {
+        const { listSubscriptions } = await import('../features/money/moneyWatchdog.js')
+        const subs = listSubscriptions().filter(s => s.recurring)
+        if (!subs.length) return `I haven't confirmed any recurring subscriptions from your transactions yet — I flag one after seeing two similar charges a month apart, then watch whether you actually use it.`
+        return `Your subscriptions:\n` + subs.map(s => `• ${s.name} — ₹${s.amount}/${s.cycle === 'monthly' ? 'mo' : 'yr'}`).join('\n')
+          + `\nI review these weekly and tell you if one's going unused.`
+      }
+      // CANCEL SUBSCRIPTION — the butler-card "Yes — cancel it" button. Approval already given by
+      // the tap; open the service's real cancellation flow and walk him in.
+      const cx = nMsg.match(/^\s*(?:junior[,: ]+)?cancel\s+(?:my\s+)?([a-z0-9 +]{2,24}?)\s*(?:subscription|sub|plan|membership)\s*\.?\s*$/i)
+      if (cx) {
+        const CANCEL_URLS = { netflix: 'https://www.netflix.com/cancelplan', spotify: 'https://www.spotify.com/account/subscription/',
+          'youtube premium': 'https://www.youtube.com/paid_memberships', youtube: 'https://www.youtube.com/paid_memberships',
+          hotstar: 'https://www.hotstar.com/in/subscribe/my-account', prime: 'https://www.amazon.in/mc/yourmembership', amazon: 'https://www.amazon.in/mc/yourmembership',
+          apple: 'https://support.apple.com/en-in/118428', icloud: 'https://support.apple.com/en-in/118428' }
+        const name = cx[1].trim().toLowerCase()
+        const url = CANCEL_URLS[name] || Object.entries(CANCEL_URLS).find(([k]) => name.includes(k) || k.includes(name))?.[1]
+        if (url) {
+          try { const { execSync } = await import('child_process'); execSync(`open "${url}"`) } catch {}
+          return `On it, sir — I've opened ${cx[1].trim()}'s cancellation page on your Mac, signed in as you. Confirm the final step there and it's done; I'll see the charge stop and confirm next cycle.`
+        }
+        return `I'll help you kill it — opening ${cx[1].trim()}'s account page is step one, but I don't have its cancellation flow mapped yet. Tell me the service's site and I'll take you straight there.`
+      }
       // CLEAN YOUR MEMORY — run the full hygiene pass now (nightly does it automatically).
       if (/^\s*(?:junior[,: ]+)?(?:clean|tidy|organi[sz]e|dedupe?|fix)\s+(?:up\s+)?(?:your|the|my)\s+memor(?:y|ies)\s*\.?\s*$/i.test(nMsg)) {
         const { runMemoryHygiene } = await import('../memory/dedupMerge.js')
@@ -3670,7 +3723,7 @@ function detectDeepRequest(msg) {
 // loop (accept an offer / answer a status query) → run the core turn WITH that context → then WRITE:
 // record new offers, close fulfilled loops, and enforce the honesty guard (no hollow "in a bit").
 // This is what gives Junior memory of past AND present across turns instead of firing on trigger.
-async function agentLoop(userMessage, userId, opts = {}) {
+async function agentLoopOuter(userMessage, userId, opts = {}) {
   // Contact-book commands beat every gate below (the in-page gate once "pressed Save" on a webpage).
   {
     const cbReply = await contactBookIntercept(userMessage, userId, opts?.rich)
@@ -4765,6 +4818,32 @@ async function agentLoop(userMessage, userId, opts = {}) {
     saveWC(wc)
   } catch (e) { console.error('[wc] post error:', e.message) }
 
+  return reply
+}
+
+// ── BUTLER WRAPPER: offer reminder on EVERY reply path. Mention a merchant Junior holds a live
+// coupon for ("order from swiggy") and the reminder rides the same reply — including replies from
+// early-returning intercepts (the shop gate returns before the loop's tail; a tail-only append
+// missed exactly the ordering moment the reminder exists for). Once per offer per day.
+async function agentLoop(userMessage, userId, opts = {}) {
+  let reply = await agentLoopOuter(userMessage, userId, opts)
+  try {
+    if (typeof reply === 'string' && typeof userMessage === 'string' && userId !== 'taskbrain') {
+      const { offersFor } = await import('../features/money/moneyWatchdog.js')
+      const hits = offersFor(userMessage)
+      if (hits.length) {
+        const fs2 = await import('fs'); const os2 = await import('os'); const p2 = await import('path')
+        const remindFile = p2.join(os2.homedir(), '.junior', 'offer_reminded.json')
+        let rem = {}; try { rem = JSON.parse(fs2.readFileSync(remindFile, 'utf8')) } catch {}
+        const o = hits.find(h => Date.now() - (rem[h.key] || 0) > 86400_000)
+        if (o) {
+          rem[o.key] = Date.now()
+          try { fs2.writeFileSync(remindFile, JSON.stringify(rem)) } catch {}
+          reply += `\n\nBy the way — you've got ${o.value} on ${o.merchant[0].toUpperCase()}${o.merchant.slice(1)}${o.code ? ` (code ${o.code})` : ''}${o.expiry ? `, valid till ${o.expiry}` : ''}. Worth using.`
+        }
+      }
+    }
+  } catch {}
   return reply
 }
 

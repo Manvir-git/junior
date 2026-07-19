@@ -1,0 +1,580 @@
+# Junior — the complete function registry (2026-07-20)
+
+**410 functions.** The butler rule for every one: *can decide safely → does it itself; needs you → a Decisions-Center card with buttons; never command-speak, never jargon.*
+
+| Status | Count |
+|---|---|
+| ✅ Conforming | 342 |
+| 🔧 Gaps to fix | 68 |
+
+Current behavior: 337 auto · 32 ask-with-buttons · 30 still command-speak · 7 manual-only · 4 silent-broken
+
+## 🔧 THE GAP LIST (work queue — every function that doesn't meet the rule yet)
+
+- [ ] **Mode manager auto-quiet on calendar events** (observers-senses, now: silent-broken → target: auto)
+  - checkCalendarMode() is no longer called anywhere — its import was removed from events.js because osascript->Calendar fired a TCC popup on every restart. Auto-quiet during meetings is dead; needs an EventKit/cached-calendar path that doesn't prompt
+- [ ] **Chat draft assist** (observers-senses, now: silent-broken → target: ask-card)
+  - watchDraftContext() is an empty placeholder — ax_helper never writes chat_draft.json, so the capability silently does nothing. Butler shape: quiet card 'Want me to tighten this reply to Amrit?' [Use it] [Leave it]
+- [ ] **Legacy morning briefing (dead)** (crons-proactive, now: silent-broken → target: fine-as-is)
+  - Dead code with no live caller — delete morningBriefing.js (and engine.js if checks.js stops needing it) so audits and future agents stop tripping on a second brief path
+- [ ] **Family model seeding & confirmation** (features-family-media, now: silent-broken → target: ask-card)
+  - seedFamilyFromContacts/emergency-contact proposal have NO call sites anywhere in src — the module is built but never triggered; wire seeding into scheduler/onboarding and surface each candidate as a confirm card ('Is Baldeep Bhabi your brother's wife?')
+- [ ] **Phone Wi-Fi honest refusal** (intercepts, now: manual-only → target: fine-as-is)
+  - Platform limitation; honest refusal is correct butler behavior
+- [ ] **Ambient room-conversation memory** (observers-senses, now: manual-only → target: fine-as-is)
+  - Opt-in is correct for privacy, but even when ON the 13 discards wakeless audio on-device — the phone app needs the forward-ambient-transcripts flag deployed before this sense actually covers the room
+- [ ] **Reliable action engine final-pay stop** (web-hands, now: manual-only → target: ask-card)
+  - On reaching pay it hands back 'everything's filled — one click to confirm' and the user must click the button themselves; there is no resume path. Should raise a pay ask-card and, on approve, click that button itself (via payFlow), like the pilot's OTT flow does
+- [ ] **Open-loop control CLI** (health-connectors-api, now: manual-only → target: fine-as-is)
+  - Dev tool; the user-facing equivalent already exists in-app via GET /loops and POST /loops/close
+- [ ] **Send email** (agent-tools, now: asks-command-speak → target: ask-card)
+  - Returns text 'Reply yes to send' (executeTool.js line 255); route the pendingEmails confirm through a Decisions-Center card with Send/Edit/Cancel buttons in plain language
+- [ ] **Find file (Spotlight)** (agent-tools, now: asks-command-speak → target: ask-card)
+  - Returns 'Reply with a number to pick' (executeTool.js line 305); render matches as a card with tappable file buttons plus a 'use newest' default button
+- [ ] **Job outreach draft** (agent-tools, now: asks-command-speak → target: ask-card)
+  - Returns 'Reply send outreach to deliver, or show full email' (executeTool.js line 725); replace with a card showing company/role/recipient and Send/View-full/Discard buttons
+- [ ] **Thread resume + disambiguation** (intercepts, now: asks-command-speak → target: ask-card)
+  - Ambiguity ask is a numbered text list; render candidates as tappable cards with a Resume button each
+- [ ] **Thread list** (intercepts, now: asks-command-speak → target: ask-card)
+  - List rows should be tappable resume buttons instead of a quoted command phrase
+- [ ] **Device-status disambiguation** (intercepts, now: asks-command-speak → target: ask-card)
+  - Replace the quoted 'mac status'/'iphone 13 status' phrases with tappable device buttons
+- [ ] **Staged-message approval** (intercepts, now: asks-command-speak → target: ask-card)
+  - Draft approval lives only in chat text ('Send it, or tell me what to change') — surface it as a Decisions-Center card with Send / Edit / Cancel buttons too
+- [ ] **Message-draft gate** (intercepts, now: asks-command-speak → target: ask-card)
+  - Same as staged-message approval: the ask should also be a buttoned Decisions card, not chat-only
+- [ ] **Order-payment approval (actionLayer)** (intercepts, now: asks-command-speak → target: ask-card)
+  - This chat gate resolves the pending payment but does not itself create a Decisions card — ensure getPendingPayment items always surface as an Approve/Cancel card with the amount in plain language
+- [ ] **Kill-process recommendation** (intercepts, now: asks-command-speak → target: ask-card)
+  - Reply ends with a raw killall '<process>' snippet for the user to run — should be 'X is idle, eating 900MB — shall I close it?' with a button, and Junior executes the kill on approve
+- [ ] **Approvals list** (intercepts, now: asks-command-speak → target: ask-card)
+  - The list is numbered text with quoted commands — render each pending item as its own Decisions card with Approve/Deny buttons
+- [ ] **Paywall subscription/plan/payment flow** (intercepts, now: asks-command-speak → target: ask-card)
+  - Typing 'approve 123' with the CVV into chat is the only path here — route the pay step through the app's CVV-approval card (already built per generic-payment work) so the CVV never sits in chat history
+- [ ] **Web-login credential ask** (intercepts, now: asks-command-speak → target: ask-card)
+  - Plaintext credentials typed into chat in a rigid format — should be a secure input card (masked fields) in the Decisions Center; same for the parked-order variant
+- [ ] **Chrome profile picker** (intercepts, now: asks-command-speak → target: ask-card)
+  - Reply instructs 'say use chrome profile <name>' — profile rows should be tappable pick buttons
+- [ ] **Coding-start focus-music offer** (observers-senses, now: asks-command-speak → target: ask-card)
+  - Message says 'Just say "play focus songs"' — pure command-speak. Should be a Decisions-Center card with a [Play focus mix] button (or, per butler law, just start it softly and offer [Stop])
+- [ ] **Screen copilot: error-on-screen offer** (observers-senses, now: asks-command-speak → target: ask-card)
+  - Offer arrives as a plain spoken/text message he must answer in words; wire it to a Decisions-Center card: 'I can see that npm error — want me to look at it?' [Look at it] [Ignore]
+- [ ] **Wishlist price-drop sweep** (crons-proactive, now: asks-command-speak → target: ask-card)
+  - 'Want me to pull the best listings?' is a typed-reply offer; attach a question block with buttons (Pull listings / Stop watching) — deliver() already supports blocks
+- [ ] **Proactive reasoner (the ONE brain)** (crons-proactive, now: asks-command-speak → target: ask-card)
+  - Language is warm and plain (good), but every offer it makes — 'want me to…?', staged reply drafts accepted only by SAYING 'send it' — is typed/spoken-phrase only; it never passes deliver() blocks, so offers should become Decisions cards with buttons (Send it / Skip, Do it / Not now) while pure-info lines stay plain
+- [ ] **Family care** (crons-proactive, now: asks-command-speak → target: ask-card)
+  - Offers ('Want me to set a reminder to wish or plan something?', 'tell me the schedule and I'll track it') require a typed reply; attach buttons (Set reminder / Plan a gift / Skip; Track medicine schedule) via deliver() question blocks
+- [ ] **Monthly subscription audit** (crons-proactive, now: asks-command-speak → target: ask-card)
+  - 'Say the word if any should go' is the canonical butler-card case: should be a Decisions card with a per-subscription Cancel button plus usage reasoning ('you haven't used X in 2 months, ₹199/mo wasted — shall I cancel?'); cancellation execution stays approval-gated
+- [ ] **Anticipatory auto-explore** (crons-proactive, now: asks-command-speak → target: ask-card)
+  - The offer is accept-by-typing; add buttons (Show me / Not now) that hand over the already-prefetched answer instantly
+- [ ] **Purchase price-watch tick** (crons-proactive, now: asks-command-speak → target: ask-card)
+  - 'Want me to open it?' should carry buttons (Open listing / Start the buy / Stop watching) — the stop-watching gate already exists as a command, just not as a tap
+- [ ] **Email send** (features-family-media, now: asks-command-speak → target: ask-card)
+  - Confirmation is a typed-phrase intercept ('yes'/'send it'/'ok send' list in agentLoop ~line 2893) with no buttons; route the draft preview through the Decisions-Center approval card (Send / Edit / Discard) like the pay gate already does
+- [ ] **Unread inbox summary** (features-family-media, now: asks-command-speak → target: ask-card)
+  - Reply text ends with command-speak ('Reply with a number... say "summarize 2", "full content 3"'); replace with tappable per-email action buttons (Summarize / Read / Reply) on a card
+- [ ] **Mid-task credential hand-off** (web-hands, now: asks-command-speak → target: ask-card)
+  - Plain chat text expecting typed creds parsed by parseCredentials(); route through approvalGate (kind password) so a Decisions-Center card with a secure input appears, chat as fallback — also stops passwords sitting in chat history
+- [ ] **Subscription/plan chooser** (web-hands, now: asks-command-speak → target: ask-card)
+  - Asks via numbered chat list ('Reply the number, or skip'); use askChoice() so plans render as tap buttons on a Decisions card
+- [ ] **Pilot payment approval (OTT plans)** (web-hands, now: asks-command-speak → target: ask-card)
+  - Gate is a typed-keyword regex ('approve/pay/haan') and CVV is parsed out of the chat reply; route through requestApproval kind 'pay' so the buttoned card + fresh-CVV field appears in the Decisions Center instead of CVV-in-chat
+- [ ] **One-question task ask** (web-hands, now: asks-command-speak → target: ask-card)
+  - Free-text chat ask outside the Decisions Center; surface via approvalGate kind 'ask' so it shows as a card with an answer field and survives being missed in chat
+- [ ] **Claude repair proposals (Layer 2 escalation)** (health-connectors-api, now: asks-command-speak → target: ask-card)
+  - Proposals land in ~/.junior/repair_proposals.jsonl and chat only says 'see repair_proposals.jsonl' (internal jargon); each proposal should become a Decisions-Center card: plain-language diagnosis + Apply fix / Skip buttons
+- [ ] **Dismiss reminders** (agent-tools, now: auto → target: auto)
+  - When all:true would clear many reminders at once, show a one-tap card ('Sir, clearing all 12 reminders — proceed?') instead of silently wiping; single-title dismiss stays auto
+- [ ] **Write file** (agent-tools, now: auto → target: auto)
+  - Silently overwrites existing files; add an ask-card only when the target file already exists ('Sir, notes.txt exists — overwrite it?'), new files stay auto
+- [ ] **Delete memory** (agent-tools, now: auto → target: ask-card)
+  - Irreversible erase with no confirm; show a card ('Sir, I'll forget everything I know about Karam — 6 facts. Proceed?') before deleting whole entries; single-field deletes on explicit ask can stay auto
+- [ ] **Send WhatsApp message** (agent-tools, now: auto → target: ask-card)
+  - Fires with zero preview while sendEmail gets a confirm — inconsistent for the same impersonation risk; show a card with the exact outgoing text and Send/Edit buttons whenever Junior composed or paraphrased the message (verbatim-dictated text may stay auto)
+- [ ] **Disk space** (agent-tools, now: auto → target: fine-as-is)
+  - Redundant with getSystemStats (its own description says do-not-use); consider removing from the registry to save selector tokens
+- [ ] **Run shell command** (agent-tools, now: auto → target: ask-card)
+  - Prompt-only guardrail (description says never rm -rf/sudo but nothing enforces it); classify commands read-only vs mutating and gate kills/deletes/writes behind a plain-language card ('Sir, I'm going to kill process 1234 (node) — proceed?'); read-only commands stay auto
+- [ ] **Send iMessage** (agent-tools, now: auto → target: ask-card)
+  - Same as WhatsApp: no preview before an impersonating, unrecallable send; card with outgoing text + Send/Edit when Junior composed the wording
+- [ ] **Delete iMessage chat** (agent-tools, now: auto → target: ask-card)
+  - Destructive and irreversible with no confirm; card first: 'Sir, I'm about to delete your whole conversation with Karam — this can't be undone. Proceed?'
+- [ ] **Set Junior mode** (agent-tools, now: auto → target: fine-as-is)
+  - Minor: registry enum offers active/silent/private but executor also accepts 'passive' — align the two lists (executeTool.js line 644 vs index.js line 1121)
+- [ ] **Send WhatsApp image (executor-only)** (agent-tools, now: auto → target: ask-card)
+  - Same no-preview gap as WhatsApp text: show the image thumbnail and recipient on a card with Send/Cancel before an unrecallable send
+- [ ] **Send active file to person** (intercepts, now: auto → target: ask-card)
+  - Fires the send with zero confirmation while text drafts are staged for approval — inconsistent; show a one-tap card (recipient + filename + Send/Cancel) since wrong-contact fuzzy match is irreversible
+- [ ] **Grant Chrome cookies** (intercepts, now: auto → target: fine-as-is)
+  - macOS requires the human click; instructions are plain language
+- [ ] **Mail observer (subscriptions/income signals)** (observers-senses, now: auto → target: ask-card)
+  - It KNOWS which services bill him but never proposes action — the butler move is a Decisions-Center card: 'Netflix billed you but you haven't watched in 2 months — cancel it?' (money-watchdog feature is approved on the roadmap, this is its data source)
+- [ ] **Price watch on wants** (observers-senses, now: auto → target: ask-card)
+  - On a real drop it only informs. The butler move: 'The monitor you wanted dropped to ~₹X (−12%) — shall I order it?' [Order via shop loop] [Keep watching] [Stop watching] — the approval-gated shop loop already exists to execute it
+- [ ] **New job-match alert** (observers-senses, now: auto → target: ask-card)
+  - It announces the match and stops. Butler target: '[Company] posted a role scoring 4/5 for you — want me to open it / draft the application?' with buttons wired to the web agent
+- [ ] **Nightly reliability self-check** (crons-proactive, now: auto → target: auto)
+  - Alert quotes raw internal gate names ('X failing'); translate failures to plain language and optionally add a 'Try a fix now' button on the card
+- [ ] **Job auto-apply** (crons-proactive, now: auto → target: auto)
+  - Auto-send tier conforms (owner-approved), but review-tier jobs sit silently in the app; surface them as a Decisions card with per-job Approve/Skip buttons instead of requiring him to open the tracker
+- [ ] **Legacy event proactive engine** (crons-proactive, now: auto → target: auto)
+  - Runs PARALLEL to the one-brain reasoner with its own gates — risks double-speak and inconsistent value-bar behavior; per the proactive-engine plan it should stop delivering directly and instead enqueueCandidate() into proactiveQueue so the reasoner makes the single judgment
+- [ ] **Rule-based recommendation checks** (crons-proactive, now: auto → target: auto)
+  - Overlaps the reasoner's pinned wellbeing themes with only deliver()'s dedup between them; consolidate into the candidate queue so one brain owns wellbeing cadence
+- [ ] **Hourly open-loop check** (crons-proactive, now: auto → target: auto)
+  - Duplicates the reasoner's open-loops + owed-replies lanes (which have per-signal anti-fixation); consolidate into the reasoner to avoid double nudges on the same loop
+- [ ] **Meeting notes** (features-family-media, now: auto → target: ask-card)
+  - Only runs when the transcript is explicitly POSTed (/api server ~line 1268); a butler would notice a finished long recording/call and offer 'Sir, shall I write up the notes?' as a card
+- [ ] **Shell command execution** (features-family-media, now: auto → target: ask-card)
+  - Runs whatever the agent decides with no user gate; destructive/irreversible commands (rm, kill, config writes) should surface a plain-language confirm card while read-only commands stay auto
+- [ ] **Card capture from photo** (features-family-media, now: auto → target: ask-card)
+  - Saving a payment credential is exactly the butler ASK case: read back last-4 + expiry on a card ('Sir, saving your Visa ending 4242, exp 09/28 — correct?') before the Keychain write, instead of trusting Luhn alone
+- [ ] **Family care nudges** (features-family-media, now: auto → target: ask-card)
+  - Nudge language is plain and offers actions ('Want me to set a reminder to wish?') but arrives as a plain notification; the embedded offers should be Decisions-Center cards with Yes/Remind-me/No buttons so a tap actually creates the reminder
+- [ ] **Real-Chrome session attach** (web-hands, now: auto → target: auto)
+  - The relaunch quits your live Chrome without a word (tabs restore, but mid-page work can be lost); say a one-line 'restarting your Chrome for a second, sir' before doing it — a notice, not an ask
+- [ ] **Delivery chokepoint + Decisions Center** (crons-proactive, now: asks-with-buttons → target: fine-as-is)
+  - Mechanism conforms — the cross-cutting fix is adoption: only memory-hygiene and self-heal pass blocks today; every 'want me to…?' sender above should use them
+- [ ] **General web agent (any site)** (web-hands, now: asks-with-buttons → target: ask-card)
+  - Order/pay gates already go through the approval card, but prompts still say 'Reply approve or deny' — drop the command-speak wording, the card has buttons
+- [ ] **Screen computer-use agent** (web-hands, now: asks-with-buttons → target: ask-card)
+  - Order-gate prompt leaks internal jargon — 'Place the order / pay for "goal"? (button: "...")' — reword to plain butler language with the amount and merchant, no button-label debug text
+- [ ] **IG DM butler / autopilot** (web-hands, now: asks-with-buttons → target: ask-card)
+  - Guard asks use bare kind 'action' — attach the conversation context (who, what they asked, the drafted reply) to the card so you can judge without opening Instagram; still needs live-IG validation
+- [ ] **Nightly memory hygiene (sanitize + semantic dedup)** (health-connectors-api, now: asks-with-buttons → target: ask-card)
+  - Only the FIRST borderline pair per night gets a card (r.possible[0] in scheduler.js); remaining flagged pairs sit unsurfaced in the hygiene log — queue them as successive Decisions cards
+- [ ] **Live task card** (health-connectors-api, now: asks-with-buttons → target: ask-card)
+  - General agent tasks still populate steps thinly — only shop/web flows emit rich steps; wire agentLoop step events for all long tasks
+
+## Agent tools (what Junior can DO on command) — 93
+
+- 🔧 **Delete iMessage chat** — Delete an entire iMessage conversation with a contact _( user-command · auto )_
+- 🔧 **Delete memory** — Forget a stored fact or an entire memory entry _( user-command · auto )_
+- 🔧 **Disk space** — Report free disk space (deprecated duplicate of system stats) _( user-command · auto )_
+- 🔧 **Dismiss reminders** — Mark one, all, or overdue reminders as done _( user-command · auto )_
+- 🔧 **Find file (Spotlight)** — Search files by name/metadata and offer matches to pick from _( user-command · asks-command-speak )_
+- 🔧 **Job outreach draft** — Research a job/company and draft a personalized outreach email for approval _( user-command · asks-command-speak )_
+- 🔧 **Run shell command** — Execute an arbitrary shell command on the Mac and return output _( user-command · auto )_
+- 🔧 **Send WhatsApp image (executor-only)** — Send an image (e.g. screenshot) to a WhatsApp contact with self-send resolution; dispatch-only, not in the LLM registry _( user-command · auto )_
+- 🔧 **Send WhatsApp message** — Look up a contact and send a WhatsApp message, auto-pressing Send _( user-command · auto )_
+- 🔧 **Send email** — Compose an email and hold it pending confirmation before sending _( user-command · asks-command-speak )_
+- 🔧 **Send iMessage** — Send an iMessage and open a follow-up session with that contact _( user-command · auto )_
+- 🔧 **Set Junior mode** — Switch active/silent/private observation mode _( user-command · auto )_
+- 🔧 **Write file** — Write or save text content to a path on disk _( user-command · auto )_
+- ✅ **Add memory** — Save a new personal fact to Junior's memory _( automatic · auto )_
+- ✅ **Add to playlist** — Add the playing song to a named Apple Music playlist _( user-command · auto )_
+- ✅ **Add to queue** — Add the playing song to the Up Next queue _( user-command · auto )_
+- ✅ **Apple Music catalog search** — Fallback catalog search when playMusic fails _( user-command · auto )_
+- ✅ **Battery status** — Report battery percentage and charging state _( user-command · auto )_
+- ✅ **Call contact** — Place a real phone call via FaceTime iPhone relay, resolving relations like 'mum' _( user-command · auto )_
+- ✅ **Capture target (executor-only)** — Screenshot a specific window/region; dispatch-only, not in the LLM registry _( user-command · auto )_
+- ✅ **Connect Bluetooth device** — Connect a paired device by name, stealing it from other hosts if needed _( user-command · auto )_
+- ✅ **Create calendar event** — Add an event to the Calendar app _( user-command · auto )_
+- ✅ **Create reminder** — Create a reminder/alarm in Apple Reminders at a set time _( user-command · auto )_
+- ✅ **Current Wi-Fi** — Report the name of the connected Wi-Fi network _( user-command · auto )_
+- ✅ **Current track** — Report the currently playing Apple Music track _( user-command · auto )_
+- ✅ **Dark mode** — Toggle macOS dark/light appearance _( user-command · auto )_
+- ✅ **Date and time** — Report current date and time in IST _( user-command · auto )_
+- ✅ **Disconnect Bluetooth device** — Disconnect a Bluetooth device by name _( user-command · auto )_
+- ✅ **Do Not Disturb** — Toggle DND/Focus mode _( user-command · auto )_
+- ✅ **Download song (executor-only)** — Save a song for offline listening; reached via playMusic action=download or direct dispatch _( user-command · auto )_
+- ✅ **Fetch email content** — Read one email's full body plus attachment text (PDF/DOCX) _( user-command · auto )_
+- ✅ **File metadata** — Get Spotlight metadata: author, pages, GPS, dimensions, duration _( user-command · auto )_
+- ✅ **Find jobs** — Search live job listings across LinkedIn/Naukri/Instahyre/Remotive _( user-command · auto )_
+- ✅ **Going-out check** — Run the leaving-home checklist: weather, reminders, battery _( user-command · auto )_
+- ✅ **Habit trends** — Longitudinal focus/HRV/steps/sleep trend analysis with recommendations _( user-command · auto )_
+- ✅ **Knowledge-base search** — Search the user's own ingested documents and notes _( user-command · auto )_
+- ✅ **Latest emails** — Fetch N most recent emails, optionally filtered by sender _( user-command · auto )_
+- ✅ **Like track (registry)** — Save a song to Junior's internal preference registry _( user-command · auto )_
+- ✅ **List audio outputs** — List available audio output devices _( user-command · auto )_
+- ✅ **List reminders** — List active not-yet-completed Apple Reminders _( user-command · auto )_
+- ✅ **Load memory context** — Load stored personal facts before answering personal questions _( automatic · auto )_
+- ✅ **Lock screen** — Lock the Mac screen _( user-command · auto )_
+- ✅ **Love current track** — Heart or un-heart the playing track in Apple Music itself _( user-command · auto )_
+- ✅ **Mac activity summary** — Summarize apps, URLs, and files used over the last N hours _( user-command · auto )_
+- ✅ **Meeting notes** — Turn a call transcript into structured notes with decisions and action items _( user-command · auto )_
+- ✅ **More like this** — Play songs similar to the current Apple Music track _( user-command · auto )_
+- ✅ **Music route (executor-only)** — Route a play request to the right device/engine via musicRouter; reachable in dispatch but not in the LLM registry _( automatic · auto )_
+- ✅ **Music transport** — Pause, resume, next, previous, stop Apple Music playback _( user-command · auto )_
+- ✅ **Open URL** — Open a URL, optionally in a chosen browser _( user-command · auto )_
+- ✅ **Open app** — Open or switch to a macOS application by name or alias _( user-command · auto )_
+- ✅ **Phone command queue (executor-only)** — Queue a music/transport command to a phone with a natural spoken ack; fast-path dispatched, not in the LLM registry _( automatic · auto )_
+- ✅ **Play YouTube video** — Open and play the top matching video on youtube.com _( user-command · auto )_
+- ✅ **Play music** — Play a named song, artist, or album on Apple Music _( user-command · auto )_
+- ✅ **Play on Spotify** — Play or resume a song/artist on Spotify _( user-command · auto )_
+- ✅ **Process info** — Check if a process is running and its CPU/RAM, or list top processes _( user-command · auto )_
+- ✅ **Push notification to iPhone** — Send a native APNs push to Manvir's phone even when the app is closed _( proactive · auto )_
+- ✅ **Rate current track** — Give the playing track a 0-5 star rating _( user-command · auto )_
+- ✅ **Read calendar** — List calendar events for a date or range _( user-command · auto )_
+- ✅ **Read clipboard** — Report current clipboard contents _( user-command · auto )_
+- ✅ **Read file** — Read PDF, DOCX, XLSX, or text files from disk _( user-command · auto )_
+- ✅ **Read iMessages** — Read message history with a specific contact _( user-command · auto )_
+- ✅ **Recall conversation memory** — Search past conversation summaries and relationship memory _( user-command · auto )_
+- ✅ **Record screen (executor-only)** — Record the screen to a video file; dispatch-only, not in the LLM registry _( user-command · auto )_
+- ✅ **Repeat mode** — Set Apple Music repeat: off, one, all _( user-command · auto )_
+- ✅ **Running apps** — List open GUI applications _( user-command · auto )_
+- ✅ **Scan Bluetooth devices** — List paired and nearby Bluetooth devices with connection state _( user-command · auto )_
+- ✅ **Scan Wi-Fi networks** — List nearby and saved Wi-Fi networks _( user-command · auto )_
+- ✅ **Screen brightness** — Set display brightness 0-100 (needs brew brightness binary) _( user-command · auto )_
+- ✅ **Search and play on YT Music** — Search and start playback on YouTube Music _( user-command · auto )_
+- ✅ **Search emails** — Search Gmail inbox by sender, subject, keyword, date _( user-command · auto )_
+- ✅ **Search files (find)** — Deep file search by directory, extension, date, size _( user-command · auto )_
+- ✅ **Set clipboard** — Copy given text to the clipboard _( user-command · auto )_
+- ✅ **Share playlist cross-platform** — Copy a playlist between Apple Music and Spotify _( user-command · auto )_
+- ✅ **Shuffle mode** — Turn Apple Music shuffle on or off _( user-command · auto )_
+- ✅ **Smart mood playlist** — Build and play a playlist from the mood-tagged personal library _( user-command · auto )_
+- ✅ **Suggest downloads (executor-only)** — Recommend songs worth saving offline _( user-command · auto )_
+- ✅ **Summarize today's emails** — Numbered summary of unread emails for a date _( user-command · auto )_
+- ✅ **Switch Wi-Fi network** — Connect to a network by SSID, with password for new networks _( user-command · auto )_
+- ✅ **Switch audio output** — Route sound to JBL, AirPods, or Mac speakers _( user-command · auto )_
+- ✅ **System health check** — Run the supervisor: process, data-flow, and tool-error report _( user-command · auto )_
+- ✅ **System stats** — Report disk, RAM, and CPU usage together _( user-command · auto )_
+- ✅ **System volume** — Set Mac volume 0-100 _( user-command · auto )_
+- ✅ **Take screenshot** — Capture the screen to disk and return the path _( user-command · auto )_
+- ✅ **Toggle Bluetooth** — Turn Bluetooth on or off via blueutil _( user-command · auto )_
+- ✅ **Toggle Wi-Fi** — Turn Wi-Fi on or off _( user-command · auto )_
+- ✅ **Tradebot data** — Fetch live paper-trading portfolio, P&L, trades, backtests from local engine _( user-command · auto )_
+- ✅ **Update job profile** — Update applicant name/phone/skills used in outreach emails _( user-command · auto )_
+- ✅ **Update memory** — Change an existing stored fact when the user corrects it _( user-command · auto )_
+- ✅ **VS Code setting** — Write a key/value into VS Code settings.json _( user-command · auto )_
+- ✅ **Web search** — Search the live web and return titles, snippets, URLs _( user-command · auto )_
+- ✅ **YouTube Music current track** — Report the playing YT Music track _( user-command · auto )_
+- ✅ **YouTube Music transport** — Play, pause, next, previous, like on YouTube Music _( user-command · auto )_
+- ✅ **iMessage chat list** — List recent iMessage conversations with previews _( user-command · auto )_
+
+## Instant commands (deterministic, no LLM) — 119
+
+- 🔧 **Approvals list** — 'what's pending' lists everything waiting for OK, resolution by 'approve 1 / approve all' _( user-command · asks-command-speak )_
+- 🔧 **Chrome profile picker** — list/choose which Chrome profile Junior drives _( user-command · asks-command-speak )_
+- 🔧 **Device-status disambiguation** — bare 'status' asks which device via quoted example commands _( user-command · asks-command-speak )_
+- 🔧 **Grant Chrome cookies** — one-time 'Always Allow' Keychain grant so logged-in Chrome sessions are reusable _( user-command · auto )_
+- 🔧 **Kill-process recommendation** — 'what can I kill' filters system/active apps and recommends the biggest stale process _( user-command · asks-command-speak )_
+- 🔧 **Message-draft gate** — 'text X that Y' drafts via runMessageTask and stages for approval, never auto-sends _( user-command · asks-command-speak )_
+- 🔧 **Order-payment approval (actionLayer)** — a parked order at the pay step commits on 'approve/place order', cancels on 'no' _( event · asks-command-speak )_
+- 🔧 **Paywall subscription/plan/payment flow** — plan wall: fetch plans, set up chosen plan, then a hard 'approve <cvv>' gate before any charge _( event · asks-command-speak )_
+- 🔧 **Phone Wi-Fi honest refusal** — explains iOS forbids changing the iPhone's Wi-Fi, offers Mac switch instead _( user-command · manual-only )_
+- 🔧 **Send active file to person** — 'send it to X [on whatsapp/imessage]' sends the last file to a contact immediately _( user-command · auto )_
+- 🔧 **Staged-message approval** — a drafted outbound message waits for yes/edit/cancel in chat; new commands escape the loop _( event · asks-command-speak )_
+- 🔧 **Thread list** — lists parked conversations; reply instructs 'Say back to the <name> conversation' _( user-command · asks-command-speak )_
+- 🔧 **Thread resume + disambiguation** — 'back to the X conversation' restores a parked thread; multiple matches ask 'say the number' _( user-command · asks-command-speak )_
+- 🔧 **Web-login credential ask** — a parked web task asks for the login as 'user: yourID pass: yourpass' in chat _( event · asks-command-speak )_
+- ✅ **Ambient recall** — 'what was said about X' searches room-conversation memory; honest when the switch is off _( user-command · auto )_
+- ✅ **Artist-anchored song picker** — garbled song within a known artist: one clear winner plays; several plausible ask via artwork cards with Play buttons _( user-command · asks-with-buttons )_
+- ✅ **Aspect research gate** — info asks get decomposed multi-angle web research with verified labels + a 'Go deep' button _( user-command · auto )_
+- ✅ **Async fact extraction + closure matcher** — memorisable facts save fire-and-forget; 'done/ho gaya' closes open commitments _( automatic · auto )_
+- ✅ **Autonomous screen task** — 'on screen do X' routes to the fastest engine (visible screen vs headless backend) and reports back _( user-command · auto )_
+- ✅ **Battery query** — per-device battery rows from the same data the card shows _( user-command · auto )_
+- ✅ **Cards/UI toggle** — 'cards on/off' switches replies between styled UI and plain text _( user-command · auto )_
+- ✅ **Chrome/CSV password import** — bulk-decrypts Chrome logins or a Passwords.csv into Junior's Keychain, deletes the plaintext CSV _( user-command · auto )_
+- ✅ **Claude-repair setup** — finds the Claude CLI and registers it as the self-heal repair agent (incl. 'claude is at <path>') _( user-command · auto )_
+- ✅ **Clear history** — 'clear conversation' empties working history _( user-command · auto )_
+- ✅ **Click/label screen control** — 'click X' finds and clicks the real control by label _( user-command · auto )_
+- ✅ **Commitment dismiss** — 'stop reminding me / that's not a task' permanently drops a mis-detected commitment _( user-command · auto )_
+- ✅ **Connect connector + token capture** — 'connect github' installs a connector; token asked via a Decisions-Center INPUT card and the next paste completes it _( user-command · asks-with-buttons )_
+- ✅ **Context router** — classifies recommend/going-out style asks and injects only the needed data slices for one grounded model pass _( automatic · auto )_
+- ✅ **Control switchboard** — 'turn off political news' style plain-language flips of any feature switch _( user-command · auto )_
+- ✅ **Conversational shop loop** — a live shopping session owns the next message (answers advance, sub-queries answered, unrelated pass through); pay is approval-gated _( event · auto )_
+- ✅ **Correction prefix** — 'no actually X' clears pending state and re-routes the corrected command _( user-command · auto )_
+- ✅ **DM converse / autopilot** — holds DM chats with guarded autonomy; commitments pause to ask Manvir; failures are delivered, never silent _( user-command · auto )_
+- ✅ **DM recall** — 'what do I have on X' recalls decaying chat memory for a person _( user-command · auto )_
+- ✅ **Day/week summary** — 'what did I do today / how was my week' told as a story from the observed day ledger _( user-command · auto )_
+- ✅ **Deep research** — deep-dive requests run async across web/reddit/forums with verified-vs-not labels, delivered when ready _( user-command · auto )_
+- ✅ **Direct dispatch + undo** — known single-tool commands skip the LLM; 'undo' reverses the last tracked dispatch _( user-command · auto )_
+- ✅ **External compare** — 'compare A vs B' web-searches both sides and synthesizes a table + verdict _( user-command · auto )_
+- ✅ **Find-and-send-here** — 'find my X and send it here' searches, name-matches, and drops the file card in chat _( user-command · auto )_
+- ✅ **Fix-it gate** — 'fix it' after a reported system problem actually runs self-heal and confirms _( user-command · auto )_
+- ✅ **Folder listing card** — 'what's in my Downloads' returns a tappable files card, remembers paths as active files _( user-command · auto )_
+- ✅ **Google/email re-auth** — 'fix my email' opens the real Google consent page and rewrites token.json _( user-command · auto )_
+- ✅ **Hard cancel** — 'cancel/never mind' wipes all pending drafts, lists, and sessions _( user-command · auto )_
+- ✅ **Headline summarize** — summarizes cached (or freshly fetched) news rows locally in 3 bullets _( user-command · auto )_
+- ✅ **Health snapshot** — vitals/steps/HRV/trend answered from current_state + health_history _( user-command · auto )_
+- ✅ **Honesty guard** — a hollow 'I'll get to it' reply is replaced by actually doing the work now or an honest miss _( automatic · auto )_
+- ✅ **Implicit thread resume** — topical word-match silently restores the right parked thread's context before answering _( automatic · auto )_
+- ✅ **In-page actions** — scroll/mute/like/save/follow/comment/DM on the current front-Chrome page; explicit command is the authorization _( user-command · auto )_
+- ✅ **Job-search gate** — live listings with application links as cards, one-tap 'Draft outreach' button per job _( user-command · auto )_
+- ✅ **Learned web task replay** — lessons consulted first; matched command replays the recorded route parameterized _( user-command · auto )_
+- ✅ **LeetCode rail** — 'solve X on leetcode' runs open-read-solve-run-submit in the background, verdict delivered _( user-command · auto )_
+- ✅ **Mac app open** — 'open xcode' does a real open -a instantly for known apps _( user-command · auto )_
+- ✅ **Mask toggle** — switch between chatting as Manvir's voice vs openly as Junior _( user-command · auto )_
+- ✅ **Media device routing + fuzzy rescue** — routes music to the right device (origin phone / named device) and rescues STT-garbled song titles _( user-command · auto )_
+- ✅ **Media download (WhatsApp/Instagram)** — pulls photos/videos from a named chat into Downloads; asks whose chat if unnamed _( user-command · auto )_
+- ✅ **Memory hygiene** — 'clean your memory' runs dedupe/merge/sanitize now (nightly does it automatically) _( user-command · auto )_
+- ✅ **Memory merge pair** — '[Merge them]' button folds two duplicate memory keys, history preserved _( user-command · asks-with-buttons )_
+- ✅ **Morning brief shortcut** — 'gm / brief' delivers the morning brief on demand _( user-command · auto )_
+- ✅ **News fetch + fact-check** — deterministic Google News RSS for bare/topic/fact-check phrasings _( user-command · auto )_
+- ✅ **OTP relay ask** — when auto-read fails, asks for just the digits and resumes the task _( event · asks-command-speak )_
+- ✅ **Observer mode controls** — 'junior pause/private/resume/mute/mode status' flips the watching mode, with timed auto-resume _( user-command · auto )_
+- ✅ **Open path** — 'open /path/file.ext' opens it on the Mac deterministically _( user-command · auto )_
+- ✅ **Open-loop binder** — binds 'yes'/'what happened with that' to the right prior offer/result, LLM referent-pick on ambiguity _( automatic · auto )_
+- ✅ **Open-site gate** — 'open <site>' resolves the real URL (z5→zee5) and opens instantly _( user-command · auto )_
+- ✅ **Owner number save** — 'my number is +91…' persists to secrets.ownerPhone where the self-send gate reads it _( user-command · auto )_
+- ✅ **Pending email-list pick** — a bare number opens and summarizes that email from a just-shown list _( event · auto )_
+- ✅ **Pending file-list pick** — a number/'latest' picks from a just-shown file list and queues it as an attachment (10min TTL) _( event · auto )_
+- ✅ **Phone pairing QR** — generates the app-pairing QR, opens on Mac + card in chat _( user-command · auto )_
+- ✅ **Planner claim + multi-step planner** — genuine multi-step/file/compute tasks are claimed by the step planner before keyword gates can hijack them _( automatic · auto )_
+- ✅ **Price-watch stop** — 'stop watching X' drops a standing price watch; ambiguous asks list what's watched _( user-command · auto )_
+- ✅ **Price-watch wishlist** — 'i want to buy X' adds a daily price watch; list/remove supported _( user-command · auto )_
+- ✅ **Privacy reading controls** — natural-language block/unblock of which apps Junior reads, plus status _( user-command · auto )_
+- ✅ **Proactive-engagement learning** — a reply within 15min of a nudge counts as acted_on so the reasoner self-tunes _( automatic · auto )_
+- ✅ **Prompt-injection taint firewall** — once untrusted content is read mid-turn, dangerous tools are refused for the rest of the turn _( automatic · auto )_
+- ✅ **Pronoun setting** — saves how Junior refers to Manvir (he/she/they), never guessed _( user-command · auto )_
+- ✅ **Purchase-clarify binding** — answers to Junior's shopping questions bind back to the research; new commands escape _( event · auto )_
+- ✅ **Quiet/voice mode** — toggles audio replies on/off _( user-command · auto )_
+- ✅ **Real-Chrome buy gate** — 'buy X on amazon' drives the real logged-in Chrome to the final Place Order, hard-stops before money for 'approve' _( user-command · asks-with-buttons )_
+- ✅ **Recent/missed calls** — 'who called me' reads the call log _( user-command · auto )_
+- ✅ **Reconnect connectors** — fix-card button re-probes and reconnects all MCP connectors _( user-command · auto )_
+- ✅ **Repo fetch rail** — 'clone X and set it up' does GitHub search, shallow clone, safe install, never runs repo code _( user-command · auto )_
+- ✅ **Research-then-action gate** — lookup + follow-up action: safe actions run, outward ones stage for approval _( user-command · auto )_
+- ✅ **Ride booking** — 'book me an uber to X' drives the real booking; asks destination plainly if missing, pauses for fare approval _( user-command · auto )_
+- ✅ **Routine generation** — 'make me a schedule' designs a personalised recurring routine from real habits and schedules it _( user-command · auto )_
+- ✅ **Save card** — stores card number+expiry encrypted in Keychain; CVV never stored, asked fresh per payment _( user-command · auto )_
+- ✅ **Save chat artifact** — 'save that screenshot/recording' persists the last chat artifact _( user-command · auto )_
+- ✅ **Save contact** — saves a name+number, the last caller, or a number pulled from a WhatsApp chat _( user-command · auto )_
+- ✅ **Schedule task engine** — multi-item plans decompose into verified reminders _( user-command · auto )_
+- ✅ **Screen read** — 'what's on my screen' answers via vision over the real screen _( user-command · auto )_
+- ✅ **Screen recall** — 'what was that error I saw' searches screen memory with timestamps _( user-command · auto )_
+- ✅ **Send file into chat** — delivers a Mac file into the chat as a viewable/downloadable card _( user-command · auto )_
+- ✅ **Session auto-release** — a messaging session releases on exit words or when a clearly-new command arrives, so it never swallows tasks _( automatic · auto )_
+- ✅ **Shop start gate** — 'buy me the best X' launches the durable conversational shop in the background _( user-command · auto )_
+- ✅ **Sleep answer/compare** — answers sleep questions incl. week-vs-week comparisons from health_history _( user-command · auto )_
+- ✅ **Smart transport** — pause/play/skip/seek/volume follows the sound across phones + Mac music + Mac video _( user-command · auto )_
+- ✅ **Storage query** — per-device free-space rows _( user-command · auto )_
+- ✅ **Streaming play gate** — 'play X on zee5/netflix…' (known or unknown site) resolves the real URL and drives search-open-play, parking for login if needed _( user-command · auto )_
+- ✅ **System status** — multi-device battery/storage/wifi/uptime summary _( user-command · auto )_
+- ✅ **Task-brain enqueue** — 'do X later / queue X' parks a goal for a free slot and reports back _( user-command · auto )_
+- ✅ **Task-brain plate query** — 'what's on your plate' lists active/queued/parked background tasks _( user-command · auto )_
+- ✅ **Task-ledger query** — 'what have you done for me' answered from the append-only ledger in code _( user-command · auto )_
+- ✅ **Taught-route replay** — a command matching a taught route replays it parameterized, re-grounding each button _( user-command · auto )_
+- ✅ **Teach mode** — 'watch me do X' records a replayable browser route; done/cancel phrases end the lesson _( user-command · auto )_
+- ✅ **Thread park / new / recap / undo** — park the live topic, start fresh, recap where we were, undo a mis-resume _( user-command · auto )_
+- ✅ **Trading route** — finance messages lane-split: qualitative to Claude CLI, everything else stays local-deterministic _( automatic · auto )_
+- ✅ **Trust levels + status share** — set per-person status trust (inner/allowed/none), set/clear own status _( user-command · auto )_
+- ✅ **Universal site login/info** — 'log into <site>' / 'how many X on <site>' routes any domain through webPilot with creds/OTP machinery _( user-command · auto )_
+- ✅ **Video-only player ops** — mute/speed/fullscreen on the controllable web video; one-time Chrome AppleScript toggle explained plainly _( user-command · auto )_
+- ✅ **Voice going-out check** — spoken 'am I good to go out' returns an instant weather+health+schedule+battery bundle _( user-command · auto )_
+- ✅ **Voice inbox brief** — 'read my DMs' speaks an Instagram inbox summary _( user-command · auto )_
+- ✅ **Volume up/down** — reads current level, adjusts by 10, clamps _( user-command · auto )_
+- ✅ **Weather gate** — any weather ask hits live open-meteo via webSearch, 10s-capped, real numbers _( user-command · auto )_
+- ✅ **Web pilot generic task** — 'get my X from <site>' drives a real browser to the goal async and learns the route _( user-command · auto )_
+- ✅ **Web playbooks list** — 'my playbooks' lists learned web routes with run counts _( user-command · auto )_
+- ✅ **Web-task approval resume** — chat/voice reply resolves the same pending ask/commit item the app shows as APNs buttons + in-app block; 'approve N/all' clears queues _( event · asks-with-buttons )_
+- ✅ **Weekly reflection** — builds the week narrative from tracked stats inline _( user-command · auto )_
+- ✅ **WhatsApp pairing code** — fetches a link-with-phone-number code from the WA bridge with plain instructions _( user-command · auto )_
+- ✅ **WhatsApp re-link QR** — serves the current WA QR image into chat _( user-command · auto )_
+- ✅ **Workout answer** — recent watch workout sessions answered deterministically _( user-command · auto )_
+- ✅ **YouTube video gate** — 'play X on youtube' opens the real video in the browser, never YT Music _( user-command · auto )_
+
+## Senses (what Junior watches automatically) — 53
+
+- 🔧 **Ambient room-conversation memory** — Opt-in pendant pattern: non-command speech reaching the Mac is kept searchable 30 days _( automatic · manual-only )_
+- 🔧 **Chat draft assist** — Meant to watch a message he's mid-typing and suggest/improve the draft _( event · silent-broken )_
+- 🔧 **Coding-start focus-music offer** — When a coding session starts after a >45min break with no music playing, offers the focus mix _( event · asks-command-speak )_
+- 🔧 **Mail observer (subscriptions/income signals)** — Scans inbox metadata (senders/subjects only) for subscriptions, orders, income/employment signals and writes durable facts _( cron · auto )_
+- 🔧 **Mode manager auto-quiet on calendar events** — Should flip Junior to passive during live calendar events and resume after _( automatic · silent-broken )_
+- 🔧 **New job-match alert** — Surfaces high-scoring newly discovered job matches once each _( proactive · auto )_
+- 🔧 **Price watch on wants** — Tracks things he said he wants to buy, daily web price sweep, speaks on a >=10% drop and gently resurfaces stale wants _( cron · auto )_
+- 🔧 **Screen copilot: error-on-screen offer** — Sees a real error in code/terminal captures and offers help via the proactive queue (one per app per 2h) _( event · asks-command-speak )_
+- ✅ **AX screen reader (ax_helper)** — Swift binary extracts on-screen text and deep context (chat messages, code errors, Netflix show names) into screen_context.json and focus_events.jsonl _( automatic · auto )_
+- ✅ **Activity synthesizer (screen brain)** — LLM-understands each screen capture (chat/code/terminal/browser), saves chat summaries + auto-extracts person facts, runs nightly profile synthesis; all speech goes through the one proactive brain _( event · auto )_
+- ✅ **Ambient proactive pulse + idle/open-loop checks** — Every 35 min (waking hours) plus long-idle, hourly open-loop and 15-min recommendation checks feed the one-brain reasoner which decides if anything is worth saying _( proactive · auto )_
+- ✅ **Apple Music play tracker** — Logs every play/skip/completion with time-of-day and activity into song_registry, auto mood-tags new songs via Spotify/LLM _( automatic · auto )_
+- ✅ **Battery watcher (Mac/iPhone/Watch/AirPods)** — 15-min check of all device batteries cross-referenced with calendar; one plain-language alert per discharge cycle _( cron · auto )_
+- ✅ **Call log capture** — Reads the Continuity CallHistory DB (address-book ground truth for names) into call_log.jsonl; powers missed-call and who-called signals _( automatic · auto )_
+- ✅ **Chat relationship observer** — After >20s in WhatsApp/iMessage, reads only that session's messages from local DBs and distills person facts/relation/style into people.json _( event · auto )_
+- ✅ **Contact recency ledger** — Every inbound/outbound message across channels updates who-pinged-you-when (feeds peopleActiveToday in world_state) _( event · auto )_
+- ✅ **Contact tracker (people.json)** — Updates lastContactAt on a person whenever Junior sees a conversation on any platform _( event · auto )_
+- ✅ **Day ledger (understand layer)** — Turns raw logs into a per-day timeline, category totals, music-while-working and a human day story (rebuilt every 30 min, finalized 03:10) _( cron · auto )_
+- ✅ **Device presence reports** — Each phone self-reports lock/foreground/on-call so busy detection is authoritative, not guessed from SSE _( event · auto )_
+- ✅ **Git commit watcher** — Watches COMMIT_EDITMSG in repos, logs commits as completed things and triggers a proactive check _( event · auto )_
+- ✅ **Instagram DM capture** — Persists every IG thread Junior reads into a deduped ledger so IG counts in who-do-I-talk-to _( event · auto )_
+- ✅ **Junior Queue auto-extend** — When the Junior Queue playlist runs low it silently adds ~15 mood-matched personalized songs _( automatic · auto )_
+- ✅ **Leaving-home checks (battery/pending/weather)** — On a location change away from home: low-battery warning, commitments+missed-calls carry-out line, umbrella/water/UV heads-up _( event · auto )_
+- ✅ **Mac activity tracker** — Watches active app/window/browser URL every 2s, logs app sessions, focus/distraction events and page visits _( automatic · auto )_
+- ✅ **Mac mic wake listener** — Python always-on listener transcribes wake-word commands into voice_command.json for the voice loop _( user-command · auto )_
+- ✅ **Memory synthesizer (nightly)** — 2am job merges all memory sources into one clean junior_memory.json (identity, patterns, people, goals, open items) _( cron · auto )_
+- ✅ **Mobile events + place learning** — Normalizes phone GPS/battery pings, learns known places and location routine from them _( event · auto )_
+- ✅ **Momentum-fund alert** — Reads the paper-fund edge-vs-Nifty and nudges once on a new/improved crossing of his threshold _( cron · auto )_
+- ✅ **Morning brief trigger** — Old fixed-window brief is disabled here; the wake-detector-based morningBrief owns the morning message (this stub only prevents double-fires) _( cron · auto )_
+- ✅ **New important-email alert** — Every 10 min checks fresh unread mail and lets the proactive brain mention sender+subject if worth it _( proactive · auto )_
+- ✅ **Notification miner (money/delivery/plans)** — Regex-mines each captured notification: money in/out to money_log, delivery updates and plan-shaped messages to the proactive queue/commitments _( event · auto )_
+- ✅ **Person enricher (deep profiles)** — Distills all of a person's conversation summaries into facts/memories/interests/openLoops so 'gift for Karam' actually knows Karam _( cron · auto )_
+- ✅ **Phone notification capture** — Mirrors iPhone notifications from the macOS usernoted DB into notifications.jsonl; OTP/verification notifications dropped wholesale _( automatic · auto )_
+- ✅ **Playback dedup ledger** — Internal crash-safe set of ingested music event IDs so offline re-flush never double-counts plays _( automatic · auto )_
+- ✅ **Pre-event weather nudge + heat hydration** — Calendar event in 30-90 min plus bad weather triggers one nudge per event; feels-like >=39C triggers bounded have-water nudges _( cron · auto )_
+- ✅ **Presence + device routing** — Knows which device he's actually on (Mac idle, phone lock/foreground/CallKit) and routes Junior's voice there; never speaks into a call _( automatic · auto )_
+- ✅ **Private-mode voice toggle** — 'private mode'/'me time' instantly stops all activity+music logging; 'normal mode' resumes _( user-command · auto )_
+- ✅ **Routine observer (wake/sleep/patterns)** — Daily 3am learn of wake/sleep times, coding minutes and place patterns from Mac activity + phone pings; never infers sleep from phone silence _( cron · auto )_
+- ✅ **Screen copilot: binge nudge** — 3+ watch sessions or 2.5h+ in a day queues one gentle nudge that must carry a concrete offer or stay silent _( event · auto )_
+- ✅ **Screen memory (searchable recall)** — Every distinct screen capture is credential-scrubbed and stored 30 days so 'what was that error/link yesterday' is answerable _( automatic · auto )_
+- ✅ **Screen-reading permissions** — Per-app block/blind-mode switchboard every capture path respects (1Password/Keychain blacklisted by default) _( user-command · manual-only )_
+- ✅ **Shell command watcher** — Tails ~/.zsh_history, classifies commands and keeps shellContext (last command, just-completed) current _( automatic · auto )_
+- ✅ **Status share (trust-gated)** — Tells allow-listed people 'he's driving/eating/sleeping'; location/not-home only to the inner tier; everyone else gets 'he's busy' _( event · auto )_
+- ✅ **System observer + weather cache** — Reads Mac battery/Wi-Fi/system state, refreshes Open-Meteo weather from last GPS fix, feeds proactive hooks _( automatic · auto )_
+- ✅ **Universal now-playing watcher** — Event-driven MediaRemote watcher catches Spotify/YT Music/podcasts/episodes, splits music vs watch history (verified live today) _( automatic · auto )_
+- ✅ **Voice command loop (Mac)** — Watches voice_command.json from the mic listener, runs agentLoop and speaks the answer aloud _( user-command · auto )_
+- ✅ **Watch history (Netflix/YouTube/VLC)** — Merges consecutive viewing sessions into watch_history.jsonl with real show names pulled from the screen reader _( event · auto )_
+- ✅ **Weekly focus summary** — Builds weekly deep-work/app-time/project summaries from mac_activity and trims old focus events _( cron · auto )_
+- ✅ **Wi-Fi watchdog + auto-switch** — Pings every 3 min (and on browser focus), scans for better saved networks when latency is bad or Wi-Fi drops, switches and then tells him _( automatic · auto )_
+- ✅ **World monitor (validated news)** — Rotating watchlist (world/India/Punjab/AI/career + his projects and wants) scanned through validated web; fresh credible items go to the reasoner to brief him _( cron · auto )_
+- ✅ **World-state synthesizer** — Every 5 min merges music/activity/screen/health/calendar/people/email into the single world_state.json the brain reads _( cron · auto )_
+- ✅ **iCloud health snapshot ingest** — Reads Watch/HealthKit snapshots (HR, HRV, steps, SpO2) dropped via Scriptable iCloud folder into current state _( automatic · auto )_
+- ✅ **iPhone low-battery hook** — On each phone sensor ping, alerts at <=20% unplugged with location/calendar-aware wording; re-arms only on real recharge _( event · auto )_
+
+## Scheduled & proactive (runs by itself) — 44
+
+- 🔧 **Anticipatory auto-explore** — While he researches in the browser, prefetches the answer in the background and drops ONE 'want the rundown?' offer _( proactive · asks-command-speak )_
+- 🔧 **Delivery chokepoint + Decisions Center** — deliver() = feed + push + value bar + semantic dedup in one call; supports question blocks whose button taps become recorded decisions _( automatic · asks-with-buttons )_
+- 🔧 **Family care** — Daily 10:30: birthdays (day-of + 2-day heads-up), baby month milestones, weekly health check-ins for members with health notes; max one nudge/day _( cron · asks-command-speak )_
+- 🔧 **Hourly open-loop check** — Observer-side hourly checkOpenLoops surfacing pending commitments/replies _( automatic · auto )_
+- 🔧 **Job auto-apply** — Weekdays 11am: auto-sends the autodraft tier of job applications (cap 5/day); review-tier jobs parked in the app tracker _( cron · auto )_
+- 🔧 **Legacy event proactive engine** — Second brain in the observer process: triggerProactive on app-switch, coding error, new message, git commit, long idle + its own 35-min ambient pulse _( event · auto )_
+- 🔧 **Legacy morning briefing (dead)** — Old morningBriefing.js + engine.js briefing path, superseded by morningBrief.js; observer tick only marks it fired _( automatic · silent-broken )_
+- 🔧 **Monthly subscription audit** — 1st of month: lists every recurring charge Junior knows about and invites cancellations _( cron · asks-command-speak )_
+- 🔧 **Nightly reliability self-check** — Runs the 16-gate harness at 3:47am and pings only if something is red _( cron · auto )_
+- 🔧 **Proactive reasoner (the ONE brain)** — Every 10 min (8-23h) assembles the full moment + memory + world + wellbeing and freely decides whether ONE thing is worth saying; value bar, theme fatigue, ignore-rate learning, urgent bypass _( proactive · asks-command-speak )_
+- 🔧 **Purchase price-watch tick** — Twice daily re-probes watches auto-created from purchase inquiries; pings on >=5% real drop or an opening India sale window _( cron · asks-command-speak )_
+- 🔧 **Rule-based recommendation checks** — Every 15 min in the observer: hydration/focus/workout/music-mood rule checks with per-category cooldowns, delivered directly _( automatic · auto )_
+- 🔧 **Wishlist price-drop sweep** — Daily 11am re-checks prices on things he said he wants; pings on a >=10% drop _( cron · asks-command-speak )_
+- ✅ **Auto-apply evening digest** — 21:00 IST 'Applied to N jobs today, M waiting for your approval' summary; silent when nothing happened _( cron · auto )_
+- ✅ **Auto-debit heads-up** — Daily 9am warns once per e-mandate/auto-debit landing today or tomorrow (amount + label from captured bank notifications) _( cron · auto )_
+- ✅ **Battery guardian** — Tiered 20/10/5% low-battery pushes per device + 'charge before you head out' when a commitment is near and phone is under 50% _( cron · auto )_
+- ✅ **Behavioral model refresh** — Every 4h re-learns behavioral_model.json so habit insights and the brief reason on fresh patterns _( cron · auto )_
+- ✅ **Commitment expiry** — Every 6h expires commitments whose due window has passed _( cron · auto )_
+- ✅ **Commitment nudges** — Turns 'meet at 5pm' into a push inside the 45-min window plus a pre-queued phone-local notification that fires even if the Mac sleeps _( cron · auto )_
+- ✅ **Conversation fact-miner** — Every 4h mines recent chat for durable facts Manvir stated, validated + watermarked, lower-trust source tag _( cron · auto )_
+- ✅ **Daily routine materialiser** — 5:30am re-creates today's Apple Reminders from his saved Junior-designed routine so it actually recurs _( cron · auto )_
+- ✅ **Data-source health check bundle** — Every 6h flags stale pipelines, runs mail observation, auto-enrolls face photos from the drop folder, and (toggled) runs the budgeted Claude repair agent _( cron · auto )_
+- ✅ **Day ledger synthesis** — Rebuilds 'what Manvir did today' timeline (blocks, categories, music, watching) every 30 min _( cron · auto )_
+- ✅ **Get-ready reminders** — Before a commitment: asks the phone for a LIVE Apple Maps ETA, computes leave-by time, pre-queues 'time to get ready' on the phone and speaks it _( cron · auto )_
+- ✅ **Going-out weather heads-up** — Calendar event 30-90 min away + rain/heat/UV that matters -> one 'take an umbrella / carry water' push per event _( cron · auto )_
+- ✅ **Habit analysis + change explainer** — Nightly 2:20 refreshes focus/health/sleep trends and explains significant shifts for the reasoner to surface _( cron · auto )_
+- ✅ **Heat hydration reminder** — Feels-like >=39°C -> 'have some water', max twice a day, 3h apart, daytime only (owner-pinned want) _( cron · auto )_
+- ✅ **Job discovery digest** — Once-daily job discovery in an evening window (21:00-02:00) with a 06:00-07:00 morning fallback _( cron · auto )_
+- ✅ **Memory hygiene + merge decision card** — Nightly 2:50 sanitize + semantic dedup of memory; borderline duplicate pairs become a plain-language card with Combine/Keep-separate buttons _( cron · asks-with-buttons )_
+- ✅ **Momentum-vs-Nifty alert** — Daily 21:45 IST tells him when a paper-trading system freshly clears his edge threshold _( cron · auto )_
+- ✅ **Morning brief on wake** — Wake-detector (first real activity 6-12 IST, late-riser fallback) triggers the morning brief via push + feed + voice-if-present _( event · auto )_
+- ✅ **Night recap** — 9:45pm mirror of the morning brief: today's building/watching/music, money out, top contact, tomorrow's first event; silent if under 2 sections _( cron · auto )_
+- ✅ **Person-profile enrichment** — Nightly 2:40 distils each contact's conversation history into a deep profile (facts, interests, open loops) _( cron · auto )_
+- ✅ **Routine learning** — Nightly 3:30 + on start: learns wake/sleep/coding/place patterns into schedule.json _( cron · auto )_
+- ✅ **Self-heal probe + repair** — Every 45 min actively probes critical tools (web/email/calendar), repairs stale pipelines, tells him once about anything only he can fix _( cron · asks-with-buttons )_
+- ✅ **Spotify taste refresh** — Staleness-based (>12h) headless refresh of Spotify taste data + music profile rebuild _( cron · auto )_
+- ✅ **Stale-proactive ignore marking** — Every 6h marks unacknowledged proactive items 'ignored' so the ignore-rate learning loop closes _( cron · auto )_
+- ✅ **Weekly spend summary** — Sunday 8pm in/out totals + biggest transaction from the mined money log _( cron · auto )_
+- ✅ **Weekly trend story** — Sunday 7pm 'watching up, coding down' week-over-week narrative from the ledger _( cron · auto )_
+- ✅ **Wishlist resurfacing** — A want untouched 14+ days gets ONE gentle resurface via the proactive queue, then goes quiet _( cron · auto )_
+- ✅ **World brief (3x daily)** — 9am/2pm/8pm deterministic drop of 2-4 validated diverse news items with sources and single-source caveats _( cron · auto )_
+- ✅ **World monitor scan** — Hourly rotating scan of his watchlist + world/India/tech/markets lanes against credible sources into world_feed.json _( cron · auto )_
+- ✅ **Yesterday ledger finalise** — Locks yesterday's day ledger at 3:10am IST since his day crosses midnight _( cron · auto )_
+- ✅ **idevicesyslog RAM watchdog** — Every 20 min kills any external idevicesyslog process leaked past 400MB; leaves fresh debug sessions alone _( cron · auto )_
+
+## Features: email, media, family, system — 30
+
+- 🔧 **Card capture from photo** — Read a payment card photo fully on-device (local gemma), Luhn-check, save number/expiry/name to Keychain; CVV never read _( user-command · auto )_
+- 🔧 **Email send** — Compose and send Gmail (with attachments, threading) after a draft confirmation _( user-command · asks-command-speak )_
+- 🔧 **Family care nudges** — Daily 10:30 IST check: birthdays (day-of + 2-day heads-up), baby month milestones, weekly health check-ins; max one nudge/day _( cron · auto )_
+- 🔧 **Family model seeding & confirmation** — Seed family candidates from the user's own address-book names (kinship honorifics) and confirm them into the relationships store; emergency-contact designation _( automatic · silent-broken )_
+- 🔧 **Meeting notes** — Turn a call/meeting transcript into structured notes (summary, decisions, action items) fully locally _( user-command · auto )_
+- 🔧 **Shell command execution** — Run arbitrary shell commands the agent composes for a request _( user-command · auto )_
+- 🔧 **Unread inbox summary** — Summarize the day's unread emails as a numbered list with follow-up actions _( user-command · asks-command-speak )_
+- ✅ **Bluetooth control** — Toggle BT, connect/disconnect/scan devices (with audio steal) _( user-command · auto )_
+- ✅ **Cross-device music routing** — Route play/transport to the right device (origin phone vs Mac, 'on X'/'on 6s' aliases) via command queue _( automatic · auto )_
+- ✅ **Email search & read** — Search Gmail, fetch full emails including attachment text extraction _( user-command · auto )_
+- ✅ **Face memory (enroll + identify)** — On-device face enrollment (chat photo, API, and auto drop-folder with notify) and conservative identify of family in frames _( automatic · auto )_
+- ✅ **Going-out weather heads-up** — Calendar event in 30-90 min + weather that matters (heat/rain/UV) triggers one heads-up per event _( cron · auto )_
+- ✅ **Kinship glossary** — Punjabi/Hindi relation-word glossary in the prompt so Junior can translate and reason about family sides (confirmed record overrides) _( automatic · auto )_
+- ✅ **Music query correction** — Snap STT-misheard song/artist names to the user's own listening profile before searching _( automatic · auto )_
+- ✅ **Music taste learning** — Background keep/skip ledgers, play-outcome correlation, mood-by-context model feeding the portable music profile _( automatic · auto )_
+- ✅ **Music transport (pause/next/prev/resume)** — Transport controls that follow the sound across Mac and phones (smartTransport) _( user-command · auto )_
+- ✅ **Open apps & URLs/files** — Open Mac apps by alias, web links, and home-confined local files, with eyes-confirm for browser pages _( user-command · auto )_
+- ✅ **Play music (Apple Music/catalog)** — Resolve a song/artist/mood query and start playback, incl. personalized queue and catalog fallback _( user-command · auto )_
+- ✅ **Playlist & library actions** — Like/love/rate tracks, add to playlist/queue, share playlist, smart playlists, downloads _( user-command · auto )_
+- ✅ **Proactive bad-network auto-switch** — On WiFi drop/degradation, auto-switches to the best saved network and tells the user; asks plainly for a password when needed _( event · auto )_
+- ✅ **Radio steering** — Tune the live queue by voice: more-new-stuff, favorites-only, more-like-this, vibe/mood change (EN/HI/PA) _( user-command · auto )_
+- ✅ **Reminders** — Create, list, and complete reminders _( user-command · auto )_
+- ✅ **Song mood tagging** — Tag songs with moods via Spotify metadata + local LLM classify, building the mood index _( automatic · auto )_
+- ✅ **Spotify playback & playlists** — Play tracks/albums on Spotify, create playlists _( user-command · auto )_
+- ✅ **System info & stats** — Battery, disk, CPU/RAM stats, running apps, processes, clipboard read, date/time, screenshots _( user-command · auto )_
+- ✅ **System toggles** — Dark mode, brightness, Do Not Disturb, lock screen, clipboard set _( user-command · auto )_
+- ✅ **Volume & audio output** — Set volume and switch audio output device _( user-command · auto )_
+- ✅ **Web/video player control** — Control an in-browser video player (pause, seek, mute, speed, fullscreen) _( user-command · auto )_
+- ✅ **WiFi control** — Show current network, scan, switch network, toggle WiFi _( user-command · auto )_
+- ✅ **YouTube Music play & control** — Search-and-play, transport, like, current-track on YT Music; play YouTube videos _( user-command · auto )_
+
+## Web & screen hands (browsing, ordering, paying) — 26
+
+- 🔧 **General web agent (any site)** — Drives ANY site toward a goal with no hardcoded path: perceive DOM→one tiny decision→act; handles login, forms, OTP; stops honestly when stuck _( user-command · asks-with-buttons )_
+- 🔧 **IG DM butler / autopilot** — Holds DM conversations per person in the owner's style; the 26-category guard pauses on anything committal and asks you (Approve/Deny/Answer), then resumes with your call _( user-command · asks-with-buttons )_
+- 🔧 **Mid-task credential hand-off** — Site needs a login Junior doesn't have: parks the live browser and asks for username/password/phone in chat; typed reply resumes the exact session _( automatic · asks-command-speak )_
+- 🔧 **One-question task ask** — Task needs one piece of info only you know (a choice, a value); parks and asks, your answer resumes _( automatic · asks-command-speak )_
+- 🔧 **Pilot payment approval (OTT plans)** — Selects the chosen plan, reads the exact total, parks; only an explicit yes clicks Pay, then auto-reads the bank 3DS OTP _( automatic · asks-command-speak )_
+- 🔧 **Real-Chrome session attach** — Drives your actual logged-in Chrome over CDP (sessions, cookies, no re-login, no anti-bot walls); relaunches Chrome in connectable mode if needed _( automatic · auto )_
+- 🔧 **Reliable action engine final-pay stop** — Multi-stage buy/checkout flows (plan-once-then-walk, self-heals form errors) that hard-stop one click before any pay/place-order button _( automatic · manual-only )_
+- 🔧 **Screen computer-use agent** — Drives the REAL screen toward a goal (AX elements + local vision, verify-before-done); password/OTP/captcha/order steps pause for phone Approve/Deny _( user-command · asks-with-buttons )_
+- 🔧 **Subscription/plan chooser** — Hits a paywall, reads the real plan cards and asks which plan you want before going anywhere near payment _( automatic · asks-command-speak )_
+- ✅ **Conversational shopping loop** — Finds the best product, speaks first, asks variant with tap buttons, handles interrupting sub-queries ('show me black'), then order-gate → pay-gate _( user-command · asks-with-buttons )_
+- ✅ **Decisions Center approval gate** — The ask machinery itself: phone push with Approve/Deny buttons, plain-language what/why/impact per kind, parkable, answerable by button, voice or chat _( event · asks-with-buttons )_
+- ✅ **Deterministic UI skills** — Find-by-what-it-is primitives (fill the destination field, set a date, upload a file) via accessibility labels — never types into the wrong box _( automatic · auto )_
+- ✅ **Durable shop session recovery** — Persists the whole shopping task to disk (product, picks, phase, pending question); rebuilds the browser and re-applies picks if it closed or drifted _( automatic · auto )_
+- ✅ **Execution mode router** — Picks the fastest engine per task: invisible headless backend for web work, real cursor on screen for native apps or when you want to watch _( automatic · auto )_
+- ✅ **Generic card payment** — Fills your saved card on any gateway (incl. iframes: Razorpay/Juspay/Stripe), auto-enters bank 3DS OTP — only after a per-transaction in-app approval where you type the CVV fresh (never stored) _( automatic · asks-with-buttons )_
+- ✅ **Hands-free on-screen login** — Logs into a site on the real screen end-to-end: opens the form, fills your phone/email, auto-reads the OTP from your Messages/Gmail, ticks simple human-checks; hard captchas honestly hand back to you _( user-command · auto )_
+- ✅ **Headless web task pilot** — Runs a web goal (fetch UMS marks, play a show) in Junior's own browser: observe→decide→act, verifies before claiming done _( user-command · auto )_
+- ✅ **In-page actions** — Junior's hands on the visible page: unmute a reel, like, save, scroll, type, open a chat — reversible things happen freely, commits (send/post/follow) are gated unless your command itself authorized them _( user-command · auto )_
+- ✅ **Learn-by-watching recorder** — 'Watch me do it once' — records your real clicks/typing into a deterministic replayable route (secrets never recorded, pulled from the vault at replay) _( user-command · auto )_
+- ✅ **Lesson router (route replay)** — Every web command silently checks 'do I have a lesson for this host + task?' and replays it parameterized before falling back to the reactive agent _( automatic · auto )_
+- ✅ **OTP auto-retrieval** — Fetches one-time codes from your own SMS, WhatsApp and Gmail and types them during a login Junior is doing for you; clicks resend/other-method itself if none arrives _( automatic · auto )_
+- ✅ **OmniParser local eyes** — On-device vision element parser used when the AX tree/DOM is too thin (canvas UIs) — marks what's clickable on the actual screenshot _( automatic · auto )_
+- ✅ **Playbook learning & replay** — First run explores, saves the winning selector path; same goal later replays in seconds with zero LLM, falls back if the site changed (with a plain heads-up) _( automatic · auto )_
+- ✅ **Screen control primitives** — The lowest-level hands: real click/type/AX-press/screenshot on the Mac via mac_control (CGEvent + accessibility) _( automatic · auto )_
+- ✅ **Shopping preference learning** — Learns shoe size, favourite brand etc. the first time you answer, then stops asking — the butler who remembers _( automatic · auto )_
+- ✅ **Teach mode (pilot browser)** — Same watch-me idea inside the pilot's own browser: your manual session becomes a taught route the pilot can rerun _( user-command · auto )_
+
+## Self-heal, connectors, memory & app surfaces — 45
+
+- 🔧 **Claude repair proposals (Layer 2 escalation)** — Claude CLI diagnoses hard failures and writes a proposed fix awaiting human approval _( event · asks-command-speak )_
+- 🔧 **Live task card** — In-app step-by-step card of what Junior is doing right now, SSE-updated, with the approval gate auto-creating a card so every ask shows in-app _( event · asks-with-buttons )_
+- 🔧 **Nightly memory hygiene (sanitize + semantic dedup)** — 02:50 IST: drops garbage, normalises keys, auto-merges same-fact-different-name when evidence agrees; borderline pairs become a plain-language Combine them / Keep separate card _( cron · asks-with-buttons )_
+- 🔧 **Open-loop control CLI** — Dev terminal tool to list/close/ignore open interaction loops (node src/memory/loopControl.js) _( user-command · manual-only )_
+- ✅ **Apple Health reader** — Reads HealthKit data via signed Swift binary with circuit-breaker backoff, feeds health_snapshot.json _( automatic · auto )_
+- ✅ **Approval gate (money / risky actions)** — Pauses any consequential action (pay, order, send) until Approve/Deny via /approvals, /screen/approve, or interactive phone notification buttons _( event · asks-with-buttons )_
+- ✅ **Behavior monitor** — Catches 'runs fine but acts wrong': proactive silence, repeated messages, category starvation, frozen memory, error bursts in pm2 logs _( cron · auto )_
+- ✅ **Channel visibility model** — Knows which channels Junior structurally can and cannot observe (Instagram/calls/in-person never) so answers stay honest _( automatic · auto )_
+- ✅ **Claude repair agent (Layer 1 safe remediations)** — Auto-applies known reversible fixes (restart dead process, clear stale WhatsApp lock) without asking _( event · auto )_
+- ✅ **Claude-setup ask (no repair agent on machine)** — When a critical behavior bug is found on a machine without Claude CLI, asks once per 24h: 'Do you have a Claude subscription?' with I-have-Claude / Not-now buttons _( event · asks-with-buttons )_
+- ✅ **Commitment tracker** — Extracts promises made in messages ('I'll send it Friday') into commitments.jsonl and expires stale ones; feeds briefs _( automatic · auto )_
+- ✅ **Connector catalog (add/remove/toggle)** — One-click install of 16 curated connectors (GitHub, Slack, Notion, Drive...) at :4630/connectors, collecting only needed tokens _( user-command · asks-with-buttons )_
+- ✅ **Connector liveness watchdog** — Detects installed MCP connectors that died (bad token/crash) and pops a one-tap Reconnect card instead of silently losing the capability _( cron · asks-with-buttons )_
+- ✅ **Connector reconnect endpoint** — POST /connectors/reconnect re-initializes all MCP servers; also the target of the watchdog's Reconnect button _( user-command · asks-with-buttons )_
+- ✅ **Conversation learner** — After every exchange asks 'do I already have the data he just gave me?' and saves durable facts async (zero latency) _( automatic · auto )_
+- ✅ **Conversation miner** — Periodic sweep of recent chat for durable facts the realtime extractor missed; validated, deduped, lower-trust with TTL _( cron · auto )_
+- ✅ **Conversation threads (park/resume)** — Park several conversation topics, resume any with restored context + recap; ranked resume, asks when ambiguous, undoable, atomic store with .bak recovery _( user-command · auto )_
+- ✅ **Data-health FYI alerts toggle** — Stale-pipeline alerts deliver as plain 'Junior · system' messages, switchable via system.healthAlerts control; report always written _( cron · auto )_
+- ✅ **Data-source freshness monitor** — Every 6h flags any of ~22 pipelines (messages, music, activity, phone, world) gone stale beyond its window; writes data_health.json and alerts on criticals _( cron · auto )_
+- ✅ **Decisions Center** — THE butler mechanism: unified GET /decisions card list (approvals + decision cards) with plain-language questions, buttons, typed-input slots, and reality-verified confirmation on respond _( event · asks-with-buttons )_
+- ✅ **Face labeling review** — Photo face clusters await names; user views samples and labels people from the app (/faces/*) — a taste call correctly left to the user _( proactive · asks-with-buttons )_
+- ✅ **Fact memory store** — Structured facts with per-category TTLs (schedule 7d ... personal 365d), trust levels and history _( automatic · auto )_
+- ✅ **Feature connectors (Junior's own capabilities)** — Toggle Junior features like stocks/jobs/news/meeting-notes with schema-driven settings pages (/features/*) _( user-command · asks-with-buttons )_
+- ✅ **Interaction ledger + closure matcher** — Logs every proactive touch, enforces 30-min global spacing, and matches later user replies that close open loops _( automatic · auto )_
+- ✅ **Job application drafts** — Job engine drafts applications; user refines/attaches/approves or discards each via /drafts, /approve/:id, /discard/:id buttons _( proactive · asks-with-buttons )_
+- ✅ **MCP tool bridge** — Connects every configured MCP server and exposes their tools to the agent as mcp__server__tool, live-reloadable without restart _( automatic · auto )_
+- ✅ **Manual memory merge** — mergePair handles the Combine-them button: winner by trust/recency, both values kept in history _( user-command · asks-with-buttons )_
+- ✅ **Memory browser (view/edit facts)** — In-app browse + edit/delete any fact field (/memory-browser endpoints); deliberate manual control surface over what Junior believes _( user-command · manual-only )_
+- ✅ **Memory sanitizer** — Idempotent invariant enforcer: no garbage, canonical keys, one-fact-one-home, expired entries removed; never invents data _( cron · auto )_
+- ✅ **Open loops in-app** — GET /loops lists unanswered proactive threads; POST /loops/close closes one from the app _( user-command · asks-with-buttons )_
+- ✅ **People profile editor** — CRUD over the people model: add/merge people, notes, reminders, LLM-assisted enrichment (/profile/person/*) _( user-command · manual-only )_
+- ✅ **Permissions and modes** — GET/POST /permissions: screen-reading scopes, proactive/email/music prefs, and mode (active/passive/private/silent) _( user-command · asks-with-buttons )_
+- ✅ **Personas** — List/switch/create/delete personas (JARVIS default + custom builder) via /personas endpoints _( user-command · asks-with-buttons )_
+- ✅ **Proactive feed + butler page** — GET /feed and /butler render proactive items (briefs, watches, nudges) with dismiss/read; value-bar gated delivery _( proactive · auto )_
+- ✅ **Re-auth ask (Gmail/QR one-tap)** — When a tool has lost auth, pops a card: 'needs you to sign in again — one tap' with Sign in with Google / Later buttons _( event · asks-with-buttons )_
+- ✅ **Readiness checklist** — 'Is Junior actually set up?' — green/red rows (profile, gemma, services) with plain fixHints, shown in the setup wizard _( user-command · auto )_
+- ✅ **Self-heal orchestrator** — Every 45 min probes critical tools, repairs stale pipelines, and notifies only about things the user must fix (re-auth), once per cooldown _( cron · auto )_
+- ✅ **Semantic recall** — Embeds every remembered utterance (nomic, local) and returns meaning-based matches; wired into agentLoop on every message _( automatic · auto )_
+- ✅ **Setup wizard endpoints** — No-CLI onboarding: /setup/mode, /setup/profile, /setup/ready, password import, device pairing _( user-command · asks-with-buttons )_
+- ✅ **Stocks paper-trading controls** — View positions, halt/resume systems, place paper orders (/stocks/*); real-money unlock is hard-gated _( user-command · asks-with-buttons )_
+- ✅ **System supervisor report** — One checkbox view of processes + data-flow graph + models, cross-checking staleness against owning process for diagnosis _( user-command · auto )_
+- ✅ **Task brain (working-memory plate)** — Pool of juggled tasks: blocked work is parked with a reason and auto-resumes when the blocker (approval/time/resource/dependency) clears; 3 concurrent _( automatic · auto )_
+- ✅ **Tool health probe** — Actively calls webSearch/email/calendar/battery and splits failures into self-fixable vs needs-user-auth _( cron · auto )_
+- ✅ **Trust ledger** — GET /trust-ledger shows a plain record of what Junior did autonomously vs asked about — the accountability surface _( user-command · auto )_
+- ✅ **Working memory** — Per-day currentFocus / todayPlan / pendingFollowUps / recentDecisions carried across turns _( automatic · auto )_

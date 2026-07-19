@@ -781,6 +781,40 @@ schedule('50 21 * * *', async () => {   // 21:20 UTC ≈ 02:50 IST
   }
 })
 
+// ── Money watchdog — track spend/receive, coupons, subscriptions (feature #2) ──
+// Every 10 min: read NEW bank/transaction SMS (chat.db) → ledger; promos → offers store. AUTO —
+// recording is Junior's job, no user involvement. Money-moving actions always ask (butler cards).
+schedule('*/10 * * * *', async () => {
+  try {
+    const { scanMessages } = await import('./features/money/moneyWatchdog.js')
+    const r = scanMessages()
+    if (r.txns || r.offers) console.log(`[money] +${r.txns} txns, +${r.offers} offers`)
+  } catch (e) { console.warn('[money] scan error:', e.message) }
+})
+// Daily 10:00 IST: offers expiring within 48h → one proactive candidate (value bar applies).
+schedule('30 4 * * *', async () => {   // 04:30 UTC = 10:00 IST
+  try {
+    const { expiringOffers } = await import('./features/money/moneyWatchdog.js')
+    const exp = expiringOffers(2)
+    if (exp.length) {
+      const { enqueueCandidate } = await import('./recommendations/proactiveQueue.js')
+      const o = exp[0]
+      enqueueCandidate({ type: 'offer', source: 'moneyWatchdog', salience: 0.7,
+        subject: `${o.merchant} offer expiring`,
+        text: `His ${o.value} ${o.merchant} coupon${o.code ? ` (code ${o.code})` : ''} expires ${o.expiry} — remind him to use it if he'd order anyway, with the code ready.`,
+        evidence: `offers.json: ${exp.length} expiring within 48h` })
+    }
+  } catch (e) { console.warn('[money] offer-expiry error:', e.message) }
+})
+// Weekly Sunday 11:00 IST: subscription review — unused paid subs → butler cancel-cards (ASK, never auto).
+schedule('30 5 * * 0', async () => {   // 05:30 UTC Sun = 11:00 IST
+  try {
+    const { subscriptionReview } = await import('./features/money/moneyWatchdog.js')
+    const cards = await subscriptionReview()
+    if (cards.length) console.log(`[money] subscription review → ${cards.length} cancel card(s): ${cards.join(', ')}`)
+  } catch (e) { console.warn('[money] subscription review error:', e.message) }
+})
+
 // ── Self-healing data-source health check — every 6h ──────────────────────────
 // Flags any pipeline (ingestion, music, activity, learning) that has gone stale, so a
 // dead source never again fails silently for weeks.
