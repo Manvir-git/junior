@@ -35,6 +35,7 @@ export async function startRemote(url, { mode = 'manual' } = {}) {
   S = { browser, ctx, page, mode, w: VW, h: VH, lastFrame: null, ts: 0, timer: null, hint: null, stuck: null, cards: [], closing: false }
   try { await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }) } catch {}
   await grabFrame()
+  await detectProduct()                            // opening a product URL directly shows the readout too
   if (mode === 'manual') startPump()
   return { ok: true, url: page.url(), w: VW, h: VH, mode }
 }
@@ -86,8 +87,39 @@ export async function remoteTap(xNorm, yNorm, mode = 'click') {
     await S.page.mouse.click(x, y)
     await S.page.waitForTimeout(450)
     await grabFrame()
+    await detectProduct()                          // side-by-side: if we landed on a product, read it
     return { ok: true, clicked: { x: Math.round(x), y: Math.round(y) }, url: S.page.url() }
   } catch (e) { return { ok: false, error: e.message } }
+}
+
+// SIDE-BY-SIDE (Manvir: "when I click something, will it open on my phone side by side?"): after a
+// navigation, if the page is a product detail, extract a structured readout (image/price/rating/
+// colours) so the phone shows the full info next to the live frame — pick in colour, all the info.
+async function detectProduct() {
+  if (!S) return
+  const url = (() => { try { return S.page.url() } catch { return '' } })()
+  if (!/\/(dp|gp\/product|p|product|itm|products)\//i.test(url)) { S.product = null; return }
+  try {
+    const info = await S.page.evaluate(() => {
+      const pick = sels => { for (const s of sels) { const el = document.querySelector(s); if (el && (el.innerText || el.src)) return el } return null }
+      const title = (pick(['#productTitle', 'h1 span#title', 'h1[class*=title]', 'span.B_NuCI', 'h1']) || {}).innerText?.trim().replace(/\s+/g, ' ').slice(0, 140)
+      const price = (pick(['.a-price .a-offscreen', '._30jeq3', '[class*=selling-price]', '[class*=price] [class*=amount]', '[class*=price]']) || {}).innerText?.trim().slice(0, 24)
+      let img = pick(['#landingImage', '#imgTagWrapperId img', 'img[data-old-hires]', '._396cs4 img', '[class*=product] img', 'img'])
+      const image = img ? (img.getAttribute('data-old-hires') || img.src) : null
+      const ratingTxt = (pick(['[class*=averageStarRating]', '.a-icon-alt', '._3LWZlK', '[class*=rating]']) || {}).innerText || ''
+      const rating = (ratingTxt.match(/([0-5](?:\.\d)?)\s*(?:out of|\/|stars|★)/i) || ratingTxt.match(/^([0-5]\.\d)\b/))?.[1] || null
+      // colour swatch samples — value + thumbnail img if the swatch shows one
+      const colours = []
+      for (const li of document.querySelectorAll('#variation_color_name li, [id*=color] li, [class*=swatch] li, [class*=colour] li')) {
+        const label = (li.getAttribute('title') || li.getAttribute('aria-label') || li.querySelector('img')?.alt || li.innerText || '').trim().replace(/^Colour:?\s*/i, '').slice(0, 40)
+        const thumb = li.querySelector('img')?.src || null
+        if (label && label.length >= 2 && /[a-z0-9]/i.test(label) && !colours.some(c => c.label === label)) colours.push({ label, thumb })
+        if (colours.length >= 12) break
+      }
+      return title ? { title, price, image, rating, colours } : null
+    })
+    S.product = info
+  } catch { S.product = null }
 }
 
 export async function remoteScroll(dy = 400) {
@@ -107,7 +139,7 @@ export async function remoteBack() {
 }
 export async function remoteGoto(url) {
   if (!S || !url) return { ok: false }
-  try { await S.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {}); await grabFrame(); return { ok: true, url: S.page.url() } }
+  try { await S.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {}); await grabFrame(); await detectProduct(); return { ok: true, url: S.page.url() } }
   catch (e) { return { ok: false, error: e.message } }
 }
 
@@ -127,7 +159,22 @@ export function setCards(cards) { if (S) S.cards = Array.isArray(cards) ? cards.
 export function remoteStatus() {
   if (!S) return { active: false }
   return { active: true, mode: S.mode, url: (() => { try { return S.page.url() } catch { return '' } })(),
-           w: S.w, h: S.h, hasFrame: !!S.lastFrame, ts: S.ts, stuck: S.stuck || null, cards: S.cards || [] }
+           w: S.w, h: S.h, hasFrame: !!S.lastFrame, ts: S.ts, stuck: S.stuck || null, cards: S.cards || [],
+           product: S.product || null }
+}
+// Pick a colour on the live product page (from a side-by-side swatch tap) → re-read + fresh frame.
+export async function remotePickColour(label) {
+  if (!S || !label) return { ok: false }
+  try {
+    await S.page.evaluate((want) => {
+      const w = String(want).toLowerCase()
+      const els = [...document.querySelectorAll('#variation_color_name li, [id*=color] li, [class*=swatch] li, [class*=colour] li, [role=radio]')]
+      const hit = els.find(el => ((el.getAttribute('title') || el.getAttribute('aria-label') || el.querySelector('img')?.alt || el.innerText || '').toLowerCase().includes(w)))
+      if (hit) (hit.querySelector('img, button, a, input') || hit).click()
+    }, label)
+    await S.page.waitForTimeout(700); await grabFrame(); await detectProduct()
+    return { ok: true }
+  } catch (e) { return { ok: false, error: e.message } }
 }
 
 export async function stopRemote() {

@@ -2118,6 +2118,10 @@ app.post('/web/close', auth, async (req, res) => {
   try { const { stopRemote } = await import('../agent/remoteBrowser.js'); await stopRemote(); res.json({ ok: true }) }
   catch (e) { res.status(500).json({ error: e.message }) }
 })
+app.post('/web/colour', auth, async (req, res) => {
+  try { const { remotePickColour } = await import('../agent/remoteBrowser.js'); res.json(await remotePickColour(req.body?.label)) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
 
 // ── Parked conversations — the in-app "conversations" list. GET /threads → rows (title, summary,
 // turn count, when). GET /threads/:id → the full thread so the app can render it as chat bubbles.
