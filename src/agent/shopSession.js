@@ -93,6 +93,14 @@ export function closeSession() {
   // any session end closes its live task card (best-effort; ok stays whatever endTask set earlier)
   if (s?.id) import('./liveTask.js').then(m => { const t = m.currentTask(); if (t?.id === s.id && !t.endedAt) m.endTask(s.id, { ok: true }) }).catch(() => {})
   for (const [id, h] of live) { try { h.ctx.close() } catch {}; live.delete(id) }
+  // Belt-and-braces: the profile dir is EXCLUSIVE to the shop browser, so any chrome still on it
+  // after close() is a leak (found live: a pm2 restart orphaned the window — the in-memory handle
+  // died with the process, the about:blank Chrome survived on Manvir's screen for hours).
+  setTimeout(() => {
+    import('child_process').then(({ execSync }) => {
+      try { execSync(`pkill -f "user-data-dir=${process.env.HOME}/.junior/browser" 2>/dev/null || true`, { shell: '/bin/bash' }) } catch {}
+    }).catch(() => {})
+  }, 1500)
 }
 
 export const setLive = (id, handles) => { live.set(id, handles) }

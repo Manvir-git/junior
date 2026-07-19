@@ -68,6 +68,13 @@ export async function startConversationalShop(query, goal) {
     return await speak(`My browser's busy right now — try again in a minute.`)
   }
   S.setLive(s0.id, { ctx, page })
+  // Never a blank window: point it at the real search right away (best-effort, headless search
+  // still does the heavy lifting — this window exists for the later real-session steps).
+  try {
+    const { DEFAULT_EXPLORE } = await import('./platforms.js')
+    const site = (DEFAULT_EXPLORE && DEFAULT_EXPLORE[0]) || 'amazon.in'
+    page.goto(`https://www.${site}/s?k=${encodeURIComponent(query)}`.replace('flipkart.com/s?k=', 'flipkart.com/search?q='), { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {})
+  } catch {}
   try { const { stepTask } = await import('./liveTask.js'); stepTask(s0.id, 'Open browser', { done: true }) } catch {}
 
   try {

@@ -4371,6 +4371,22 @@ app.listen(PORT, () => {
   drainRelayQueue()
   startTaskBrain()
 
+  // ORPHAN-BROWSER REAPER — a pm2 restart kills the process that held the shop browser's handle,
+  // but the Chrome child survives: an about:blank window squatting on the screen for hours (found
+  // live 2026-07-20). On boot, if no shop session is actually mid-flight, kill anything still on
+  // the shop-exclusive profile dir.
+  setTimeout(async () => {
+    try {
+      const S = await import('../agent/shopSession.js')
+      const active = S.getActive?.()
+      if (!active || active.done) {
+        const { execSync } = await import('child_process')
+        execSync(`pkill -f "user-data-dir=${process.env.HOME}/.junior/browser" 2>/dev/null || true`, { shell: '/bin/bash' })
+        console.log('[api] shop-browser reaper: cleared any orphaned windows')
+      }
+    } catch {}
+  }, 5000)
+
   // Connect to configured MCP servers (~/.junior/mcp_servers.json), then warm the tool-selection
   // embeddings so the first agentic query is fast.
   import('../mcp/mcpClient.js').then(async ({ initMcp, getMcpToolDefs }) => {
