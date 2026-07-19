@@ -196,6 +196,14 @@ export async function scanWorld({ force = false } = {}) {
   feed.updatedAt = new Date().toISOString()
   writeJson(FILES.WORLD_FEED, feed)
   writeJson(FILES.WORLD_WATCHLIST, wl)  // persist updated lastScan
+  // ADAPT from the stream (no cron — the news Junior already reads IS the trigger): anything NEW
+  // in the fresh items gets noticed → investigated (reviews/availability, live web) → integrated
+  // into the living knowledge (platform catalog / world_knowledge). Fire-and-forget.
+  if (freshCount) {
+    import('../agent/worldAdapt.js').then(m => m.adaptFromWorld(feed.fresh))
+      .then(r => { if (r && (r.noticed || r.integrated)) console.log(`[world-adapt] noticed ${r.noticed}, investigated ${r.investigated}, integrated ${r.integrated}`) })
+      .catch(() => {})
+  }
   return { scanned: due.length, fresh: freshCount }
 }
 

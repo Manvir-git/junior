@@ -863,17 +863,9 @@ schedule('0 5 * * 6', async () => {   // 05:00 UTC Sat = 10:30 IST
   } catch (e) { console.warn('[family] seeding error:', e.message) }
 })
 
-// ── Platform catalog refresh — monthly (1st, 11:30 IST): live web info keeps the shopping
-// platform knowledge CURRENT past the model's training cutoff (new platforms get discovered,
-// dead ones age out). The catalog file is the knowledge; the world is the source.
-schedule('0 6 1 * *', async () => {
-  try {
-    const { beat } = await import('./health/capabilityHeartbeat.js'); beat('platform-refresh')
-    const { refreshPlatformCatalog } = await import('./agent/platformIntel.js')
-    const r = await refreshPlatformCatalog()
-    console.log(`[platforms] catalog refreshed for ${r.region} — ${r.changed} new platform(s) learned`)
-  } catch (e) { console.warn('[platforms] refresh error:', e.message) }
-})
+// (No platform-refresh cron — Manvir: "Junior reads news 3× daily; when something new comes up,
+// adapt." worldAdapt.js runs after every news scan: notice → investigate → integrate → surface.
+// refreshPlatformCatalog stays available ON-DEMAND for unknown regions / first-run seeding.)
 
 // ── Self-healing data-source health check — every 6h ──────────────────────────
 // Flags any pipeline (ingestion, music, activity, learning) that has gone stale, so a
