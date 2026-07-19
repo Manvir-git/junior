@@ -2080,7 +2080,11 @@ app.get('/screen/status', auth, async (req, res) => {
   catch (e) { res.status(500).json({ error: e.message }) }
 })
 app.post('/screen/start', auth, async (req, res) => {
-  try { const { startScreenShare } = await import('../tools/screen/screenShare.js'); res.json(await startScreenShare()) }
+  try { const { startScreenShare } = await import('../tools/screen/screenShare.js'); res.json(await startScreenShare({ quality: req.body?.quality })) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/screen/quality', auth, async (req, res) => {
+  try { const { setScreenQuality } = await import('../tools/screen/screenShare.js'); res.json(setScreenQuality(req.body?.quality)) }
   catch (e) { res.status(500).json({ error: e.message }) }
 })
 app.post('/screen/stop', auth, async (req, res) => {

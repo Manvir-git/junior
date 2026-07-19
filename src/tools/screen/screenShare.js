@@ -12,34 +12,51 @@ import fs from 'fs'
 import { execFile } from 'child_process'
 import { mac } from './macControl.js'
 
-const RAW = '/tmp/junior_screenshare_raw.jpg'
-const OUT = '/tmp/junior_screenshare.jpg'
-let S = null   // { pW, pH, buf, ts, timer, capturing, err }
+const RAW = '/tmp/junior_screenshare.jpg'   // ONE transient file, resized in place, overwritten each frame
+let S = null   // { pW, pH, buf, ts, timer, capturing, err, quality, fps }
 
+// Dynamic quality — user-selectable; also the Mac-load / bandwidth dial (higher = crisper small
+// text, more CPU + data). AUTO nudges size up when a frame stays large (text-heavy), down otherwise.
+const QUALITY = {
+  low:    { size: 1100, jpeg: 40, fps: 1.5 },
+  medium: { size: 1500, jpeg: 52, fps: 2 },
+  high:   { size: 2200, jpeg: 68, fps: 2.5 },
+}
 const sh = (cmd, args) => new Promise((res) => execFile(cmd, args, { timeout: 8000 }, (e) => res(!e)))
 
-export async function startScreenShare() {
-  if (S?.timer) return { ok: true, already: true, w: S.pW, h: S.pH }
+export async function startScreenShare({ quality = 'medium' } = {}) {
+  const q = QUALITY[quality] ? quality : 'medium'
+  if (S?.timer) { S.quality = q; retime(); return { ok: true, already: true, w: S.pW, h: S.pH, quality: q } }
   const info = await mac.screenInfo().catch(() => null)
   const pW = info?.pointsW || 1440, pH = info?.pointsH || 900
-  S = { pW, pH, buf: null, ts: 0, timer: null, capturing: false, err: null }
+  S = { pW, pH, buf: null, ts: 0, timer: null, capturing: false, err: null, quality: q }
   const ok = await grab()
   if (!ok && S.err) { const err = S.err; S = null; return { ok: false, error: err } }
-  S.timer = setInterval(() => { grab().catch(() => {}) }, 550)   // ~2 fps (capture ~210ms + downscale)
-  return { ok: true, w: pW, h: pH }
+  retime()
+  return { ok: true, w: pW, h: pH, quality: q }
+}
+function retime() {
+  if (!S) return
+  if (S.timer) clearInterval(S.timer)
+  const fps = QUALITY[S.quality]?.fps || 2
+  S.timer = setInterval(() => { grab().catch(() => {}) }, Math.round(1000 / fps))
+}
+export function setScreenQuality(quality) {
+  if (!S) return { ok: false }
+  if (!QUALITY[quality]) return { ok: false }
+  S.quality = quality; retime()
+  return { ok: true, quality }
 }
 
 async function grab() {
   if (!S || S.capturing) return false
   S.capturing = true
   try {
-    // -x silent, -t jpg. screencapture is the only whole-desktop grabber; it needs Screen Recording perm.
-    const cap = await sh('screencapture', ['-x', '-t', 'jpg', RAW])
+    const cap = await sh('screencapture', ['-x', '-t', 'jpg', RAW])   // needs Screen Recording perm
     if (!cap || !fs.existsSync(RAW)) { S.err = 'screencapture failed — grant Screen Recording permission to Junior (System Settings → Privacy → Screen Recording).'; return false }
-    // downscale for bandwidth (retina desktop jpgs are ~500KB-1MB → ~120-180KB at 1600px wide)
-    await sh('sips', ['-Z', '1600', '-s', 'formatOptions', '55', RAW, '--out', OUT])
-    const src = fs.existsSync(OUT) ? OUT : RAW
-    S.buf = fs.readFileSync(src); S.ts = Date.now(); S.err = null
+    const q = QUALITY[S.quality] || QUALITY.medium
+    await sh('sips', ['-Z', String(q.size), '-s', 'formatOptions', String(q.jpeg), RAW])   // resize IN PLACE (one file)
+    S.buf = fs.readFileSync(RAW); S.ts = Date.now(); S.err = null
     return true
   } catch (e) { S.err = e.message; return false }
   finally { if (S) S.capturing = false }
@@ -48,7 +65,8 @@ async function grab() {
 export function latestScreenFrame() { return S ? { buf: S.buf, w: S.pW, h: S.pH, ts: S.ts, err: S.err } : null }
 export function screenStatus() {
   if (!S) return { active: false }
-  return { active: true, w: S.pW, h: S.pH, hasFrame: !!S.buf, ts: S.ts, err: S.err }
+  return { active: true, w: S.pW, h: S.pH, hasFrame: !!S.buf, ts: S.ts, err: S.err,
+           quality: S.quality, bytes: S.buf?.length || 0 }
 }
 
 // A phone tap at NORMALIZED (0..1) → a real CGEvent click at the mapped screen POINT.
