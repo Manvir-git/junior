@@ -13,6 +13,7 @@
 import fs from 'fs'
 import path from 'path'
 import { homedir } from 'os'
+import { isEpisodicLog } from './factMemory.js'
 
 const FACTS_DIR = path.join(homedir(), '.junior', 'memory', 'facts')
 
@@ -21,7 +22,7 @@ const FACTS_DIR = path.join(homedir(), '.junior', 'memory', 'facts')
 // camelCase keys (currentFocus, todayPlan…) are read verbatim by workingMemory.js.
 const SAFELIST = new Set([
   'personal', 'behaviour', 'preferences', 'goals', 'schedule',
-  'communication', 'technology', 'work_environment',
+  'communication', 'technology', 'work_environment', 'misc',
 ])
 
 // Conservative spelling/abbreviation aliases → canonical key. NO semantic merges (food≠favourite_food).
@@ -99,12 +100,17 @@ export function planSanitize(dir = FACTS_DIR) {
   }
   const changes = []
 
-  // Pass 1 — per file: drop garbage, prune expired, normalise keys (merge on collision).
+  // Pass 1 — per file: drop garbage/nulls/test-residue/episodic logs, prune expired,
+  // normalise keys (merge on collision).
   for (const [cat, data] of Object.entries(state)) {
     for (const rawKey of Object.keys(data)) {
       const v = data[rawKey]
+      if (v == null) { delete data[rawKey]; changes.push(`drop-null ${cat}.${rawKey}`); continue }
       if (isExpired(v)) { delete data[rawKey]; changes.push(`expire ${cat}.${rawKey}`); continue }
       if (isGarbageFact(normalizeKey(rawKey), v)) { delete data[rawKey]; changes.push(`drop ${cat}.${rawKey}`); continue }
+      if (TEST_KEY_RX.test(rawKey)) { delete data[rawKey]; changes.push(`drop-test ${cat}.${rawKey}`); continue }
+      const vt = valueText(v)
+      if (vt && isEpisodicLog(vt)) { delete data[rawKey]; changes.push(`demote-episodic ${cat}.${rawKey}`); continue }
       const nk = normalizeKey(rawKey)
       if (nk !== rawKey) {
         data[nk] = data[nk] !== undefined ? newer(data[nk], v) : v
@@ -115,10 +121,14 @@ export function planSanitize(dir = FACTS_DIR) {
   }
 
   // Pass 2 — cross-file single source: move canonical keys to their one home, merge dups.
+  // For keys NOT in the ~20-key canonical map (the common case — gemma invents keys freely),
+  // RULE-based recategorisation by key shape: favourite_*/likes_* belong in preferences wherever
+  // they landed, sleep_*/habit_* in behaviour, goal_*/career_* in goals. Conservative: no rule
+  // match = stays put. This is Manvir's "in the wrong category" complaint, actually enforced.
   for (const [cat, data] of Object.entries(state)) {
     for (const key of Object.keys(data)) {
-      const home = CANONICAL_CATEGORY[key]
-      if (!home || home === cat) continue
+      const home = CANONICAL_CATEGORY[key] || ruleCategory(key)
+      if (!home || home === cat || !SAFELIST.has(home)) continue
       if (!state[home]) state[home] = {}
       state[home][key] = state[home][key] !== undefined ? newer(state[home][key], data[key]) : data[key]
       delete data[key]
@@ -127,6 +137,23 @@ export function planSanitize(dir = FACTS_DIR) {
   }
 
   return { state, changes }
+}
+
+// Test residue: junior_e2e_test, test_fact, e2e_check… — never real memory.
+const TEST_KEY_RX = /(^|_)(e2e|test|dummy|sample)(_|$)/i
+
+// Key-shape → home category. Order matters (first hit wins); no match = null (leave in place).
+const CATEGORY_RULES = [
+  [/^(favourite|fav)_|_(favourite|fav)$|^(likes|loves|prefers|prefer(red)?)_/, 'preferences'],
+  [/^(sleep|wake|habit|routine|usually|display|brightness|music_habit)/,        'behaviour'],
+  [/^(goal|aim|ambition|career|plan)(_|$)/,                                     'goals'],
+  [/^(meeting|class|lecture|timetable|exam)(_|$)/,                              'schedule'],
+  [/^(laptop|phone_model|device|os|editor_version|mac|setup)(_|$)/,             'technology'],
+]
+function ruleCategory(key) {
+  const k = String(key).toLowerCase()
+  for (const [re, home] of CATEGORY_RULES) if (re.test(k)) return home
+  return null
 }
 
 // Apply the sanitised state to disk. Returns the change list.

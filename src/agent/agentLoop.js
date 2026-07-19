@@ -858,6 +858,33 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
         }
         return `${cat.name} needs a couple of settings — open Settings → Connectors in the app, tap ${cat.name}, and fill them in there.`
       }
+      // CLEAN YOUR MEMORY — run the full hygiene pass now (nightly does it automatically).
+      if (/^\s*(?:junior[,: ]+)?(?:clean|tidy|organi[sz]e|dedupe?|fix)\s+(?:up\s+)?(?:your|the|my)\s+memor(?:y|ies)\s*\.?\s*$/i.test(nMsg)) {
+        const { runMemoryHygiene } = await import('../memory/dedupMerge.js')
+        const r = await runMemoryHygiene({ apply: true })
+        const bits = []
+        if (r.sanitize.length) bits.push(`${r.sanitize.length} cleanup${r.sanitize.length > 1 ? 's' : ''} (${r.sanitize.slice(0, 4).join(', ')}${r.sanitize.length > 4 ? '…' : ''})`)
+        if (r.merged.length) bits.push(`merged ${r.merged.map(m => `${m.dropped} into ${m.kept}`).join(', ')}`)
+        if (r.possible.length) bits.push(`flagged ${r.possible.map(p => `${p.a}/${p.b}`).join(', ')} as possible duplicates — say "merge memory ${r.possible[0].a} and ${r.possible[0].b}" if they're the same thing`)
+        return bits.length ? `Memory tidied: ${bits.join('; ')}.` : `Memory's already clean — no duplicates, no junk.`
+      }
+      // MERGE MEMORY X AND Y — the "[Merge them]" button / explicit voice merge.
+      const mm = nMsg.match(/^\s*(?:junior[,: ]+)?merge\s+memor(?:y|ies)\s+([\w]+)\s+(?:and|with|into)\s+([\w]+)\s*\.?\s*$/i)
+      if (mm) {
+        const { mergePair } = await import('../memory/dedupMerge.js')
+        const fsMod = await import('fs'); const os = await import('os'); const p = await import('path')
+        const dir = p.join(os.homedir(), '.junior', 'memory', 'facts')
+        let done = null
+        for (const cat of ['personal', 'preferences', 'behaviour', 'goals', 'schedule', 'communication', 'technology', 'work_environment', 'misc']) {
+          try {
+            const d = JSON.parse(fsMod.readFileSync(p.join(dir, `${cat}.json`), 'utf8'))
+            if (d[mm[1]] !== undefined && d[mm[2]] !== undefined) { done = await mergePair(cat, mm[1], mm[2]); break }
+          } catch {}
+        }
+        if (!done) return `I couldn't find both "${mm[1]}" and "${mm[2]}" in the same place — maybe one was already merged.`
+        return done.ok ? `Merged — kept "${done.kept}", folded "${done.dropped}" into it (old value saved in its history).`
+                       : `Couldn't merge those: ${done.error}`
+      }
       // PENDING TOKEN CAPTURE — the very next paste after "connect X" completes it.
       try {
         const fsMod = await import('fs'); const os = await import('os'); const p = await import('path')

@@ -79,6 +79,34 @@ function readIndex() {
   try { return JSON.parse(fs.readFileSync(INDEX_FILE, 'utf8')) } catch { return {} }
 }
 
+// CLOSED category vocabulary. gemma names categories freely ("food_prefs", "life", "misc_info")
+// and resolveFilePath used to auto-create a file for EVERY invention — that's Manvir's "wrong
+// category" complaint compounding forever. Now: known categories (+aliases) resolve; anything
+// else lands in 'misc' — one predictable place to review, not an ever-growing sprawl.
+const ALLOWED_CATEGORIES = new Set([
+  'personal', 'preferences', 'behaviour', 'goals', 'schedule',
+  'people', 'relationships', 'communication', 'technology', 'work_environment', 'misc',
+])
+const CATEGORY_ALIASES = {
+  behavior: 'behaviour', habits: 'behaviour', habit: 'behaviour', routine: 'behaviour',
+  preference: 'preferences', prefs: 'preferences', likes: 'preferences', favourites: 'preferences', favorites: 'preferences',
+  goal: 'goals', plans: 'goals', career: 'goals',
+  person: 'people', contacts: 'people', family: 'relationships', relationship: 'relationships',
+  work: 'work_environment', job: 'work_environment', office: 'work_environment',
+  tech: 'technology', devices: 'technology', device: 'technology',
+  identity: 'personal', profile: 'personal', info: 'personal', about: 'personal',
+  calendar: 'schedule', events: 'schedule', timetable: 'schedule',
+}
+export function canonCategory(category) {
+  const c = String(category || '').toLowerCase().trim().replace(/[\s-]+/g, '_')
+  if (ALLOWED_CATEGORIES.has(c)) return c
+  if (CATEGORY_ALIASES[c]) return CATEGORY_ALIASES[c]
+  // singular/plural forgiveness before giving up
+  if (ALLOWED_CATEGORIES.has(c + 's')) return c + 's'
+  if (c.endsWith('s') && ALLOWED_CATEGORIES.has(c.slice(0, -1))) return c.slice(0, -1)
+  return 'misc'
+}
+
 function resolveFilePath(category) {
   const index = readIndex()
   if (index[category]) {
@@ -110,7 +138,9 @@ function writeFactFile(filePath, data) {
 // value is stored as { value, source, confidence, last_updated, ttl_days, expires_at }
 
 export function writeFact(category, key, value, options = {}) {
-  const ttl = options.ttl_days ?? DEFAULT_TTL[category] ?? 365
+  if (value == null) return null                       // a null "fact" is noise, never memory
+  const cat = canonCategory(category)                  // closed vocab — unknown categories → misc
+  const ttl = options.ttl_days ?? DEFAULT_TTL[cat] ?? 365
   const now = new Date()
   const entry = {
     value,
@@ -121,11 +151,29 @@ export function writeFact(category, key, value, options = {}) {
     expires_at:   addDays(now, ttl).toISOString(),
   }
 
-  const filePath = resolveFilePath(category)
+  const filePath = resolveFilePath(cat)
   const data = readFactFile(filePath)
   // Merge into the existing key for this fact instead of minting a near-duplicate —
   // the extractor wrote favourite_fruit next to favourite_test_fruit ("test" dropped).
   const target = fuzzyMatchKey(Object.keys(data), key) || canonKey(key)
+  // TRUST GUARD — a USER-stated fact is never silently clobbered by a lower-trust source
+  // (mined conversation guess, observer inference). The newcomer lands in history instead,
+  // so nothing is lost but the truth stays on top. User→user updates overwrite normally.
+  const existing = data[target]
+  if (existing && typeof existing === 'object' && existing.source === 'user' && entry.source !== 'user') {
+    existing.history = [...(existing.history || []), {
+      value, source: entry.source, ts: entry.last_updated,
+    }].slice(-3)
+    writeFactFile(filePath, data)
+    return existing
+  }
+  // Overwriting? Keep the old value in history so a bad update is reversible.
+  if (existing && typeof existing === 'object' && existing.value !== undefined && String(existing.value) !== String(value)) {
+    entry.history = [...(existing.history || []), {
+      value: existing.value, source: existing.source, ts: existing.last_updated,
+    }].slice(-3)
+    if (existing.aliases) entry.aliases = existing.aliases
+  }
   data[target] = entry
   writeFactFile(filePath, data)
   return entry
@@ -171,6 +219,8 @@ export function pruneExpiredFacts() {
 // Returns false if the key/value looks like a command artifact, not a real fact.
 
 export function validateFact(key, value) {
+  if (value == null) return false                      // null/undefined is not a fact
+
   // reject action verb objects (command artifacts like {action:"open"})
   if (value && typeof value === 'object' && typeof value.action === 'string') return false
 

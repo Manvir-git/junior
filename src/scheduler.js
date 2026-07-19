@@ -748,17 +748,34 @@ schedule('50 20 * * *', async () => {   // 20:50 UTC ≈ 02:20 IST
   }
 })
 
-// ── Memory sanitizer — nightly 2:50 IST ───────────────────────────────────────
-// Idempotent invariant enforcer: drops garbage/command-artifacts, normalises key spelling,
-// keeps each canonical fact in ONE category, prunes expired. Defense-in-depth so the fact store
-// stays clean even if a bad write slips through. Safe — only cleans, never invents data.
+// ── Memory hygiene — nightly 2:50 IST ─────────────────────────────────────────
+// The full self-cleaning pass: sanitize rules (garbage/nulls/test-residue/episodic logs dropped,
+// keys normalised, one-fact-one-home incl. rule-based recategorisation) THEN the semantic dedup
+// sweep (synonym-groups + value-equality + embeddings merge same-fact-different-name entries;
+// borderline pairs get REPORTED for Manvir to decide, never guessed). Auditable via
+// ~/.junior/memory_hygiene_log.jsonl. Safe — only cleans/merges, never invents data.
 schedule('50 21 * * *', async () => {   // 21:20 UTC ≈ 02:50 IST
   try {
-    const { sanitizeMemory } = await import('./memory/sanitizeMemory.js')
-    const changes = sanitizeMemory({ apply: true })
-    if (changes.length) console.log(`[scheduler] memory sanitized — ${changes.length} fixes: ${changes.slice(0, 8).join(', ')}`)
+    const { runMemoryHygiene } = await import('./memory/dedupMerge.js')
+    const r = await runMemoryHygiene({ apply: true })
+    const n = r.sanitize.length + r.merged.length
+    if (n) console.log(`[scheduler] memory hygiene — ${r.sanitize.length} fixes, ${r.merged.length} merges, ${r.possible.length} flagged: ${[...r.sanitize.slice(0, 5), ...r.merged.map(m => `merge ${m.dropped}→${m.kept}`)].join(', ')}`)
+    // Possible duplicates → ONE decision card (buttons), not silence and not a guess.
+    if (r.possible.length) {
+      const { deliver } = await import('./utils/deliver.js')
+      const p = r.possible[0]
+      await deliver(
+        `While tidying my memory I found entries that might be the same thing: "${p.a}" and "${p.b}" (${p.cat}). Want me to merge them?`,
+        { topic: 'system health', title: 'Junior · memory', blocks: [{
+          type: 'question', question: `Merge "${p.a}" and "${p.b}"?`,
+          options: [
+            { label: 'Merge them', command: `merge memory ${p.a} and ${p.b}` },
+            { label: 'Keep both', command: null },
+          ],
+        }] }).catch(() => {})
+    }
   } catch (e) {
-    console.warn('[scheduler] sanitizeMemory error:', e.message)
+    console.warn('[scheduler] memory hygiene error:', e.message)
   }
 })
 
