@@ -54,7 +54,17 @@ const upload = multer({ dest: AUDIO_DIR, limits: { fileSize: 10 * 1024 * 1024 } 
 // trust Cloudflare / nginx proxy so rate-limiter uses real IP not tunnel IP
 app.set('trust proxy', 1)
 app.use(helmet())
-app.use(cors())
+// CORS is a BROWSER control. Junior's clients are the native app (sends no Origin, unaffected) and
+// the local HUD (server-side proxy, no browser CORS). So only same-machine browser origins are
+// allowed to make credentialed cross-origin calls; a random website a victim visits cannot script
+// their browser into calling this API. Requests with no Origin (native app, curl) pass through.
+app.use(cors({
+  origin(origin, cb) {
+    if (!origin) return cb(null, true)                       // native app / server-to-server
+    if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return cb(null, true)
+    return cb(null, false)                                    // reject the CORS reflection; no error thrown
+  },
+}))
 // Default express.json() caps bodies at 100kb — too small for our real payloads:
 // base64 face photos (/faces/upload), device state blobs (/phone/backup) and batched
 // WhatsApp/iMessage message dumps (/iphone/sensor). Match the 10MB media ceiling above
@@ -269,6 +279,36 @@ app.get('/memory', auth, async (req, res) => {
 // no actual use doesn't keep it pinned — it loads once on the startup pre-warm, then unloads on
 // its own keep_alive until the first real message. Active use re-arms the warm window.
 let lastBrainUse = 0
+
+// Deterministic message-KIND classifier — drives per-type formatting in the apps. Order matters:
+// most-specific first. Cheap regexes on the command+reply, never a model call.
+function classifyMsgKind(cmd = '', reply = '') {
+  const c = String(cmd).toLowerCase(), r = String(reply).toLowerCase()
+  // FILE/FOLDER LISTING format FIRST — "X — N items:" header or numbered *name* rows each followed
+  // by a /path line (findFile + folderListing output). Must beat the media/music regexes so a
+  // Desktop full of screenshots still renders as a tappable file list, not a "media" bubble.
+  if (/^.+ — \d+ items?(?: \(showing \d+\))?:/m.test(reply)
+      || (/^\s*\d+\.\s*\*[^*]+\*.*$/m.test(reply) && /^\s*\/[^\n]+$/m.test(reply))) return 'files'
+  if (/screenshot|recording|📤|🎥|\[\+?img/i.test(c + ' ' + r) || /\/media\//.test(reply)) return 'media'
+  if (/▶|⏸|⏹|playing|paused|skipped|volume|♪|playlist/i.test(r) || /^(play|pause|resume|stop|next)\b/.test(c)) return 'music'
+  if (/morning brief|daily brief|यह रहा.*brief|here'?s your (day|brief)/i.test(r)) return 'brief'
+  if (/found \d+ file|saved to|file written|folder —|\.pdf|\.docx?\b|items? on your desktop/i.test(r)) return 'files'
+  if ((/news|headline|top stories/i.test(c) && r.length > 80) || /^today'?s top headlines:/i.test(r) || /^i can't verify claims myself, but here's what news sources/i.test(r)) return 'news'
+  if (/\bstorage\b|disk space|space (left|free)|gb free/i.test(c)) return 'storage'
+  if (/system (check|status)|full system|check (my|the) (mac|system)|\b(mac(book)?|iphone(\s*(13|x|\d+))?|device)s?\s+status\b/i.test(c)) return 'system'
+  if (/°c|°f|humidity|rain chance|forecast/i.test(r)) return 'weather'
+  if (/recent calls|missed|↙|↗|call log/i.test(r)) return 'calls'
+  if (/how (did|long|much).*(sleep|slept)|sleep (chart|data|hours|score|last night)|how did i sleep|मेरी नींद/i.test(c) || /you slept \d|sleep: \d+h|(?:this week|over the last \w+) you(?:'re| )averag/i.test(r)) return 'sleep'
+  if (/\b(?:health|vitals?|heart\s*rate|resting|hrv|steps?|blood\s*oxygen|spo2)\b/i.test(c) && /\b(?:how|show|my|report|chart|trend|snapshot|status|today|check|data|stats?|doing|latest)\b/i.test(c) || /^here's where you're at right now:/i.test(r)) return 'health'
+  if (/\bworkout|exercise\b/i.test(c) || /your most recent workout|workouts? logged|don't have any workouts/i.test(r)) return 'workouts'
+  if (/\bbattery\b|charge (left|remaining)/i.test(c) || (/battery/i.test(r) && /\d+\s?%/.test(r) && r.length < 250)) return 'battery'
+  if (/\bwi-?fi\b|which network|network name|\bssid\b/i.test(c)) return 'wifi'
+  if (/\bcompare\b|difference between|\bvs\.?\b/i.test(c) && /\n\s*\|.+\|/.test(reply)) return 'compare'
+  if (/whatsapp|imessage|sent to|compose box|dry-run/i.test(r)) return 'message'
+  if (/\d+\s?%|battery|disk|wifi|storage|gb free|volume/i.test(r) && r.length < 120) return 'system'
+  if (/https?:\/\//.test(reply)) return 'web'
+  return 'chat'
+}
 
 function appendChat(role, content, meta = {}) {
   lastBrainUse = Date.now()
@@ -610,8 +650,31 @@ app.post('/command', auth, async (req, res) => {
     const chatMeta = {}
     if (topic) chatMeta.topic = topic
     if (rich.blocks.length) chatMeta.blocks = rich.blocks
+    // KIND tag — deterministic message-type so the apps can render each kind with its own layout
+    // (music row, file list, brief card…) instead of undifferentiated text walls (Manvir's ask).
+    chatMeta.category = classifyMsgKind(message_, finalReply)
+    // ACTIVE-FILE context: any files-reply remembers its paths, so "send it to X" / "open it" later
+    // acts on THE file just discussed — no re-finding, no ambiguity.
+    if (chatMeta.category === 'files') {
+      try {
+        const paths = [...finalReply.matchAll(/^\s*(\/[^\n]+?\.[A-Za-z0-9]{1,6})\s*$/gm)].map(m => m[1])
+        if (paths.length) {
+          const { loadState, saveState } = await import('../agent/state.js')
+          const st = loadState(); st.lastFiles = paths.slice(0, 10); st.lastFile = paths[0]; saveState(st)
+        }
+      } catch {}
+    }
+    // STRUCTURED CARD — the per-kind styled bubble payload (sleep chart, live music box,
+    // battery/wifi tiles, weather, calls, news rows, compare table, payment approval, gallery).
+    // Deterministic real-data builders; null → the reply renders as before. Rides in history +
+    // SSE + HTTP response so live replies AND reloaded history draw the same card.
+    try {
+      const { buildCard } = await import('./cards.js')
+      const card = await buildCard(chatMeta.category, message_, finalReply, rich.blocks)
+      if (card) chatMeta.card = card
+    } catch (e) { console.warn('[cards]', e.message) }
     appendChat('assistant', finalReply, chatMeta)
-    sendToPhone('llm_done', { reply: finalReply, blocks: rich.blocks.length ? rich.blocks : undefined })
+    sendToPhone('llm_done', { reply: finalReply, blocks: rich.blocks.length ? rich.blocks : undefined, category: chatMeta.category, card: chatMeta.card })
     maybePushReply(finalReply, { source, sourceDevice })   // lock-screen push when app is backgrounded
     // LEARN from every exchange, async (adds zero latency): the model checks "do I already
     // know what he just told me?" and saves what's new; the raw utterance also lands in
@@ -621,7 +684,7 @@ app.post('/command', auth, async (req, res) => {
       .catch(e => console.warn('[learner] failed:', e.message))
     // blocks is ALWAYS an array — the app's card renderer got `undefined` on most replies and
     // rendered cards inconsistently ("sometimes cards appear, sometimes they don't").
-    res.json({ reply: finalReply, blocks: rich.blocks, topic: topic || undefined })
+    res.json({ reply: finalReply, blocks: rich.blocks, topic: topic || undefined, category: chatMeta.category, card: chatMeta.card })
   } catch (e) {
     const errMsg = e.name === 'TimeoutError' ? 'Took too long — try a simpler request.' : `Error: ${e.message}`
     appendChat('assistant', errMsg)
@@ -1045,6 +1108,25 @@ app.get('/config/sarvam-key', auth, (req, res) => {
   res.json({ key })
 })
 
+// ── Endpoint discovery — lets an ALREADY-PAIRED phone self-heal its off-Wi-Fi route.
+// A phone paired before PUBLIC_BASE_URL was set only knows the LAN/.local address (dead on
+// cellular). Whenever it CAN reach the Mac (i.e. on Wi-Fi), it fetches this and caches the
+// public tunnel URL as its fallback — so leaving Wi-Fi next time just works, no re-pairing.
+app.get('/config/endpoints', auth, async (_req, res) => {
+  try {
+    const os = await import('os')
+    const port = process.env.JUNIOR_PORT || 4521
+    const lanIps = []
+    for (const addrs of Object.values(os.networkInterfaces())) {
+      for (const a of addrs || []) if (a.family === 'IPv4' && !a.internal) lanIps.push(a.address)
+    }
+    let mdns = ''
+    try { mdns = os.hostname().replace(/\.local$/i, '') + '.local' } catch {}
+    const lanURLs = [...(mdns ? [`http://${mdns}:${port}`] : []), ...lanIps.map(ip => `http://${ip}:${port}`)]
+    res.json({ public: process.env.PUBLIC_BASE_URL || '', lan: lanURLs })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 // ── Setup mode (X-ears / 13-music split) — synced to both phones ──────────────
 // GET returns the current global mode; POST sets it (either phone toggles → both pick it up on poll).
 app.get('/setup/mode', auth, async (req, res) => {
@@ -1087,6 +1169,151 @@ app.post('/setup/import-passwords', auth, async (req, res) => {
     const n = await importPasswordCsv(csv)
     res.json({ ok: true, imported: n })
   } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// What Junior needs — the self-describing requirements list (required/recommended/optional, why,
+// how-to, satisfied?). The setup page renders it; Junior also asks for a missing one when a task needs it.
+app.get('/setup/requirements', auth, async (_req, res) => {
+  try { const { checkRequirements } = await import('../config/requirements.js'); res.json(checkRequirements()) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/setup/requirement', auth, async (req, res) => {
+  try {
+    const { saveRequirementValue } = await import('../config/requirements.js')
+    res.json(saveRequirementValue(req.body?.field, req.body?.value))
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Pair-your-phone: the setup page shows this so a fresh phone app connects to THIS Mac with
+// THIS install's token (never the developer's). Auth-gated + served only via the local HUD,
+// so the token is revealed only to the owner on localhost — exactly what the phone needs.
+app.get('/setup/pairing', auth, async (_req, res) => {
+  try {
+    const os = await import('os')
+    const port = process.env.JUNIOR_PORT || 4521
+    const nets = os.networkInterfaces()
+    const lanIps = []
+    for (const addrs of Object.values(nets)) {
+      for (const a of addrs || []) {
+        if (a.family === 'IPv4' && !a.internal) lanIps.push(a.address)
+      }
+    }
+    // Prefer a private-range LAN address (what a phone on the same Wi-Fi reaches).
+    lanIps.sort(a => (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a) ? -1 : 1))
+    // mDNS hostname FIRST — a raw IP breaks every time DHCP reshuffles (it did today: .78 → .81 and
+    // the phone silently lost the Mac). <hostname>.local follows the machine across IP changes.
+    let mdns = ''
+    try { mdns = os.hostname().replace(/\.local$/i, '') + '.local' } catch {}
+    const lanURLs = [...(mdns ? [`http://${mdns}:${port}`] : []), ...lanIps.map(ip => `http://${ip}:${port}`)]
+    // Remote (tunnel) URL for far-away access — required to reach the Mac off-Wi-Fi (no magic:
+    // without same-network OR this tunnel there is no route to the Mac). Set PUBLIC_BASE_URL to
+    // your cloudflared hostname (e.g. https://yourname.example.com).
+    const remote = process.env.PUBLIC_BASE_URL || ''
+    const primary = lanURLs[0] || remote || `http://localhost:${port}`
+    const token = process.env.JUNIOR_API_TOKEN || ''
+    // The QR/clipboard link carries BOTH: base (LAN, fast on same Wi-Fi) and remote (tunnel, works
+    // anywhere). The app stores both and uses whichever is reachable.
+    const q = new URLSearchParams({ base: primary, token })
+    if (remote && remote !== primary) q.set('remote', remote)
+    const pairingLink = `junior://pair?${q.toString()}`
+    let qrDataURI = ''
+    try { const QR = (await import('qrcode')).default; qrDataURI = await QR.toDataURL(pairingLink, { margin: 1, width: 260 }) } catch (e) { console.warn('[pairing] qr:', e.message) }
+    res.json({ lanURLs, remote, token, primary, pairingLink, qrDataURI })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Serve a tool artifact (screenshot / generated image) so it can appear IN the chat. The 24-byte
+// random token IS the capability (no Bearer — so the phone's AsyncImage can load it directly); the
+// registry is in-memory + 15-min TTL, so a token can't be guessed or replayed later.
+// ── Live music box ────────────────────────────────────────────────────────────
+// The phone's now-playing bubble polls this to animate progress + reflect
+// pause/skip done anywhere. Read-only AppleScript — never launches or pauses a player.
+app.get('/music/now', auth, async (req, res) => {
+  try {
+    const { musicNow } = await import('./cards.js')
+    res.json(await musicNow())
+  } catch (e) { res.json({ state: 'stopped', error: e.message }) }
+})
+
+// Artwork of the current Apple Music track. Unauthenticated like /media/:token —
+// AsyncImage can't send headers; album art is not sensitive. Cached per track on disk.
+app.get('/music/artwork/current.jpg', async (req, res) => {
+  try {
+    const { currentArtworkFile } = await import('./cards.js')
+    const file = await currentArtworkFile()
+    if (!file) return res.status(404).end()
+    res.set('Cache-Control', 'public, max-age=600')
+    res.type('image/jpeg').send(await fs.readFile(file))
+  } catch { res.status(404).end() }
+})
+
+app.get('/media/:token', async (req, res) => {
+  try {
+    const { resolveMedia } = await import('../tools/mediaRegistry.js')
+    const m = resolveMedia(req.params.token)
+    if (!m) return res.status(404).json({ error: 'not found or expired' })
+    const buf = await (await import('fs')).promises.readFile(m.path)
+    // ?dl=1 → download-to-device instead of inline render (the app's "save this" long-press uses it)
+    if (req.query.dl) res.set('Content-Disposition', `attachment; filename="${m.path.split('/').pop()}"`)
+    res.type(m.contentType).send(buf)
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Meeting/call notes — POST a transcript, get structured notes back (and optionally delivered).
+// The phone records a session, transcribes it (Sarvam/Groq/on-device), and posts the text here.
+app.post('/meeting/summarize', auth, async (req, res) => {
+  try {
+    const transcript = String(req.body?.transcript || '')
+    if (transcript.trim().length < 20) return res.status(400).json({ error: 'transcript too short' })
+    const { meetingNotesFromTranscript, renderMeetingNotes } = await import('../features/meetingNotes.js')
+    const notes = await meetingNotesFromTranscript(transcript, { title: req.body?.title || '', source: req.body?.source || 'phone', now: new Date().toISOString() })
+    const markdown = renderMeetingNotes(notes)
+    if (req.body?.deliver) {
+      try { const { deliver } = await import('../utils/deliver.js'); await deliver(markdown, { topic: 'meeting', title: notes.title || 'Meeting notes' }) } catch {}
+    }
+    res.json({ ok: true, notes, markdown })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// ── Feature connectors — Junior's own capabilities, toggleable, each with a settings schema ──
+app.get('/features', auth, async (_req, res) => {
+  try { const { listFeatures } = await import('../config/features.js'); res.json({ features: listFeatures() }) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.get('/features/:id', auth, async (req, res) => {
+  try { const { getFeature } = await import('../config/features.js'); const f = getFeature(req.params.id); f ? res.json(f) : res.status(404).json({ error: 'unknown feature' }) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/features/:id/toggle', auth, async (req, res) => {
+  try { const { setFeatureEnabled } = await import('../config/features.js'); res.json(setFeatureEnabled(req.params.id, !!req.body?.enabled)) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/features/:id/setting', auth, async (req, res) => {
+  try { const { saveFeatureSetting } = await import('../config/features.js'); res.json(saveFeatureSetting(req.params.id, req.body?.key, req.body?.value)) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+// Feature actions (halt/resume/reset/unlock/status) — routed to the feature's real controls.
+app.post('/features/:id/action', auth, async (req, res) => {
+  const { id } = req.params
+  const action = String(req.body?.action || '')
+  try {
+    if (id === 'stocks') {
+      const s = await import('../stocks.js')
+      if (action === 'halt')   return res.json({ ok: true, ...(await s.haltTradebot()) })
+      if (action === 'resume') return res.json({ ok: true, ...(await s.resumeTradebot()) })
+      if (action === 'status') { const st = await s.buildStocks('longterm', null).catch(() => null); return res.json({ ok: true, mode: st?.account?.mode || 'paper', realLocked: st?.account?.realLocked ?? true }) }
+      if (action === 'reset')  { const r = s.resetPaper ? await s.resetPaper() : { ok: false, error: 'reset not supported by the tradebot' }; return res.json(r) }
+      if (action === 'unlock-real') {
+        // Real trading is HARD-gated: never flip from here. Report the gate status and what's needed.
+        const gate = s.realTradingGate ? await s.realTradingGate() : null
+        return res.json({ ok: false, locked: true,
+          message: gate?.ready
+            ? 'Readiness gate passed. To enable real money, add your broker details in the tradebot and confirm there — Junior will still ask before every real order.'
+            : `Real trading stays locked. It unlocks only after a paper track record (currently ${gate?.trackDays ?? 0} days). This is a safety guardrail.` })
+      }
+    }
+    return res.status(400).json({ ok: false, error: `no action "${action}" for feature "${id}"` })
+  } catch (e) { res.status(500).json({ ok: false, error: e.message }) }
 })
 
 // ── Connectors (MCP) — one-click add/remove/toggle, Cowork-style ──────────────
@@ -1747,6 +1974,34 @@ app.get('/livetask/current', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
+// ── Approval QUEUE — several gates can hang at once; answer any of them later, in any order ──
+// GET /approvals → every pending gate (id, title, question, kind, age). POST /approvals/respond
+// { id?, verdict, value? } → resolve one (id omitted = newest); { all: 'approve'|'deny' } → all.
+app.get('/approvals', auth, async (req, res) => {
+  try {
+    const { pendingApprovals } = await import('../tools/screen/approvalGate.js')
+    const rows = pendingApprovals().map(a => ({
+      id: a.id, title: a.title || 'Junior needs your OK', question: a.prompt, kind: a.kind,
+      park: !!a.park, ageSec: Math.round((Date.now() - (a.ts || Date.now())) / 1000),
+    })).sort((a, b) => b.ageSec - a.ageSec)
+    res.json({ approvals: rows })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/approvals/respond', auth, async (req, res) => {
+  try {
+    const { resolveApproval, pendingApprovals } = await import('../tools/screen/approvalGate.js')
+    const b = req.body || {}
+    if (b.all === 'approve' || b.all === 'deny') {
+      const ids = pendingApprovals().map(a => a.id)
+      for (const id of ids) resolveApproval({ id, decision: b.all })
+      return res.json({ ok: true, resolved: ids.length, verdict: b.all })
+    }
+    const verdict = String(b.verdict) === 'deny' ? 'deny' : 'approve'
+    const r = resolveApproval({ id: b.id || null, decision: verdict, value: b.value ?? null })
+    res.json({ ok: r.ok, id: r.id, verdict })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 app.post('/livetask/respond', auth, async (req, res) => {
   try {
     const verdict = String(req.body?.verdict) === 'deny' ? 'deny' : 'approve'
@@ -1977,6 +2232,34 @@ app.get('/chat', auth, async (req, res) => {
   } catch (e) {
     res.status(500).json({ error: e.message })
   }
+})
+
+// DELETE ONE message — from the visible chat AND the model's rolling context (Manvir: a deleted
+// message must not pollute Junior's thinking). Matched by exact ts+role; content prefix scrubs the
+// state.conversation copy (that store has no ts).
+app.delete('/chat/message', auth, async (req, res) => {
+  try {
+    const { ts, role, content } = req.body || {}
+    if (!ts || !role) return res.status(400).json({ error: 'need ts + role' })
+    const chatFile = FILES.MOBILE_CHAT
+    const raw = await fs.readFile(chatFile, 'utf-8').catch(() => '')
+    const lines = raw.trim().split('\n').filter(Boolean)
+    const kept = lines.filter(l => {
+      try { const m = JSON.parse(l); return !(m.ts === ts && m.role === role) } catch { return true }
+    })
+    await fs.writeFile(chatFile, kept.length ? kept.join('\n') + '\n' : '')
+    // scrub the model context too
+    if (content) {
+      try {
+        const { loadState, saveState } = await import('../agent/state.js')
+        const st = loadState()
+        const pre = String(content).slice(0, 80)
+        st.conversation = (st.conversation || []).filter(m => !(m.role === role && String(m.content || '').startsWith(pre)))
+        saveState(st)
+      } catch {}
+    }
+    res.json({ ok: true, removed: lines.length - kept.length })
+  } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
 // Clear the DISPLAYED chat + the model's rolling context together. The Controls-panel "Clear
@@ -2237,6 +2520,33 @@ app.post('/music/nowplaying', auth, async (req, res) => {
       source:    `apple_music:${deviceId ?? 'phone'}`,
       updatedAt: timestamp || new Date().toISOString(),
     })
+    // EVENT-DRIVEN device state (kills the cross-device transport lag): the phone fires this the
+    // INSTANT playback flips (MP state-change observer), so stamp the per-device nowPlaying + lastSeen
+    // FRESH here too — musicNow()/cards read context.devices[id].nowPlaying, which was previously fed
+    // ONLY by the 5-min /iphone/sensor push. Now "who's playing" is known within ~1s, so pause/next
+    // target the right device immediately.
+    const npId = deviceId ?? 'phone'
+    if (npId !== 'mac') {
+      try {
+        let activity = {}
+        try { activity = JSON.parse(await fs.readFile(FILES.CURRENT_ACTIVITY, 'utf-8')) } catch {}
+        activity.context = activity.context ?? {}
+        activity.context.devices = activity.context.devices ?? {}
+        const prev = activity.context.devices[npId] ?? {}
+        const ts = timestamp || new Date().toISOString()
+        activity.context.devices[npId] = {
+          ...prev,
+          nowPlaying: title
+            ? { title, artist: artist ?? null, state: playing ? 'playing' : 'paused', app: prev.nowPlaying?.app ?? 'Music' }
+            : null,
+          lastSeen: ts,
+          online: true,
+        }
+        activity.updatedAt = ts
+        await fs.writeFile(FILES.CURRENT_ACTIVITY, JSON.stringify(activity, null, 2))
+        try { upsertDevice(npId, { reachable: true, lastSeen: ts }) } catch {}
+      } catch (e) { console.warn('[music/nowplaying] device stamp failed:', e.message) }
+    }
     console.log(`[music/nowplaying] ${deviceId ?? 'phone'}: ${playing ? '▶' : '⏸'} ${title ? `"${title}" — ${artist}` : '(nothing)'}`)
     res.json({ ok: true })
   } catch (err) {
@@ -3285,7 +3595,7 @@ app.get('/stats', auth, async (req, res) => {
 
 app.post('/iphone/sensor', auth, async (req, res) => {
   try {
-    const { health, location, battery, sampledAt } = req.body || {}
+    const { health, location, battery, sampledAt, storage, nowPlaying, workouts } = req.body || {}
     const deviceId   = req.body.device_id || req.body.device || req.body.sourceDevice || req.body.deviceId || 'iphone_unknown'
     const deviceRole = req.body.role || 'unknown'
     const heartbeat  = !!req.body.heartbeat
@@ -3361,15 +3671,50 @@ app.post('/iphone/sensor', auth, async (req, res) => {
           if (snap.sleep.startTime) d.sleepStart = snap.sleep.startTime
           if (snap.sleep.endTime)   d.sleepEnd = snap.sleep.endTime
         }
+        // SLEEP BACKFILL — the app sends the last 14 nights from HealthKit once a day, so
+        // history exists beyond "since this endpoint was fixed" (the watch had it all along).
+        // Only fills days that are missing/empty — the live push above stays authoritative for today.
+        if (Array.isArray(health.sleepHistory)) {
+          for (const n of health.sleepHistory.slice(0, 31)) {
+            if (!n?.date || n.asleepMinutes == null) continue
+            const e = hist[n.date] ?? {}
+            if (e.sleepMinutes == null) {
+              e.sleepMinutes = n.asleepMinutes
+              if (n.startTime) e.sleepStart = n.startTime
+              if (n.endTime)   e.sleepEnd   = n.endTime
+              e.updatedAt = e.updatedAt ?? new Date().toISOString()
+              hist[n.date] = e
+            }
+          }
+        }
         d.updatedAt = new Date().toISOString()
         hist[day] = d
         await fs.writeFile(HH_FILE, JSON.stringify(hist, null, 2))
       } catch {}
     }
 
+    // WORKOUTS — the phone sends recent HealthKit workouts; merge into workouts.json
+    // (id-keyed, newest first, cap 40) so the workout card/answer has real sessions.
+    if (Array.isArray(workouts) && workouts.length) {
+      try {
+        const WK_FILE = path.join(JUNIOR_HOME, 'workouts.json')
+        let existing = []
+        try { existing = JSON.parse(await fs.readFile(WK_FILE, 'utf-8')) } catch {}
+        const byId = new Map(existing.map(w => [w.id || w.start, w]))
+        for (const w of workouts) {
+          const id = w.id || w.start
+          if (!id) continue
+          byId.set(id, { id, type: w.type, start: w.start, durationMinutes: w.durationMinutes,
+                         calories: w.calories, distanceKm: w.distanceKm, avgHR: w.avgHR })
+        }
+        const merged = [...byId.values()].sort((a, b) => new Date(b.start) - new Date(a.start)).slice(0, 40)
+        await fs.writeFile(WK_FILE, JSON.stringify(merged, null, 2))
+      } catch (e) { console.warn('[workouts]', e.message) }
+    }
+
     // Device-keyed storage — supports multiple phones posting simultaneously.
     // Backward-compat: activity.context.iphone stays as alias for iphone_x / first portable.
-    if (location || battery || heartbeat) {
+    if (location || battery || heartbeat || storage || nowPlaying) {
       const sampleTs = sampledAt ?? now
       activity.context.devices = activity.context.devices ?? {}
       const existing = activity.context.devices[deviceId] ?? {}
@@ -3382,6 +3727,13 @@ app.post('/iphone/sensor', auth, async (req, res) => {
         battery: battery
           ? { level: battery.level, charging: battery.charging ?? false, lowPower: battery.lowPower ?? false }
           : (existing.battery ?? null),
+        // per-device system stats + local player, for the all-devices cards
+        storage: storage
+          ? { freeGB: storage.freeGB, totalGB: storage.totalGB ?? null }
+          : (existing.storage ?? null),
+        nowPlaying: nowPlaying
+          ? { title: nowPlaying.title, artist: nowPlaying.artist ?? null, state: nowPlaying.state ?? 'playing', app: nowPlaying.app ?? 'Music' }
+          : (existing.nowPlaying ?? null),
         lastSeen: sampleTs,
         lastHeartbeat: heartbeat ? sampleTs : (existing.lastHeartbeat ?? null),
         online: true,
@@ -3877,12 +4229,50 @@ app.use((err, req, res, next) => {
   return next(err)
 })
 
+// ── Junior's TASK BRAIN worker — the heartbeat that pursues queued/parked work when there's room ──
+// Lives in the API process only (one instance; it holds the agentLoop + SSE + deliver). Every 15s it
+// resumes parked tasks whose blocker cleared and starts the top-priority queued ones (≤3 at once, one
+// heavy 'browser' task at a time). Consequential steps still hit the approval gate → the approval queue.
+async function taskBrainRunner(task) {
+  try {
+    const agentLoop = await getAgentLoop()
+    const reply = await agentLoop(task.goal, 'taskbrain', { source: 'taskbrain' })
+    const { completeTask } = await import('../agent/taskBrain.js')
+    completeTask(task.id, { ok: true, result: String(reply || '').slice(0, 400) })
+    try {
+      const { deliver } = await import('../utils/deliver.js')
+      await deliver(`✓ Done — ${task.goal}\n${String(reply || '').slice(0, 300)}`, { topic: 'task', title: '🧠 Junior' })
+    } catch {}
+    try { sendToPhone('task', { kind: 'done' }) } catch {}
+  } catch (e) {
+    const { parkTask, completeTask } = await import('../agent/taskBrain.js')
+    if ((task.attempts || 0) >= 3) completeTask(task.id, { ok: false, result: String(e.message).slice(0, 120) })
+    else parkTask(task.id, { type: 'time', until: Date.now() + 60000, note: `retry: ${String(e.message).slice(0, 60)}` })
+  }
+}
+function startTaskBrain() {
+  const RESOURCE_RE = /\b(order|buy|shop|checkout|book|website|open .*\.(?:com|in)|browse|add to cart|purchase|log ?in to)\b/i
+  setInterval(async () => {
+    try {
+      const { tick } = await import('../agent/taskBrain.js')
+      const { pendingApprovals } = await import('../tools/screen/approvalGate.js')
+      const pendingIds = new Set(pendingApprovals().map(a => a.id))
+      await tick(taskBrainRunner, {
+        approvalDone: (ref) => !pendingIds.has(ref),                       // gate resolved → resume
+        resourceForGoal: (goal) => RESOURCE_RE.test(goal) ? 'browser' : null,
+      })
+    } catch (e) { console.warn('[taskBrain] tick error:', e.message) }
+  }, 15000)
+  console.log('[taskBrain] worker started (15s heartbeat)')
+}
+
 const PORT = process.env.JUNIOR_PORT || 4521
 app.listen(PORT, () => {
   console.log(`[api] Junior API running on port ${PORT}`)
   ensureRegistryExists()
   startRelayHeartbeat()
   drainRelayQueue()
+  startTaskBrain()
 
   // Connect to configured MCP servers (~/.junior/mcp_servers.json), then warm the tool-selection
   // embeddings so the first agentic query is fast.
@@ -3925,6 +4315,40 @@ app.listen(PORT, () => {
   setTimeout(() => pingGemma('pre-warmed — brain ready'), 6000)
   // Keep gemma hot so there's never a cold-load on a real request (Manvir wants it ready).
   setInterval(() => pingGemma('keep-warm'), 9 * 60 * 1000)   // re-warm just inside the 10m keep_alive
+
+  // ── WhatsApp SESSION watchdog — the semantic health check the self-healer lacked. The bridge
+  // PROCESS stays "online" while its web session dies (ready:false), and the re-link QR printed only
+  // to the pm2 log — it looped invisibly for two days once. Now: session down + QR available →
+  // DELIVER the QR image to the app chat (+push) so Manvir can save + scan from anywhere. 6h rate-limit.
+  const waWatch = async () => {
+    try {
+      const st = await fetch('http://127.0.0.1:3850/status', { signal: AbortSignal.timeout(5000) }).then(r => r.json()).catch(() => null)
+      if (!st || st.ready) return
+      const fss = await import('fs'); const os = await import('os')
+      const qrPath = `${os.homedir()}/.junior/wa_qr.png`
+      if (!fss.existsSync(qrPath)) return                       // no fresh QR yet (client still booting)
+      if (Date.now() - fss.statSync(qrPath).mtimeMs > 10 * 60 * 1000) return  // stale QR — don't send a dead code
+      const last = +(global._waQrNotifiedAt || 0)
+      if (Date.now() - last < 6 * 60 * 60 * 1000) return
+      global._waQrNotifiedAt = Date.now()
+      // ASK, don't assume (Manvir: QR needs a screen in front of you; the pairing CODE works from
+      // anywhere — "Link with phone number"). Buttons deliver whichever he picks, in THIS chat —
+      // WhatsApp itself is the thing that's down.
+      const msg = `⚠️ WhatsApp's web session has disconnected — it needs a re-link. Want the QR or a pairing code? (Code works from anywhere: WhatsApp ▸ Linked Devices ▸ "Link with phone number" — no screen needed in front of you.)`
+      const askBlocks = [{ type: 'question', question: 'How do you want to re-link WhatsApp?', options: [
+        { label: 'Pairing code', command: 'send me the whatsapp pairing code' },
+        { label: 'QR image',     command: 'send me the whatsapp qr' },
+      ] }]
+      try {
+        appendChat('assistant', msg, { blocks: askBlocks, category: 'system' })
+        sendToPhone('llm_done', { reply: msg, blocks: askBlocks })
+      } catch {}
+      try { maybePushReply('WhatsApp disconnected — open Junior chat and pick QR or pairing code to re-link.', { source: 'health', sourceDevice: 'mac' }) } catch {}
+      console.log('[wa-watchdog] session down → QR/code choice delivered to app chat')
+    } catch (e) { console.log('[wa-watchdog] check failed:', e.message) }
+  }
+  setTimeout(waWatch, 60 * 1000)
+  setInterval(waWatch, 10 * 60 * 1000)
 
   // Pre-warm Kokoro TTS so the first spoken reply doesn't pay the ~1.9s model load.
   setTimeout(async () => {

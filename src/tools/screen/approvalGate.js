@@ -13,24 +13,39 @@ const load = () => { try { return JSON.parse(fs.readFileSync(PENDING, 'utf8')) }
 const save = (o) => { try { fs.writeFileSync(PENDING, JSON.stringify(o)) } catch {} }
 
 function newId() { return `apr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}` }
+function defaultTitle(kind) {
+  return ({ password: 'Sign-in needs your OK', otp: 'One-time code needed', card: 'Payment needs your OK',
+            pay: 'Payment needs your OK', order: 'Order needs your OK', captcha: 'Captcha — needs you',
+            commit: 'Action needs your OK', choice: 'Junior needs you to pick' })[kind] || 'Junior needs your OK'
+}
+// Update-in-place: an already-registered approval's decision (set by the endpoint / voice / chat).
+// Lets the queue be answered later without the calling engine losing the record.
 
 // Ask permission and WAIT (default 90s). Returns { approved, value }.
 //   kind: 'password' | 'otp' | 'card' | 'captcha' | 'action'
 //   prompt: the human question. value: a value to fill on approve (e.g. a fetched OTP, or a
 //   captcha screenshot path). Resolution sets { decision:'approve'|'deny', value?: overrideValue }.
-export async function requestApproval({ kind = 'action', prompt, value = null, screenshot = null, waitSec = 90, blocks = null } = {}) {
+// `park: true` → this gate can HANG for later: the engine waits up to `parkHours` (default 6h) instead
+// of timing out in ~90s, so several tasks can queue up and Manvir approves them at his leisure. `title`
+// labels the queue row (e.g. "Order: AirPods Pro"). Only detachable/background tasks should park —
+// an inline /command that parks would hold the HTTP request open.
+export async function requestApproval({ kind = 'action', prompt, value = null, screenshot = null, waitSec = 90, blocks = null, title = null, park = false, parkHours = 6 } = {}) {
   const id = newId()
   const all = load()
-  all[id] = { id, kind, prompt, value, screenshot, ts: Date.now(), decision: null }
+  if (park) waitSec = Math.max(waitSec, parkHours * 3600)
+  all[id] = { id, kind, prompt, value, screenshot, ts: Date.now(), decision: null, title: title || defaultTitle(kind), park: !!park }
   save(all)
 
-  // Mirror onto the LIVE TASK CARD — if a tracked task is running, its card shows the question
-  // with Approve/Deny inline (the trust surface); the push/chat paths below still run.
+  // Mirror onto an ACTIVE live-task card (e.g. shopping) so its gate shows inline on that task's card.
+  // Standalone gates (no active task) surface via the APPROVALS QUEUE card + notification instead —
+  // the queue is what lets several hang at once for later (this record is already in it, above).
   try {
     const { currentTask, askApproval } = await import('../../agent/liveTask.js')
     const t = currentTask()
     if (t && !t.endedAt) askApproval(t.id, prompt)
   } catch {}
+  // Nudge the app so the approvals-queue card refreshes the instant this gate appears.
+  try { const { sendToPhone } = await import('../../api/server.js'); sendToPhone?.('task', { kind: 'approval' }) } catch {}
 
   // Push to the phone with action buttons (category = the phone-side registered actions).
   try {

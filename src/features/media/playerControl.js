@@ -211,7 +211,16 @@ export function parsePlayerCommand(text) {
   if (MUSIC_NOUN_RE.test(m) && !VIDEO_NOUN_RE.test(m)) return null
   const num = (re, d) => { const x = m.match(re); return x ? parseInt(x[1], 10) : d }
   // seek
-  if (/\b(skip|forward|fast ?forward|ffwd|aage|jump ahead)\b/.test(m) && !/\bskip (the )?(intro|ad|song|track)\b/.test(m)) return { op: 'forward', value: num(/(\d+)\s*(s|sec|second|min|minute)/, 10) * (/min/.test(m) ? 60 : 1) }
+  // "forward"/"skip 30s"/"skip ahead" = video SEEK. But a BARE "skip" (no time, no direction word)
+  // is a MUSIC command — skip to the NEXT track — so it must NOT be read as a seek (Manvir: "skip can
+  // be used in music as well"). Only seek when an explicit forward-direction OR a time is present.
+  // ("skip the intro/ad/song/track" is always music, never a seek.)
+  {
+    const hasTime = /(\d+)\s*(s|sec|second|min|minute)/.test(m)
+    const forwardDir = /\b(forward|fast ?forward|ffwd|ahead|aage)\b/.test(m)
+    if ((forwardDir || (/\bskip\b/.test(m) && hasTime)) && !/\bskip (the )?(intro|ad|song|track)\b/.test(m))
+      return { op: 'forward', value: num(/(\d+)\s*(s|sec|second|min|minute)/, 10) * (/min/.test(m) ? 60 : 1) }
+  }
   if (/\b(rewind|back|go back|rewnd|peeche|replay last)\b/.test(m)) return { op: 'back', value: num(/(\d+)\s*(s|sec|second|min|minute)/, 10) * (/min/.test(m) ? 60 : 1) }
   if (/\b(restart|start over|from (the )?beginning|shuru se)\b/.test(m)) return { op: 'restart' }
   if (/\bseek to|go to|jump to\b/.test(m)) { const mm = m.match(/(\d+)\s*[:.]\s*(\d+)/); if (mm) return { op: 'seekto', value: (+mm[1]) * 60 + (+mm[2]) } }

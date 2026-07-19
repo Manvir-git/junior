@@ -55,6 +55,14 @@ function write(registry) {
  * (from SEED) or via an explicit services patch.
  */
 export function upsertDevice(id, patch = {}) {
+  // Only REAL playback devices belong in the registry. Any string can arrive as sourceDevice (a test
+  // harness, the web HUD, a script) — registering it created a phantom "music device" and playback
+  // routed into the void ("play music" → natural_harness). Unknown non-device sources: no-op.
+  const sid = String(id)
+  // Reject obvious phantom/test ids (bugs produced iphone_native / iphone_unknown / iphone_test; a
+  // stray relay/test/harness source must never become a "music device" that dynamic routing offers).
+  if (/(?:^|[_-])(?:test|unknown|native|phantom|relay|null|undefined|harness)(?:[_-]|\d*$)/i.test(sid)) return read()[sid] ?? null
+  if (!SEED[sid] && !/^(?:iphone|ipad|ipod|homepod|watch|mac|macbook)/i.test(sid)) return read()[sid] ?? null
   const reg = read()
   const existing = reg[id] ?? structuredClone(SEED[id] ?? {
     id,

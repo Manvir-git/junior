@@ -50,7 +50,10 @@ export function classifyPageAction(cmd) {
   if (m || /^\s*any\s+new\s+(?:dms?|messages)\s*\??\s*$/i.test(t)) return { kind: 'voicebrief' }
   // RECALL a past chat (decaying memory) — "what did i talk to X about" / "summary of my chat with X" /
   // "recap X" / "remind me about my chat with X".
-  m = t.match(/^\s*(?:what did i (?:talk|chat|discuss|say) (?:to|with)\s+(.+?)\s+about|(?:summar(?:y|ise|ize)|recap|remind me)(?:\s+of)?(?:\s+my)?\s+(?:chat|convo|conversation|talk)?\s*(?:with\s+)?(.+?))\s*\??\s*$/i)
+  // A chat-noun OR "with" is now MANDATORY before the target — otherwise "summarize those
+  // headlines in 3 lines" (a news-card button) matched with target="those headlines…" and got
+  // answered as DM-recall. Recall needs an explicit conversation reference.
+  m = t.match(/^\s*(?:what did i (?:talk|chat|discuss|say) (?:to|with)\s+(.+?)\s+about|(?:summar(?:y|ise|ize)|recap|remind me)(?:\s+of)?(?:\s+my)?\s+(?:(?:chat|convo|conversation|talk|dms?|messages?)\s+(?:with\s+)?|with\s+)(.+?))\s*\??\s*$/i)
   if (m && (m[1] || m[2])) return { kind: 'recall', target: (m[1] || m[2]).replace(/\s+(?:on|in)\s+(?:insta(?:gram)?|whatsapp)\b.*$/i, '').trim() }
   // MASK — "mask on/off": ON = Junior chats AS Manvir (proxy, his voice); OFF = openly as Junior, his
   // assistant (discloses itself, answers "is this a bot?" honestly). Tight anchor so "mask" in ordinary
@@ -101,8 +104,44 @@ export function classifyPageAction(cmd) {
   // "reply <text>". ("reply to <person> …" is a DM and is caught by the message rule above.)
   m = t.match(/^\s*(?:comment|reply)\b\s*(?:on\s+(?:this|it|the\s+\w+)\s*)?(?:saying|that\s+says)?\s*[:\-—]?\s*(.+)$/i)
   if (m && m[1] && m[1].trim() && !/^to\s+/i.test(m[1].trim())) return { kind: 'comment', value: m[1].replace(/^["']|["']$/g, '').trim() }
-  // TOGGLE — unmute/mute/like/save/follow/play/pause…
+  // MEDIA (parameterised video control — driven straight on the <video> element, fast + reliable):
+  // seek, volume level, playback speed, restart, fullscreen. Deterministic, 0ms — no LLM needed.
+  {
+    const secs = (() => { const s = n.match(/(\d+)\s*(?:seconds?|secs?|s)?\b/); return s ? parseInt(s[1], 10) : 10 })()
+    if (/\b(forward|ahead|skip|fast ?forward|ff)\b/.test(n) && !/\bnext\b/.test(n)) return { kind: 'media', verb: 'forward', value: secs }
+    if (/\b(back|rewind|backward|rewound|reverse)\b/.test(n)) return { kind: 'media', verb: 'back', value: secs }
+    if (/\b(restart|replay|from (the )?start|from (the )?beginning|start over)\b/.test(n)) return { kind: 'media', verb: 'restart' }
+    if (/\b(louder|volume up|turn (it )?up|increase volume)\b/.test(n)) return { kind: 'media', verb: 'volup' }
+    if (/\b(quieter|softer|volume down|turn (it )?down|lower (the )?volume|decrease volume)\b/.test(n)) return { kind: 'media', verb: 'voldown' }
+    const rate = n.match(/(\d(?:\.\d+)?)\s*x\b|\bspeed\s*(?:to\s*)?(\d(?:\.\d+)?)/)
+    if (rate) return { kind: 'media', verb: 'speed', value: parseFloat(rate[1] || rate[2]) }
+    if (/\b(speed up|faster|fast ?er)\b/.test(n)) return { kind: 'media', verb: 'faster' }
+    if (/\b(slow ?down|slower)\b/.test(n)) return { kind: 'media', verb: 'slower' }
+    if (/\b(normal speed|regular speed|1x)\b/.test(n)) return { kind: 'media', verb: 'speed', value: 1 }
+    if (/\b(full ?screen|maximi[sz]e)\b/.test(n)) return { kind: 'media', verb: 'fullscreen' }
+    // Captions / subtitles
+    if (/\b(caption|subtitle|cc|sub)s?\b/.test(n)) {
+      if (/\b(off|hide|disable|no|remove|band|hata)\b/.test(n)) return { kind: 'media', verb: 'captions_off' }
+      return { kind: 'media', verb: 'captions_on' }
+    }
+    // Audio track / language switch
+    if (/\b(audio|language|dub|track)\b/.test(n) && /\b(change|switch|next|other|another|badal|toggle)\b/.test(n)) return { kind: 'media', verb: 'audio_next' }
+    // What controls does this video have?
+    if (/\b(what|which)\b.*\b(control|setting|option)s?\b/.test(n) || /\bvideo (info|controls|settings)\b/.test(n)) return { kind: 'media', verb: 'inspect' }
+  }
+  // PLAY / PAUSE the on-page video — ONLY the BARE form: "play" / "pause" / "resume" (optionally
+  // "the video" / "it" / "this"). A command that NAMES CONTENT — "play music", "play despacito",
+  // "play some punjabi", "pause the song" — is a MUSIC command, not a page-video toggle, and MUST
+  // fall through to the music routing. (Bug: Chrome frontmost + the bare word "play" hijacked every
+  // music request into "I couldn't find a play control on this page".)
+  if (/^(?:play|pause|resume|unpause)(?:\s+(?:the\s+)?(?:video|clip|playback|it|this))?$/.test(n)) {
+    const verb = /^(?:pause)\b/.test(n) ? 'pause' : 'play'
+    return { kind: 'toggle', verb, target: TOGGLE_TARGETS[verb] }
+  }
+  // TOGGLE — unmute/mute/like/save/follow… (play/pause handled above; skip so they can't match on
+  // a stray "play"/"pause" word inside a longer music/other command).
   for (const [verb, targets] of Object.entries(TOGGLE_TARGETS)) {
+    if (verb === 'play' || verb === 'pause') continue
     if (new RegExp(`\\b${verb}\\b`, 'i').test(n)) return { kind: 'toggle', verb, target: targets }
   }
   // CLICK a named control — "click/tap/press/open <label>"
@@ -175,13 +214,31 @@ export async function runJS(windowId, jsBody) {
   } catch (e) { return { error: String(e.message || e) } }
 }
 
-async function videoControl(windowId, action) {
+async function videoControl(windowId, action, value = null) {
   const pick = `var vs=[].slice.call(document.querySelectorAll('video'));var v=vs.filter(function(x){return x.offsetHeight>150}).sort(function(a,b){return b.offsetHeight-a.offsetHeight})[0]||vs[0];`
+  const n = Number.isFinite(value) ? value : 10
   const body = {
     unmute: `${pick}if(!v)return 'no-video';v.muted=false;v.volume=1;if(v.play)v.play();return 'unmuted';`,
     mute: `${pick}if(!v)return 'no-video';v.muted=true;return 'muted';`,
     play: `${pick}if(!v)return 'no-video';if(v.play)v.play();return 'playing';`,
     pause: `${pick}if(!v)return 'no-video';if(v.pause)v.pause();return 'paused';`,
+    // Parameterised controls — set the property directly (instant, no UI hunting).
+    forward: `${pick}if(!v)return 'no-video';v.currentTime=Math.min((v.duration||1e9),v.currentTime+${n});return 'forward ${n}s';`,
+    back: `${pick}if(!v)return 'no-video';v.currentTime=Math.max(0,v.currentTime-${n});return 'back ${n}s';`,
+    restart: `${pick}if(!v)return 'no-video';v.currentTime=0;if(v.play)v.play();return 'restarted';`,
+    volup: `${pick}if(!v)return 'no-video';v.muted=false;v.volume=Math.min(1,(v.volume||0)+0.2);return 'volume '+Math.round(v.volume*100)+'%';`,
+    voldown: `${pick}if(!v)return 'no-video';v.volume=Math.max(0,(v.volume||0)-0.2);return 'volume '+Math.round(v.volume*100)+'%';`,
+    speed: `${pick}if(!v)return 'no-video';v.playbackRate=${Number.isFinite(value) ? value : 1};return 'speed '+v.playbackRate+'x';`,
+    faster: `${pick}if(!v)return 'no-video';v.playbackRate=Math.min(4,(v.playbackRate||1)+0.25);return 'speed '+v.playbackRate+'x';`,
+    slower: `${pick}if(!v)return 'no-video';v.playbackRate=Math.max(0.25,(v.playbackRate||1)-0.25);return 'speed '+v.playbackRate+'x';`,
+    fullscreen: `${pick}if(!v)return 'no-video';try{(v.requestFullscreen||v.webkitRequestFullscreen).call(v);}catch(e){}return 'fullscreen';`,
+    // CAPTIONS via the standard TextTrack API — works on any HTML5 <video> with subtitle tracks.
+    captions_on: `${pick}if(!v)return 'no-video';var tt=v.textTracks;if(!tt||!tt.length)return 'no-captions';for(var i=0;i<tt.length;i++)tt[i].mode=(tt[i].kind=='captions'||tt[i].kind=='subtitles')?'showing':'disabled';return 'captions on';`,
+    captions_off: `${pick}if(!v)return 'no-video';var tt=v.textTracks;if(!tt)return 'no-captions';for(var i=0;i<tt.length;i++)tt[i].mode='disabled';return 'captions off';`,
+    // AUDIO / LANGUAGE — cycle audioTracks where the browser exposes them (not all sites do).
+    audio_next: `${pick}if(!v)return 'no-video';var at=v.audioTracks;if(!at||at.length<2)return 'no-audio-tracks';var cur=0;for(var i=0;i<at.length;i++){if(at[i].enabled)cur=i;}var nx=(cur+1)%at.length;for(var j=0;j<at.length;j++)at[j].enabled=(j==nx);return 'audio: '+(at[nx].language||at[nx].label||('track '+(nx+1)));`,
+    // A best-effort readout of what controls this video actually exposes (captions? audio tracks?).
+    inspect: `${pick}if(!v)return 'no-video';var tt=v.textTracks?v.textTracks.length:0;var at=v.audioTracks?v.audioTracks.length:0;return 'captions:'+tt+' audioTracks:'+at+' speed:'+v.playbackRate+'x vol:'+Math.round((v.volume||0)*100)+'%';`,
   }[action]
   if (!body) return null
   return runJS(windowId, body)
@@ -208,6 +265,15 @@ export async function runPageAction(spec, { windowId = null, onLog = () => {}, a
     if (res && res.error) onLog(`(direct video control unavailable — ${String(res.error).slice(0, 50)}; trying the on-screen control)`)
     else onLog(`(no video element found; trying the on-screen control)`)
     // fall through to the button/slider path below
+  }
+
+  // MEDIA parameterised (seek/volume/speed/restart/fullscreen) → set the <video> property directly.
+  // Instant (~one JS round-trip, no on-screen control to find), so "skip 30 seconds" / "2x speed" /
+  // "louder" happen immediately on whatever video is in view.
+  if (spec.kind === 'media') {
+    const res = await videoControl(windowId, spec.verb, spec.value)
+    if (typeof res === 'string' && res !== 'no-video') { onLog(`⏩ ${res}`); return { ok: true, status: 'done', message: `Done — ${res}.` } }
+    return { ok: false, status: 'no-video', message: "I couldn't find a video on the page to control." }
   }
 
   if (spec.kind === 'toggle' || spec.kind === 'click') {

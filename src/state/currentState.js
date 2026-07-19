@@ -31,6 +31,21 @@ function locationContextFromCoords(lat, lon) {
   }
 }
 
+// Per-device home/away, from THAT device's last-reported coords in current_activity.json.
+// Returns 'home' | 'away' | 'unknown'. 'unknown' when the device has no fresh coords or no home
+// anchor is set — callers should treat 'unknown' conservatively (e.g. assume co-located).
+export function deviceLocationContext(deviceId, maxAgeMs = 6 * 60 * 60 * 1000) {
+  if (!deviceId || deviceId === 'mac') return 'home'   // the Mac IS the home anchor
+  try {
+    const act = JSON.parse(fs.readFileSync(FILES.CURRENT_ACTIVITY, 'utf8'))
+    const dev = act?.context?.devices?.[deviceId]
+    const loc = dev?.location
+    if (!loc || loc.lat == null || loc.lon == null) return 'unknown'
+    if (dev.lastSeen && (Date.now() - new Date(dev.lastSeen).getTime()) > maxAgeMs) return 'unknown'
+    return locationContextFromCoords(loc.lat, loc.lon)
+  } catch { return 'unknown' }
+}
+
 fs.mkdirSync(JUNIOR_DIR, { recursive: true })
 
 // ── Room state ────────────────────────────────────────────────────────────────

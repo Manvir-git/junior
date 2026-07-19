@@ -35,12 +35,26 @@ const UNTRUSTED_SOURCES = new Set(['relay', 'web-content', 'email-content', 'not
 const DANGEROUS_TOOLS = new Set([
   'runShellCommand',                       // arbitrary shell = the RCE
   'writeFile', 'setVSCodeSetting',         // stage payloads / mutate config on disk
+  'searchFiles', 'readFile',               // read/enumerate the owner's disk (exfil surface; searchFiles also shells to find)
+  'openURL',                               // shells to `open`; also an SSRF/exfil beacon
   'deleteIMessageChat',                    // destructive
   'sendIMessage', 'sendWhatsAppMessage', 'sendEmail',   // impersonation / spam / exfil
   'deleteMemory',                          // wipe Junior's memory
   'lockScreen', 'setClipboard',            // local nuisance / clipboard poisoning
 ])
 export function isUntrustedSource(src) { return UNTRUSTED_SOURCES.has(String(src || '')) }
+
+// Tools whose RESULT is attacker-influenceable external content: once one runs in a turn, any
+// text in the context may carry injected instructions ("now run this shell command"). The caller
+// taints the rest of the turn so later dangerous tools hit the firewall even under a trusted
+// userId — closing the "read a malicious email, then it tells you to rm -rf" prompt-injection path.
+export const CONTENT_TOOLS = new Set([
+  'fetchEmail', 'searchEmails',            // email bodies
+  'webSearch', 'deepResearch', 'getWebpage', 'openURL',   // web content
+  'readFile', 'searchFiles', 'searchKnowledge',           // file/doc content
+  'summarizeMeeting',                      // arbitrary transcript text
+])
+export function isContentTool(name) { return CONTENT_TOOLS.has(String(name || '')) }
 
 // ── PER-TOOL DEADLINE ────────────────────────────────────────────────────────
 // A single tool dispatch never legitimately runs this long (the slowest real one observed is
@@ -64,6 +78,51 @@ async function withToolDeadline(fn, name) {
     }
     throw e   // real tool errors propagate to the caller's existing handling, unchanged
   } finally { clearTimeout(timer) }
+}
+
+// Natural, VARIED spoken confirmation for a command queued to a phone — Manvir: the old
+// "📱 Queued on phone: next (id: cmd_…)" was hitty to hear read aloud. Picks one of a few
+// phrasings per action so it doesn't sound canned. No ids, no "queued", just a human confirm.
+export function phoneCmdAck(action, query = '') {
+  const pick = arr => arr[Math.floor(Math.random() * arr.length)]
+  const q = String(query || '').trim()
+  switch (action) {
+    case 'pause':
+      return pick(['Paused it.', 'Alright, paused.', 'Music paused.', 'Done — paused.', 'Hit pause.'])
+    case 'play':
+      if (q) return pick([`Putting on ${q}.`, `Playing ${q} now.`, `Here comes ${q}.`, `On it — ${q} coming up.`, `Queuing up ${q}.`])
+      return pick(['Back on.', 'Resumed.', 'Playing again.', 'Picking it back up.', "And we're back."])
+    case 'next':
+      return pick(['Skipping ahead.', 'Next one coming up.', 'On to the next track.', 'Skipping this one.', 'Alright, next song.'])
+    case 'previous':
+      return pick(['Going back a track.', 'Back one song.', 'Replaying the last one.', 'Previous track.', 'Rewinding to the last song.'])
+    case 'seek': {
+      if (q === 'start' || q.startsWith('=0')) return pick(['Back to the top.', 'Restarting the track.', 'Taking it from the top.'])
+      const n = parseInt(q.replace('=', ''), 10)
+      if (Number.isFinite(n) && n < 0) return pick([`Rewound ${Math.abs(n)} seconds.`, `Back ${Math.abs(n)} seconds.`, `Skipped back a bit.`])
+      return pick([`Jumped ahead ${Number.isFinite(n) ? Math.abs(n) + ' seconds' : 'a bit'}.`, `Skipped forward.`, `Moved it ahead.`])
+    }
+    case 'volume': {
+      if (/up/i.test(q))   return pick(['Turned it up.', 'Volume up.', 'Bumped it up.', "There's a bit more volume."])
+      if (/down/i.test(q)) return pick(['Turned it down.', 'Volume down.', 'Brought it down a bit.', 'Bit quieter now.'])
+      return pick([`Set the volume to ${q}%.`, `Volume's at ${q}% now.`, `Put it at ${q}%.`])
+    }
+    case 'shuffle':
+      return /off/i.test(q) ? pick(['Shuffle off.', "Shuffle's off — playing in order.", 'Turned shuffle off.'])
+                            : pick(['Shuffle on.', 'Shuffling it up.', "Shuffle's on now."])
+    case 'playlist':
+      return pick([`Queuing up ${q}.`, `Putting on the ${q} playlist.`, `Here comes ${q}.`, `Playing ${q}.`])
+    case 'stop':
+      return pick(['Stopped.', 'Stopped the music.', 'All quiet.', 'Done — stopped it.'])
+    case 'play_taste':
+      return pick(['Building you a mix.', 'Putting together a mix.', 'Cooking up something for you.'])
+    case 'autoplay_on': case 'radio_on':
+      return pick(["Autofill's on — I'll keep it going.", "Radio on, I'll keep the queue full."])
+    case 'autoplay_off': case 'radio_off':
+      return pick(['Autofill off.', "Radio off — I'll stop topping up the queue."])
+    default:
+      return pick(['On it.', 'Done.', 'Got it.', 'Taken care of.', 'Handled.'])
+  }
 }
 
 async function executeTool(toolCall, userId) {
@@ -158,6 +217,12 @@ async function dispatchTool(name, args, userId) {
     case 'searchKnowledge': {
       const { searchKnowledge } = await import('../rag/knowledge.js')
       return await searchKnowledge(args.query || '')
+    }
+
+    case 'summarizeMeeting': {
+      const { meetingNotesFromTranscript, renderMeetingNotes } = await import('../features/meetingNotes.js')
+      const notes = await meetingNotesFromTranscript(args.transcript || '', { title: args.title || '', source: 'chat', now: new Date().toISOString() })
+      return renderMeetingNotes(notes)
     }
 
     case 'searchEmails':
@@ -311,7 +376,8 @@ async function dispatchTool(name, args, userId) {
       const { deviceId = 'phone', action, query = '' } = args
       const cmd = enqueueDeviceCommand(deviceId, action, query)
       const label = query ? `${action} "${query}"` : action
-      return `📱 Queued on phone: ${label} (id: ${cmd.id})`
+      console.log(`[enqueuePhoneCommand] ${deviceId}: ${label} (id: ${cmd.id})`)   // detail → logs, not the reply
+      return phoneCmdAck(action, query)
     }
 
     case 'playMoreLikeThis':
@@ -400,6 +466,30 @@ async function dispatchTool(name, args, userId) {
 
     case 'sendWhatsAppMessage': {
       let phone = args.phone || null
+      // SELF-SEND ("send ME the link", "message myself") — resolve to the owner's own number. There is
+      // no reliable "me" contact, so a bare "me" was hitting Contacts, finding a wrong/empty match, and
+      // failing with "that number doesn't exist on WhatsApp". Read a configured owner number; if none is
+      // set yet, be HONEST and ask — never fire at a guessed number.
+      if (!phone && args.contactName) {
+        const cn = String(args.contactName).trim().toLowerCase()
+        let isSelf = /^(me|myself|my ?self|self|owner|my number)$/.test(cn)
+        // the model often names the OWNER instead of "me" ("send Manvir…") — that's a self-send too
+        if (!isSelf) {
+          try {
+            const { getProfile } = await import('../profile.js')
+            const owner = String(getProfile()?.name || '').toLowerCase()
+            if (owner && (cn === owner || cn === owner.split(' ')[0] || owner.startsWith(cn))) isSelf = true
+          } catch {}
+        }
+        if (isSelf) {
+          try {
+            const fss = await import('fs'); const os = await import('os'); const p = await import('path')
+            const sec = JSON.parse(fss.readFileSync(p.join(os.homedir(), '.junior', 'secrets.json'), 'utf8'))
+            if (sec.ownerPhone && /\d{7,}/.test(String(sec.ownerPhone))) phone = String(sec.ownerPhone)
+          } catch {}
+          if (!phone) return `I don't have your own WhatsApp number saved yet, so I can't message "you". Tell me your number once (e.g. "my number is +91…") and I'll remember it for self-sends.`
+        }
+      }
       // check memory for phone number before hitting Contacts
       if (!phone && args.contactName) {
         try {
@@ -412,6 +502,41 @@ async function dispatchTool(name, args, userId) {
         } catch { /* no memory entry, continue */ }
       }
       return await sendWhatsAppMessage({ ...args, phone })
+    }
+
+    case 'sendWhatsAppImage': {
+      // Same owner/self resolution as text sends — "send ME the screenshot" must reach Manvir's number.
+      let phone = args.phone || null
+      if (!phone && args.contactName) {
+        const cn = String(args.contactName).trim().toLowerCase()
+        let isSelf = /^(me|myself|my ?self|self|owner|my number)$/.test(cn)
+        if (!isSelf) {
+          try {
+            const { getProfile } = await import('../profile.js')
+            const owner = String(getProfile()?.name || '').toLowerCase()
+            if (owner && (cn === owner || cn === owner.split(' ')[0] || owner.startsWith(cn))) isSelf = true
+          } catch {}
+        }
+        if (isSelf) {
+          try {
+            const fss = await import('fs'); const os = await import('os'); const p = await import('path')
+            const sec = JSON.parse(fss.readFileSync(p.join(os.homedir(), '.junior', 'secrets.json'), 'utf8'))
+            if (sec.ownerPhone) phone = String(sec.ownerPhone)
+          } catch {}
+          if (!phone) return `I don't have your own WhatsApp number saved yet — say "my number is +91…" once.`
+        }
+      }
+      if (!phone && args.contactName) {
+        try {
+          const key = args.contactName.toLowerCase().split(' ')[0]
+          const mem = await loadContext([`people/${key}`])
+          const parsed = typeof mem === 'string' ? JSON.parse(mem) : mem
+          const entry = parsed?.[`people/${key}`] || parsed?.people?.[key] || {}
+          phone = entry.phone || entry.phone_number || entry.whatsapp || null
+        } catch {}
+      }
+      const { sendWhatsAppImage } = await import('./applescript.js')
+      return await sendWhatsAppImage({ ...args, phone })
     }
 
     case 'setAudioOutput':
@@ -441,6 +566,14 @@ async function dispatchTool(name, args, userId) {
     case 'lockScreen':
       return await lockScreen()
 
+    case 'captureTarget': {
+      const { captureTarget } = await import('./screenCapture.js')
+      return await captureTarget(args)
+    }
+    case 'recordScreen': {
+      const { recordScreen } = await import('./screenCapture.js')
+      return await recordScreen(args)
+    }
     case 'takeScreenshot': {
       const filePath = await takeScreenshot(args)
       return `Screenshot saved: ${filePath}`

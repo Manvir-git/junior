@@ -362,8 +362,15 @@ function computeInsights({ screen, activity, state, lifeFacts, calendarEvent }) 
         try { const c = JSON.parse(l); if (c.id) byId.set(c.id, c) } catch {}
       })
     }
+    // INTELLIGENCE (Manvir: stop poking petty/misparsed tasks): only PROACTIVELY surface commitments
+    // that are (a) Manvir's own to-do (direction 'me' — not "waiting on <person>" nags), (b) concrete
+    // (not "hang out / catch up" pleasantries). Dismissed ones drop out automatically (status≠open).
+    // Everything is still QUERYABLE ("what do I owe / who owes me") — this only gates the auto-pokes.
+    const VAGUE = /\b(hang(?:ing)?\s*out|catch(?:ing)?\s*up|meet\s*up|link\s*up|keep\s+in\s+touch|stay\s+in\s+touch|talk\s+(?:soon|sometime|later)|chat\s+(?:soon|sometime|later)|see\s+(?:you|each\s*other)|hang)\b/i
     const commitments = Array.from(byId.values()).filter(c =>
-      c.status === 'open' && new Date(c.ts).getTime() > cutoff14
+      c.status === 'open' && new Date(c.ts).getTime() > cutoff14 &&
+      c.direction === 'me' &&                                   // his to-do only (drop waiting-on pokes)
+      c.what && c.what.trim().length >= 6 && !VAGUE.test(c.what) // concrete, not a pleasantry
     )
     for (const c of commitments) {
       const name       = c.person.replace(/_/g, ' ')
@@ -468,6 +475,24 @@ export async function makeProactiveDecision(trigger) {
 
   // Pre-compute specific, factual observations from the fresh world state
   const richInsights = computeInsights({ screen, activity, state: world, lifeFacts, calendarEvent })
+
+  // ASSISTED PROACTIVITY (Manvir's rule): things Junior can't decide alone — WHO an unknown number is —
+  // get a proactive OFFER; the user supplies the name. Autonomous tasks are just done+informed instead.
+  try {
+    const { unknownCallers } = await import('../tools/contactBook.js')
+    const unk = await unknownCallers({ hours: 24 })
+    if (unk.length) {
+      richInsights.push({
+        text:             `CONTACTS: ${unk.length} unknown number${unk.length > 1 ? 's' : ''} called in the last day (${unk.slice(0, 3).join(', ')}) — offer to save them; the user replies "save <number> as <name>"`,
+        topicKey:         toKey(`unknown_callers:${unk.slice(0, 3).join(',')}`),
+        triggerType:      'unknown_callers',
+        confidenceLevel:  'confident',
+        stateFingerprint: { nums: unk.slice(0, 5).join(',') },
+        sourceSections:   ['calls'],
+      })
+    }
+  } catch {}
+
   if (richInsights.length === 0) return null
 
   // Phrase time-sensitive insights (replaces raw text with model-phrased, code-validated sentence)

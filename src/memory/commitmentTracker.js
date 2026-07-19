@@ -139,6 +139,53 @@ function isDuplicate(personKey, what) {
   return false
 }
 
+// ── Intelligence: don't create/nag PETTY or DISMISSED "commitments" (Manvir: Junior keeps poking
+// misparsed pleasantries like "commitment to Harmander" — be smarter). ──────────────────────────
+const VAGUE_RE = /\b(hang(?:ing)?\s*out|catch(?:ing)?\s*up|meet\s*up|link\s*up|keep\s+in\s+touch|stay\s+in\s+touch|be\s+in\s+touch|see\s+(?:you|each\s*other)|talk\s+(?:soon|sometime|later)|chat\s+(?:soon|sometime|later)|call\s+(?:you\s+)?(?:soon|sometime|later)|connect\s+sometime|hang)\b/i
+export function isVagueCommitment(what) {
+  const w = (what || '').trim()
+  if (w.length < 6) return true                                   // too thin to be a real task
+  if (VAGUE_RE.test(w)) return true                               // social pleasantry, not a to-do
+  if (/^(?:soon|sometime|later|maybe|possibly|eventually|whenever)\b/i.test(w)) return true
+  if (!/[a-z]{3,}\s+[a-z]{2,}/i.test(w)) return true              // needs at least a verb + object
+  return false
+}
+// Person|what keys of DISMISSED commitments — suppress re-creation + proactive surfacing forever.
+export function dismissedKeys() {
+  const set = new Set()
+  try {
+    const byId = new Map()
+    fs.readFileSync(COMMITMENTS_FILE, 'utf8').trim().split('\n').filter(Boolean)
+      .forEach(l => { try { const c = JSON.parse(l); if (c.id) byId.set(c.id, c) } catch {} })
+    for (const c of byId.values()) if (c.status === 'dismissed') set.add(`${c.person}|${normalizeWhat(c.what)}`)
+  } catch {}
+  return set
+}
+function isDismissed(personKey, what) {
+  const k = `${personKey}|${normalizeWhat(what)}`
+  for (const key of dismissedKeys()) {
+    const [p, w] = key.split('|')
+    if (p === personKey && (w === normalizeWhat(what) || w.includes(normalizeWhat(what)) || normalizeWhat(what).includes(w))) return true
+  }
+  return false
+}
+// Dismiss open commitments matching a person and/or free text (fuzzy) — Manvir's kill switch.
+// Marks them 'dismissed' so they never nag again and won't be re-extracted. Returns what got dismissed.
+export function dismissCommitments({ person = null, text = null } = {}) {
+  const open = getOpenCommitments(60)
+  const pk = person ? toPersonKey(person) : null
+  const tq = text ? normalizeWhat(text) : null
+  const hit = []
+  for (const c of open) {
+    const cw = normalizeWhat(c.what)
+    const pMatch = pk && (c.person === pk || c.person.includes(pk) || pk.includes(c.person))
+    const tMatch = tq && tq.length > 2 && (cw.includes(tq) || tq.includes(cw) || cw.split(' ').some(w => tq.includes(w) && w.length > 3))
+    const match = (!pk && !tq) ? false : (pk && tq ? (pMatch || tMatch) : (pMatch || tMatch))
+    if (match) { closeCommitment(c.id, 'dismissed'); hit.push(c) }
+  }
+  return hit
+}
+
 // ── Core extraction ───────────────────────────────────────────────────────────
 
 export async function extractCommitments(personKey, rawMessages) {
@@ -228,6 +275,19 @@ Rules:
     return null
   }
 
+  // Reject PETTY/pleasantry "commitments" — BUT a concrete time/date makes it real regardless of how
+  // vague the words look (Manvir: "meet at 6" sounds thin but I'm really meeting them). So the vague
+  // gate only applies when there's NO explicit time and NO today/tomorrow due.
+  const hasConcreteDue = (parsed.due_time && parsed.due_time !== 'none') || ['today', 'tomorrow'].includes(parsed.due)
+  if (!hasConcreteDue && isVagueCommitment(parsed.what)) {
+    console.log(`[commitments] skipped vague (no time): "${parsed.what}" (${personKey})`)
+    return null
+  }
+  // Never re-create something Manvir already dismissed.
+  if (isDismissed(personKey, parsed.what)) {
+    console.log(`[commitments] skipped dismissed: "${parsed.what}" (${personKey})`)
+    return null
+  }
   // Dedup
   if (isDuplicate(personKey, parsed.what)) {
     console.log(`[commitments] skipped duplicate: ${parsed.what} (${personKey})`)
