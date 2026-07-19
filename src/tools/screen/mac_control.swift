@@ -37,6 +37,14 @@ func post(_ e: CGEvent?) { e?.post(tap: .cghidEventTap) }
 func moveTo(_ x: Double, _ y: Double) {
     post(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: .left))
 }
+// TELEPORT the real cursor instantly (no animation) — for the phone remote, which wants clicks to
+// land NOW, not after a ~150ms smoothMove. CGWarpMouseCursorPosition jumps the OS cursor (so apps
+// that hit-test the real pointer align), then we re-associate + post a mouseMoved so hover registers.
+func warpTo(_ x: Double, _ y: Double) {
+    CGWarpMouseCursorPosition(CGPoint(x: x, y: y))
+    CGAssociateMouseAndMouseCursorPosition(1)
+    moveTo(x, y)
+}
 func smoothMove(_ x: Double, _ y: Double, steps: Int = 18) {
     let start = CGEvent(source: nil)?.location ?? CGPoint(x: x, y: y)
     for i in 1...steps {
@@ -81,17 +89,28 @@ let KEYCODES: [String: CGKeyCode] = [
     "a": 0, "c": 8, "v": 9, "x": 7, "z": 6, "s": 1, "w": 13, "t": 17, "l": 37, "f": 3, "r": 15, "n": 45,
     "1": 18, "2": 19, "3": 20, "4": 21, "5": 23, "6": 22, "7": 26, "8": 28, "9": 25, "0": 29,
 ]
+// Modifier keycodes — so we can post the modifier as a REAL held key, not just a flag. Command-Tab
+// (the Dock switcher) and other hold-to-preview/release-to-commit shortcuts need the modifier
+// genuinely held while the key is pressed and RELEASED to commit; a flag on the key event alone
+// leaves the switcher HUD up but never commits (why cmd+tab "did nothing").
+let MODCODES: [String: (CGKeyCode, CGEventFlags)] = [
+    "cmd": (55, .maskCommand), "command": (55, .maskCommand),
+    "shift": (56, .maskShift), "alt": (58, .maskAlternate), "option": (58, .maskAlternate), "opt": (58, .maskAlternate),
+    "ctrl": (59, .maskControl), "control": (59, .maskControl),
+]
 func pressCombo(_ combo: String) -> Bool {
     let parts = combo.lowercased().split(separator: "+").map(String.init)
     guard let keyName = parts.last, let code = KEYCODES[keyName] else { return false }
-    var flags: CGEventFlags = []
-    for m in parts.dropLast() {
-        switch m { case "cmd", "command": flags.insert(.maskCommand); case "shift": flags.insert(.maskShift)
-        case "alt", "option", "opt": flags.insert(.maskAlternate); case "ctrl", "control": flags.insert(.maskControl); default: break }
-    }
-    let d = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true); d?.flags = flags; post(d)
-    usleep(20000)
-    let u = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false); u?.flags = flags; post(u)
+    var mods: [(CGKeyCode, CGEventFlags)] = []
+    for m in parts.dropLast() { if let mc = MODCODES[m] { mods.append(mc) } }
+    var flags: CGEventFlags = []; for (_, f) in mods { flags.insert(f) }
+    // Press each modifier DOWN as a real key (accumulating flags), so the OS sees it held.
+    var acc: CGEventFlags = []
+    for (mc, f) in mods { acc.insert(f); let e = CGEvent(keyboardEventSource: nil, virtualKey: mc, keyDown: true); e?.flags = acc; post(e); usleep(8000) }
+    let d = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true); d?.flags = flags; post(d); usleep(20000)
+    let u = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false); u?.flags = flags; post(u); usleep(12000)
+    // Release modifiers in reverse — the release is what COMMITS a hold-to-commit shortcut like cmd+tab.
+    for (mc, _) in mods.reversed() { acc.remove(mods.first(where: { $0.0 == mc })?.1 ?? []); let e = CGEvent(keyboardEventSource: nil, virtualKey: mc, keyDown: false); e?.flags = acc; post(e); usleep(8000) }
     return true
 }
 
@@ -555,15 +574,15 @@ case "move":
     guard args.count >= 3, let x = Double(args[1]), let y = Double(args[2]) else { out(["ok": false, "error": "move X Y"]) }
     smoothMove(x, y); out(["ok": true])
 case "click", "leftclick":
-    if args.count >= 3, let x = Double(args[1]), let y = Double(args[2]) { smoothMove(x, y); usleep(60000); clickAt(x, y) }
+    if args.count >= 3, let x = Double(args[1]), let y = Double(args[2]) { warpTo(x, y); clickAt(x, y) }   // teleport — instant
     else { let p = CGEvent(source: nil)?.location ?? .zero; clickAt(p.x, p.y) }
     out(["ok": true])
 case "rightclick":
     guard args.count >= 3, let x = Double(args[1]), let y = Double(args[2]) else { out(["ok": false, "error": "rightclick X Y"]) }
-    smoothMove(x, y); usleep(60000); clickAt(x, y, button: .right); out(["ok": true])
+    warpTo(x, y); clickAt(x, y, button: .right); out(["ok": true])
 case "doubleclick":
     guard args.count >= 3, let x = Double(args[1]), let y = Double(args[2]) else { out(["ok": false, "error": "doubleclick X Y"]) }
-    smoothMove(x, y); usleep(60000); clickAt(x, y, count: 2); out(["ok": true])
+    warpTo(x, y); clickAt(x, y, count: 2); out(["ok": true])
 case "type":
     guard args.count >= 2 else { out(["ok": false, "error": "type \"text\""]) }
     typeString(args[1]); out(["ok": true])
