@@ -843,7 +843,8 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
         const tokenNeed = needs.length === 1 && !needs[0].arg ? needs[0] : null
         if (cn[2] && tokenNeed) {
           const r = await addConnector(id, { [tokenNeed.key]: cn[2] })
-          return r.ok ? `${cat.name} connected — ${r.tools} tools live. Try me.` : `Hmm: ${r.error || r.message}`
+          if (r.ok) { try { const { resolveVerifyDecisions } = await import('../utils/decisions.js'); resolveVerifyDecisions('connector', id) } catch {} }
+          return r.ok ? `${cat.name} connected — ${r.tools} tools live. Try me.` : `${cat.name} didn't connect — the token looks wrong or expired (${(r.error || r.message || '').replace(/Added .*?—\s*/, '').slice(0, 120)}). Try a fresh one.`
         }
         if (!needs.length) {
           const r = await addConnector(id, {})
@@ -854,7 +855,19 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
           const fsMod = await import('fs'); const os = await import('os'); const p = await import('path')
           fsMod.writeFileSync(p.join(os.homedir(), '.junior', 'pending_connector.json'),
             JSON.stringify({ id, key: tokenNeed.key, ts: Date.now() }))
-          return `To connect ${cat.name} I need your ${tokenNeed.label} — ${tokenNeed.hint}. Paste it here and I'll do the rest.`
+          // The ask ALSO lands in the Decisions Center as an INPUT card (text box + Connect button,
+          // real-time verified result) — so it can't scroll away and die in chat.
+          try {
+            const { recordDecision } = await import('../utils/decisions.js')
+            recordDecision({
+              title: `Connect ${cat.name}`,
+              question: `${cat.name} needs your ${tokenNeed.label} to connect.`,
+              text: `Where to get it: ${tokenNeed.hint}. Junior stores it only on this Mac.`,
+              input: { placeholder: tokenNeed.label, submitLabel: `Connect ${cat.name}`, commandTemplate: `connect ${id} {value}` },
+              verify: { type: 'connector', id },
+            })
+          } catch {}
+          return `To connect ${cat.name} I need your ${tokenNeed.label} — ${tokenNeed.hint}. Paste it here (or use the card in your queue) and I'll do the rest.`
         }
         return `${cat.name} needs a couple of settings — open Settings → Connectors in the app, tap ${cat.name}, and fill them in there.`
       }
@@ -865,7 +878,7 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
         const bits = []
         if (r.sanitize.length) bits.push(`${r.sanitize.length} cleanup${r.sanitize.length > 1 ? 's' : ''} (${r.sanitize.slice(0, 4).join(', ')}${r.sanitize.length > 4 ? '…' : ''})`)
         if (r.merged.length) bits.push(`merged ${r.merged.map(m => `${m.dropped} into ${m.kept}`).join(', ')}`)
-        if (r.possible.length) bits.push(`flagged ${r.possible.map(p => `${p.a}/${p.b}`).join(', ')} as possible duplicates — say "merge memory ${r.possible[0].a} and ${r.possible[0].b}" if they're the same thing`)
+        if (r.possible.length) bits.push(`found ${r.possible.length} pair${r.possible.length > 1 ? 's' : ''} that might be the same thing — I'll ask you about ${r.possible.length > 1 ? 'those' : 'it'} with a card`)
         return bits.length ? `Memory tidied: ${bits.join('; ')}.` : `Memory's already clean — no duplicates, no junk.`
       }
       // MERGE MEMORY X AND Y — the "[Merge them]" button / explicit voice merge.
@@ -898,8 +911,10 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
               const { addConnector, CATALOG } = await import('../mcp/connectorManager.js')
               const cat = CATALOG.find(c => c.id === pc.id)
               const r = await addConnector(pc.id, { [pc.key]: tok })
+              if (r.ok) { try { const { resolveVerifyDecisions } = await import('../utils/decisions.js'); resolveVerifyDecisions('connector', pc.id) } catch {} }
+              else fsMod.writeFileSync(pcPath, JSON.stringify({ ...pc, ts: Date.now() }))   // re-arm so the next paste retries
               return r.ok ? `${cat?.name || pc.id} connected — ${r.tools} tools live. Try me.`
-                          : `That token didn't work: ${r.error || r.message} It's saved — fix it in Settings → Connectors, or say "connect ${pc.id}" to retry.`
+                          : `That key didn't work for ${cat?.name || 'it'} — it may have a typo or be missing a permission. Paste a fresh one and I'll try again.`
             }
             if (/\b(cancel|never\s*mind|forget|stop)\b/i.test(tok)) { fsMod.unlinkSync(pcPath); return `No problem — cancelled.` }
           } else fsMod.unlinkSync(pcPath)                       // stale ask — don't eat normal messages
@@ -3660,6 +3675,28 @@ async function agentLoop(userMessage, userId, opts = {}) {
   {
     const cbReply = await contactBookIntercept(userMessage, userId, opts?.rich)
     if (cbReply) return cbReply
+  }
+  // ── IMPLICIT conversation resume — the real-user path. Nobody says "back to the tax planning
+  // conversation"; they ask "how much tax did you calculate?" and Junior finds the parked context
+  // ITSELF. Deterministic word-match (~0ms), only fires on a clear topical hit against a PARKED
+  // thread, and only when the live conversation isn't already on that topic — then the normal
+  // turn below answers FROM the restored history, no announcement needed.
+  if (userId !== 'taskbrain') {
+    try {
+      const { matchParkedTopic, restoreThreadById } = await import('./threads.js')
+      const hit = matchParkedTopic(userMessage)
+      if (hit) {
+        const { loadState } = await import('./state.js')
+        const live = (loadState().conversation || []).slice(-8)
+        const liveText = live.map(m => String(m.content || '')).join(' ').toLowerCase()
+        const topicWords = String(hit.title).toLowerCase().match(/[a-z0-9]{4,}/g) || []
+        const alreadyOnTopic = topicWords.filter(w => liveText.includes(w)).length >= Math.min(2, topicWords.length)
+        if (!alreadyOnTopic) {
+          await restoreThreadById(hit.id)
+          console.log(`[threads] implicit resume → "${hit.title}" (score ${hit.score})`)
+        }
+      }
+    } catch {}
   }
   const wc = loadWC()
   let effective = userMessage

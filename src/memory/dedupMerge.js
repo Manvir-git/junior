@@ -153,6 +153,18 @@ export async function semanticSweep({ dir = FACTS_DIR, apply = true } = {}) {
           gone.add(vanished)                                     // survivor may still absorb a 3rd dupe
           merged.push({ cat, kept: canonical, dropped: vanished, why: grp ? 'synonym-group' : eq ? 'equal-values' : `cosine ${cos.toFixed(2)}` })
           audit('merge', { cat, kept: canonical, dropped: vanished, why: merged[merged.length - 1].why })
+        } else if (entryTrust(a.v) !== entryTrust(b.v) && cos >= 0.72) {
+          // AUTO-DECIDE (Manvir: "why isn't Junior doing it itself?"): when one side is the user's
+          // own statement and the other is observer/mined EVIDENCE about the same thing, there's
+          // no real question — the evidence folds into the user fact's history and the standalone
+          // entry goes away. Junior only ever ASKS when two same-trust claims genuinely conflict.
+          let win = a, lose = b
+          if (entryTrust(b.v) > entryTrust(a.v)) { win = b; lose = a }
+          data[win.key] = absorb(win.v, lose.key, lose.v)
+          delete data[lose.key]
+          gone.add(lose.key)
+          merged.push({ cat, kept: win.key, dropped: lose.key, why: 'evidence-absorbed' })
+          audit('absorb-evidence', { cat, kept: win.key, dropped: lose.key, cosine: +cos.toFixed(3) })
         } else {
           possible.push({ cat, a: a.key, b: b.key, cosine: +cos.toFixed(3) })
           audit('possible-duplicate', { cat, a: a.key, b: b.key, cosine: +cos.toFixed(3) })

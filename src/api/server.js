@@ -2002,6 +2002,70 @@ app.post('/approvals/respond', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
+// ── DECISIONS CENTER — one persistent queue of EVERYTHING Junior needs from the user ─────────────
+// Backs the app's top-right badge + full-page center. Merges (a) blocking screen-approvals (with
+// plain-language what/why/impact + payment amount/to/reason) and (b) recorded decisions (choice
+// cards, and INPUT cards — "paste your Notion key, press Connect"). Responding executes the real
+// action and, when a verify rule exists, confirms against REALITY (is the connector live?) — the
+// user sees the true result or the true reason, never a guess.
+app.get('/decisions', auth, async (req, res) => {
+  try {
+    const rows = []
+    try {
+      const { pendingApprovals } = await import('../tools/screen/approvalGate.js')
+      for (const a of pendingApprovals()) {
+        rows.push({ id: a.id, source: 'approval', kind: a.kind, title: a.title || 'Junior needs your OK',
+          question: a.prompt, what: a.explain?.what || null, why: a.explain?.why || null,
+          impact: a.explain?.impact || null, pay: a.pay || null,
+          needsValue: ['otp', 'card', 'ask'].includes(a.kind),
+          ageSec: Math.round((Date.now() - (a.ts || Date.now())) / 1000) })
+      }
+    } catch {}
+    try {
+      const { listDecisions } = await import('../utils/decisions.js')
+      for (const d of listDecisions()) {
+        rows.push({ id: d.id, source: 'decision', title: d.title, question: d.question, text: d.text || null,
+          options: d.options || null, input: d.input ? { placeholder: d.input.placeholder, submitLabel: d.input.submitLabel } : null,
+          ageSec: Math.round((Date.now() - d.ts) / 1000) })
+      }
+    } catch {}
+    rows.sort((a, b) => a.ageSec - b.ageSec)
+    res.json({ decisions: rows })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/decisions/respond', auth, async (req, res) => {
+  try {
+    const b = req.body || {}
+    if (b.source === 'approval') {
+      const { resolveApproval } = await import('../tools/screen/approvalGate.js')
+      const verdict = String(b.verdict) === 'deny' ? 'deny' : 'approve'
+      const r = resolveApproval({ id: b.id || null, decision: verdict, value: b.value ?? null })
+      return res.json({ ok: r.ok, reply: verdict === 'approve' ? 'Approved — continuing.' : 'Okay, not doing that.' })
+    }
+    const { getDecision, markAnswered } = await import('../utils/decisions.js')
+    const d = getDecision(b.id)
+    if (!d) return res.status(404).json({ error: 'that one was already handled' })
+    // Work out the command this response triggers: a tapped option's command, or the input
+    // template with the typed value substituted. A null command = "not now" — just clears.
+    let command = null
+    if (typeof b.optionIndex === 'number' && d.options?.[b.optionIndex]) command = d.options[b.optionIndex].command
+    else if (b.value != null && d.input?.commandTemplate) command = d.input.commandTemplate.replace('{value}', String(b.value).trim())
+    if (!command) { markAnswered(b.id, { ok: true, reply: 'dismissed' }); return res.json({ ok: true, reply: 'Okay.' }) }
+    const { agentLoop } = await import('../agent/agentLoop.js')
+    const reply = await agentLoop(command, 'decisions', { sourceDevice: b.deviceId || 'app', source: 'decisions-center' })
+    // REAL confirmation: verify against reality when the card declares how (connector → live probe).
+    let ok = true
+    if (d.verify?.type === 'connector') {
+      try {
+        const { listConnectors } = await import('../mcp/connectorManager.js')
+        ok = !!(await listConnectors()).installed.find(c => c.name === d.verify.id)?.connected
+      } catch { ok = false }
+    }
+    if (ok) markAnswered(b.id, { ok, reply: String(reply || '').slice(0, 300) })
+    res.json({ ok, reply: String(reply || (ok ? 'Done.' : 'That didn\'t work.')).slice(0, 400) })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 // ── Parked conversations — the in-app "conversations" list. GET /threads → rows (title, summary,
 // turn count, when). GET /threads/:id → the full thread so the app can render it as chat bubbles.
 // POST /threads/:id/resume → make it the live topic. DELETE /threads/:id → drop it. ─────────────

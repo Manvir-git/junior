@@ -273,6 +273,38 @@ export async function resolveDisambig(pick) {
   return await switchTo(chosen.id)
 }
 
+// IMPLICIT resume — the real-user path. Nobody says "back to the tax planning conversation";
+// they just ask "how much tax did you calculate?" — Junior should find the parked context itself.
+// Deterministic word-overlap scoring (no LLM, no embeddings — this runs on EVERY turn, must be
+// ~0ms): a message matches a parked thread only on ≥2 distinctive-word hits in its title/summary
+// (or a very strong single hit on the title), and the LIVE conversation must NOT already be about
+// those words (if it is, there's nothing to restore). Returns the thread id or null.
+export function matchParkedTopic(message) {
+  const store = read()
+  const list = Object.values(store.threads).filter(t => t.id !== store.activeId)
+  if (!list.length) return null
+  const words = tokens(message).filter(w => w.length > 3 && !STOP.has(w))
+  if (words.length < 1) return null
+  let best = null, bestScore = 0
+  for (const t of list) {
+    const tWords = new Set(tokens(t.title))
+    const sWords = new Set(tokens(t.summary || ''))
+    let titleHits = 0, sumHits = 0
+    for (const w of words) { if (tWords.has(w)) titleHits++; else if (sWords.has(w)) sumHits++ }
+    // ≥2 title hits, or 1 title + 1 summary, or a single hit that IS most of a short title
+    const strongSingle = titleHits === 1 && tWords.size <= 3 && words.length <= 8
+    const score = titleHits * 10 + sumHits * 3 + (strongSingle ? 8 : 0)
+    if ((titleHits >= 2 || (titleHits >= 1 && sumHits >= 1) || strongSingle) && score > bestScore) { best = t; bestScore = score }
+  }
+  return best ? { id: best.id, title: best.title, score: bestScore } : null
+}
+
+// Restore a matched thread as the live conversation WITHOUT losing the current one (parks it).
+// Used by the implicit-resume hook; separate from resumeConversation so no disambiguation UI.
+export async function restoreThreadById(id) {
+  return await switchTo(id)
+}
+
 export function listThreads() {
   const store = read()
   return Object.values(store.threads)

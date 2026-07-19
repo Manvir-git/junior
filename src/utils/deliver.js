@@ -152,6 +152,18 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
   const blk = blocks ? (Array.isArray(blocks) ? blocks : [blocks]) : null   // accept a single block or an array
   try { const { appendMessage } = await import('../dashboard/chatStore.js'); appendMessage('proactive', clean, blk?.length ? { topic, blocks: blk } : { topic }) } catch {}
 
+  // THE SYSTEMIC FIX (Manvir: "maybe user ignores it for some time and it vanishes in the chat"):
+  // any message carrying a QUESTION block is a DECISION — chat is just where it's mentioned. The
+  // decision itself is recorded in the persistent pending-decisions store that the app's top-right
+  // badge + Decisions Center read; it stays there until answered, no matter how far chat scrolls.
+  try {
+    const q = (blk || []).find(b => b && b.type === 'question' && Array.isArray(b.options))
+    if (q) {
+      const { recordDecision } = await import('./decisions.js')
+      recordDecision({ question: q.question || clean, text: clean, topic, title: opts.title || 'Junior', options: q.options })
+    }
+  } catch {}
+
   // Continuous memory: if this proactive nudge OFFERED to do something ("want me to pull that
   // together?"), record it as an open loop so a later "yes do that" binds to a real action instead
   // of the model fabricating a hollow "on it, in a bit". This was the core conversation bug.

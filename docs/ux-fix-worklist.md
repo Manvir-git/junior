@@ -1,0 +1,205 @@
+# UX fix worklist — 2026-07-20 audit
+
+THE PRINCIPLE (Manvir): users know NOTHING about Junior's internals. Every user-facing decision:
+(a) Junior can safely decide → JUST DO IT silently. (b) genuinely needs the user → pop-up with
+buttons in plain language — never 'say <command>', never internal names. Decisions live in the
+persistent Decisions Center (top-right badge), chat is only a pointer.
+
+DONE in the same session: decisions store + /decisions endpoints + app badge/center; deliver()
+question-blocks auto-recorded; approvalGate default Approve/Deny buttons + explain/pay fields;
+evidence-dupes auto-absorbed; connect-flow input cards; scheduler dupe-card humanized.
+
+## agentloop-replies
+- [ ] **high/command-speak** `agentLoop.js:868` (ask-with-buttons)
+  - now: flagged X/Y as possible duplicates — say "merge memory employer and employment_signal" if they're the same thing
+  - fix: Show a pop-up: "I found two notes that look like the same thing: [plain-English restatement of fact A] and [fact B]. Combine them?" with [Combine] [Keep both] buttons. Never show raw key names like employment_signal, never tell the user to say a command.
+- [ ] **high/command-speak** `agentLoop.js:3985` (ask-with-buttons)
+  - now: N things waiting for your OK: ... Say "approve 1", "approve all", or "deny 2".
+  - fix: Render each pending item as a card with [Approve] [Deny] buttons (the live task card already exists for this), plus one [Approve all]. Text fallback: "2 things need your OK — tap Approve or Deny on each."
+- [ ] **high/command-speak** `agentLoop.js:3791` (ask-with-buttons)
+  - now: Reply "approve <cvv>" (like "approve 123") to pay — ... or "no" to cancel.
+  - fix: Payment approval pop-up: "Ready to pay ₹X on <site>. Enter your card's 3-digit code to approve." with a secure CVV field + [Pay] [Cancel] buttons — never a typed chat command containing a CVV.
+- [ ] **high/command-speak** `agentLoop.js:3818` (ask-with-buttons)
+  - now: Send it like "user: yourID pass: yourpass" (or the mobile number), or say "cancel".
+  - fix: Login pop-up with username + password fields and [Sign in] [Cancel] buttons: "<Site> needs your login to finish '<goal>'." Same fix applies to the twin at line 3834.
+- [ ] **high/command-speak** `executeTool.js:255` (ask-with-buttons)
+  - now: 📧 Ready to send:\n To: ... ---\nReply 'yes' to send.
+  - fix: Show the draft with [Send] [Edit] [Cancel] buttons: "Here's the email to <name> — send it?" (still accept a spoken yes).
+- [ ] **med/internal-jargon** `agentLoop.js:807` (ask-with-buttons)
+  - now: Install it with "npm install -g @anthropic-ai/claude-code" (needs your Claude subscription), then tap this again — or tell me where it is: "claude is at /path/to/claude".
+  - fix: "I couldn't find Claude Code on this Mac. It's a one-time install that lets me fix my own code." with [Install it for me] (Junior runs npm itself, it can) and [I already have it] (opens a file picker). No terminal commands or path syntax in chat.
+- [ ] **med/command-speak** `agentLoop.js:902` (ask-with-buttons)
+  - now: That token didn't work: ... fix it in Settings → Connectors, or say "connect ${pc.id}" to retry.
+  - fix: "That code didn't work for <Name>." with [Paste a new one] [Open settings] [Skip for now] buttons. Never expose the internal connector id (gmaps, gdrive) or tell the user to say a command.
+- [ ] **med/command-speak** `agentLoop.js:962` (ask-with-buttons)
+  - now: Parked conversations (N): 1. ... \n\nSay "back to the <name> conversation" to reopen any.
+  - fix: List each parked conversation as a tappable row/button that resumes it: "Here's what we've set aside — tap one to pick it back up."
+- [ ] **med/command-speak** `agentLoop.js:976` (ask-with-buttons)
+  - now: A few match "X": 1. ... \nWhich one — say the number.
+  - fix: "A few conversations match — which one?" with each candidate as a button (still accept a spoken number).
+- [ ] **med/command-speak** `agentLoop.js:1120` (ask-with-buttons)
+  - now: Which device — or everything?\n• "mac status"\n• "iphone 13 status"\n• "full system status" for all devices
+  - fix: "Which device?" with [Mac] [iPhone 13] [Everything] quick-reply buttons — never quoted commands to read out.
+- [ ] **med/command-speak** `agentLoop.js:1085` (auto)
+  - now: Ask me for the news first (say "news"), then I can summarize those headlines.
+  - fix: This branch is only reached after the auto-fetch also failed, so it should never tell the user to run a step Junior owns. Reply: "I couldn't reach the news feed just now — I'll retry in a minute and send you the summary." (and actually retry).
+- [ ] **med/internal-jargon** `agentLoop.js:885` (fine)
+  - now: Merged — kept "${done.kept}", folded "${done.dropped}" into it (old value saved in its history).
+  - fix: kept/dropped are raw memory key names (e.g. employment_signal). Say: "Merged those two into one — nothing was lost, I kept the older detail in its history."
+- [ ] **med/internal-jargon** `agentLoop.js:3944` (fine)
+  - now: Worked on it: healed 2, escalated 1 to Claude. I'll confirm when the fix lands.
+  - fix: "Claude"/"escalated" is repair-pipeline internals. Say: "Fixed most of it. One thing needs a deeper code fix — I've started on that and will let you know the moment it's done."
+- [ ] **med/command-speak** `agentLoop.js:4078` (ask-with-buttons)
+  - now: Say "use chrome profile <name or Profile N>" to switch — pick the one you're signed into LeetCode on.
+  - fix: "Which Chrome profile should I use — the one you're signed into LeetCode with?" with one button per profile name. Hide the internal directory names (Profile 2 etc.).
+- [ ] **med/should-ask** `agentLoop.js:1483` (ask-with-buttons)
+  - now: Updated draft to ${contact}:\n\n"..."\n\nSend it, or tell me what to change.
+  - fix: Show the draft with [Send] [Discard] buttons plus free-text edits: "Here's the updated message to <name> — send it?"
+- [ ] **med/command-speak** `agentLoop.js:3762` (ask-with-buttons)
+  - now: To save it I need the number and expiry — like: save card 4111 1111 1111 1111 exp 12/27.
+  - fix: Secure card form pop-up (number + expiry fields, [Save] [Cancel]): "I can keep this card in the Mac's encrypted Keychain — the security code is never stored." Card numbers should not be typed into chat.
+- [ ] **med/command-speak** `agentLoop.js:1312` (fine)
+  - now: I need your number first — say "my number is +91…" once.
+  - fix: "What's your WhatsApp number? I'll remember it." — then accept a bare number as the answer, no command phrasing required.
+- [ ] **med/internal-jargon** `executeTool.js:77` (fine)
+  - now: The ${name} step took too long, so I stopped waiting on it — try again in a moment.
+  - fix: ${name} is an internal tool id (fetchEmail, mcp__github__search_repos). Map it to a human phrase or drop it: "That was taking too long, so I've moved on — ask me again in a moment."
+- [ ] **med/command-speak** `executeTool.js:305` (ask-with-buttons)
+  - now: Found N file(s) ... Reply with a number to pick, or I'll use the newest automatically.
+  - fix: Each file as a tappable row: "Found 3 — tap one, or I'll go with the newest." (The auto-newest fallback is right — keep it.)
+- [ ] **med/command-speak** `executeTool.js:490` (fine)
+  - now: I don't have your own WhatsApp number saved yet, so I can't message "you". Tell me your number once (e.g. "my number is +91…") and I'll remember it for self-sends.
+  - fix: "I don't know your own number yet — what is it? I'll remember it." (accept a bare number; same fix for the twin at line 526).
+- [ ] **med/internal-jargon** `executeTool.js:666` (fine)
+  - now: ✅ Job profile updated: ${args.field} = ${args.value}
+  - fix: key=value config syntax. Say: "Got it — your job profile now lists <value> for <plain field name>."
+- [ ] **low/internal-jargon** `agentLoop.js:827` (ask-with-buttons)
+  - now: Reconnected what I could. Still down: ${d.name} (${d.why}); ... open Settings → Connectors in the app to update it.
+  - fix: d.why is a raw probe error. "I reconnected Slack and GitHub. Notion still needs a fresh access key." with [Fix Notion] button opening that connector's settings page.
+- [ ] **low/internal-jargon** `agentLoop.js:884` (fine)
+  - now: I couldn't find both "${mm[1]}" and "${mm[2]}" in the same place — maybe one was already merged.
+  - fix: "Looks like those two were already combined — nothing left to merge." (no raw key names, no 'same place' category talk).
+- [ ] **low/command-speak** `agentLoop.js:941` (fine)
+  - now: Parked "X" — I've got the whole thread. Say "back to the <first words> conversation" anytime and I'll pick up where we left off.
+  - fix: "Parked — I've got the whole thread. Bring it up whenever you like and I'll pick up right where we left off." (optionally a [Resume] chip on the parked card).
+- [ ] **low/command-speak** `agentLoop.js:1231` (fine)
+  - now: Whose WhatsApp chat should I pull media from? Say e.g. "download the photos from mom's whatsapp chat".
+  - fix: "Whose chat should I pull the photos from?" — a name as the reply should be enough, no example command.
+- [ ] **low/command-speak** `agentLoop.js:2218` (fine)
+  - now: Got it — *${chosen.name}* (${chosen.modified}) added. Say 'email it to [address]'.
+  - fix: "Got it — <file> is attached. Who should I email it to?" (accept a bare name/address as the answer).
+- [ ] **low/internal-jargon** `agentLoop.js:2085` (fine)
+  - now: Mode: ${getMode()}
+  - fix: Translate the internal mode key to its plain meaning, e.g. "I'm fully active — watching and ready to help." / "I'm in quiet mode — I'll only speak when you ask."
+- [ ] **low/internal-jargon** `executeTool.js:648` (fine)
+  - now: Mode set to ${modeVal}: ${descriptions[modeVal]}
+  - fix: Drop the internal key, keep only the plain description: "Done — I'll observe quietly and only speak when you ask."
+- [ ] **low/ok-but-wording** `executeTool.js:158` (fine)
+  - now: That action isn't allowed from a remote/untrusted source for safety.
+  - fix: "For safety I can only do that when you ask from one of your own devices."
+- [ ] **low/internal-jargon** `executeTool.js:743` (fine)
+  - now: Unknown tool: ${name}
+  - fix: If this ever reaches chat it leaks internal tool ids: "I couldn't do that one — something on my side isn't wired up. I've logged it." (log the tool name internally).
+- [ ] **low/internal-jargon** `executeTool.js:685` (fine)
+  - now: (memory unavailable: ${e.message})
+  - fix: Raw exception text can surface in a reply. "I couldn't reach my notes just now — going from what I remember." (log e.message internally).
+
+## background-cards
+- [ ] **high/command-speak** `selfHeal.js:66` (ask-with-buttons)
+  - now: Heads up — ${issue.summary}. I'm keeping an eye on it; say "heal yourself" to force a fix now.
+  - fix: Non-critical behavior warns: either stay silent (Junior is already watching it) or, if surfaced, attach buttons: 'Heads up — <plain summary>. I can fix this now or keep watching.' [Fix it now] [Keep watching]. Never print a magic phrase to say.
+- [ ] **high/internal-jargon** `selfHeal.js:65-69` (auto)
+  - now: Found a problem with how I'm behaving: ${issue.summary} — issue.summary comes straight from behaviorMonitor (e.g. 'junior-nowplaying logged the same error 20x in the log'), full of pm2 process names and log-speak.
+  - fix: Junior is about to fix it itself (canRepair branch) — don't announce raw diagnostics at all. Say nothing until done, then one plain line: 'I noticed I was misbehaving in the background and fixed it.' Map internal keys to human phrases (junior-nowplaying → 'my music tracker'); keep the raw summary in logs only.
+- [ ] **med/internal-jargon** `selfHeal.js:87-88` (auto)
+  - now: Fixed it — ${issue.key.split(':')[0]} resolved (${r.filesChanged?.length || 0} file(s) changed, backup ${r.backup}).
+  - fix: issue.key is an internal key and 'files changed / backup <git-ref>' is repo-speak. Plain: 'Fixed the problem I mentioned — everything's back to normal.' File counts and backup refs go to the log, not the user.
+- [ ] **med/vanishes-in-chat** `selfHeal.js:72-79` (ask-with-buttons)
+  - now: Question block: 'I can fix problems like this myself if Claude Code is available on this Mac. Do you have a Claude subscription?' [I have Claude — set it up] [Not now] — delivered only into the chat feed.
+  - fix: The buttons are right, but this one-shot setup decision (asked at most once/24h) scrolls away and dies. Also 'Claude Code' is internal tooling jargon — say 'I can repair myself automatically if you have a Claude subscription.' Register it in the persistent decisions-center with the top-right badge so it survives until answered.
+- [ ] **high/vanishes-in-chat** `selfHeal.js:104-116` (ask-with-buttons)
+  - now: Sign-in-again pop-up: 'Quick thing — ${names} needs you to sign in again...' with [Sign in with Google]/[Fix <name>] buttons — good shape, but it lives only in the chat feed, and the fallback button label is 'Fix ${authNeeds[0].name}' using the raw internal tool name.
+  - fix: Keep the buttons; add the ask to the persistent decisions-center (a lost re-auth means the capability stays dead silently). Map tool names to human names for the label ('webSearch' → 'web search', 'wa' → 'WhatsApp').
+- [ ] **med/should-be-auto** `selfHeal.js:119-122` (auto)
+  - now: Found an issue I'm working on: ${names}. I'll let you know if I need you. — ${names} are raw probe tool names (e.g. webSearch, gmail_reader).
+  - fix: Junior is handling it and explicitly says it doesn't need the user — so say nothing. Notify only if the repair fails AND the user must act; then use human capability names ('web search', 'email'), never internal tool ids.
+- [ ] **high/internal-jargon** `selfHeal.js:132-145` (ask-with-buttons)
+  - now: Connector-down card: '...stopped working: ${d.name} (${d.why})' — d.why is the internal probe reason (e.g. '401', 'spawn failed'); [Reconnect now] sends 'reconnect my connectors'. Card lives only in chat.
+  - fix: Right shape (buttons), wrong words: 'Your Google Drive connection has stopped working — want me to reconnect it?' Translate d.why into 'it needs a fresh sign-in' / 'it crashed' or drop it; 'connector' itself is internal — name the service instead. Also register in the decisions-center so a missed card doesn't leave the service dead for weeks.
+- [ ] **high/vanishes-in-chat** `server.js:4370-4380` (ask-with-buttons)
+  - now: WhatsApp watchdog: '⚠️ WhatsApp's web session has disconnected — it needs a re-link. Want the QR or a pairing code? (Code works from anywhere: WhatsApp ▸ Linked Devices ▸ ...)' with [Pairing code]/[QR image] buttons, appended to app chat + one push.
+  - fix: Buttons and plain wording are right. But this is a Junior-capability-is-DOWN decision that only exists as a chat bubble on a 6h rate-limit — if it scrolls away, WhatsApp stays dead invisibly. Must be a persistent decisions-center entry + badge until re-linked. Minor wording: 'web session' → 'WhatsApp got disconnected from this Mac'.
+- [ ] **high/internal-jargon** `server.js:4420-4423` (ask-with-buttons)
+  - now: My relay link is being rejected — the RELAY_SECRET on this Mac no longer matches the Cloudflare worker's... Fix: set the SAME value in .env (RELAY_SECRET) and via `wrangler secret put RELAY_SECRET`, then restart me.
+  - fix: Worst offender: RELAY_SECRET, .env, Cloudflare worker, wrangler CLI — a user can do none of that. Plain: 'I've lost the secure link I use to reach you when you're away from home — it needs a quick re-setup.' [Fix it for me] (runs a guided/automated re-pair flow) [Not now]. Keep the wrangler recipe in the log for the developer. Register in decisions-center — the offline phone→Mac path is silently dead until acted on.
+- [ ] **med/should-be-auto** `scheduler.js:59-61` (auto)
+  - now: Heads up — overnight self-check found a problem: ${failed} failing (${summary}). Everything else is fine; worth a look when you're up. — ${failed}/${summary} are internal harness gate names ('12/16 passing', gate ids).
+  - fix: 'Worth a look' at what? A user can't look at reliability gates. Route the failure to the self-heal/repair path automatically and stay silent; only surface if the failure maps to a user-visible capability, in plain words ('Music control on your phone broke overnight — I'm fixing it'). Gate names stay in reliability_history.jsonl.
+- [ ] **high/internal-jargon** `scheduler.js:764-775` (ask-with-buttons)
+  - now: Memory-hygiene card: 'While tidying my memory I found entries that might be the same thing: "${p.a}" and "${p.b}" (${p.cat}). Want me to merge them?' — p.a/p.b/p.cat are raw memory keys/categories (the employer vs employment_signal class of jargon); button command embeds the raw keys.
+  - fix: Asking is right (never guess a merge), but show human meaning not storage keys: render each entry's VALUE and a humanized label ('You told me your employer is X' vs 'Your email suggests you work at X — same thing?'). Buttons act on ids internally, invisibly. Also: this is a genuine pending decision fired at 2:50am — chat-only means it's gone by morning; it belongs in the decisions-center with the badge.
+- [ ] **low/ok-but-wording** `scheduler.js:820` (fine)
+  - now: Junior learned ${ok.length} face photo(s): ${[...new Set(ok.map(e => e.person))].join(', ')}
+  - fix: Action is correctly automatic; just speak first-person and plainly: 'I can now recognize Bebe Ji in photos — thanks for the new pictures.' Drop the count-of-files phrasing.
+- [ ] **high/command-speak** `proactiveHooks.js:264-265` (ask-with-buttons)
+  - now: Coding session starting — want the focus mix on the 13? Just say "play focus songs".
+  - fix: Two violations: 'Just say <command>' is command-speak, and 'the 13' is Manvir's private device shorthand a user would never parse. Use a button card: 'Starting a coding session — want your focus mix on?' [Play it] [No thanks], with the device chosen automatically (wherever music last played).
+- [ ] **high/vanishes-in-chat** `deliver.js:152-153` (ask-with-buttons)
+  - now: Every question block (blocks: [{type:'question', options:[...]}]) is appended only to the chat feed via chatStore.appendMessage — deliver() has no persistent store of unanswered decisions, so ALL background asks (re-auth, connector reconnect, WhatsApp re-link, memory merge, Claude setup) share one fate: scroll away and die.
+  - fix: This is the systemic fix point: at the deliver() chokepoint, any message carrying a question block should ALSO be written to a pending-decisions store (id, question, options, created, answered) that powers the decisions-center page + top-right badge; answering from either surface resolves it everywhere. One change here covers every current and future background ask.
+- [ ] **low/ok-but-wording** `batteryWatcher.js:223-280` (fine)
+  - now: Battery alerts ('Mac's down to 10% — plug it in now', 'You have "X" in N min. Low on: ...') — plain language, correct once-per-discharge arming, purely informational.
+  - fix: No change needed — this file is the model the others should follow: human words, no commands, no jargon, acts as FYI only where no decision is required.
+
+## decision-points
+- [ ] **med/should-be-auto** `dedupMerge.js:138` (auto)
+  - now: Report-only rule: any synonym-group pair without value agreement (grp && !eq) is pushed to `possible` for the user to decide — even when one side is source:'observed' (Junior's own evidence) and the other is source:'user' (something Manvir said). The trust hierarchy (user=3 > observed=2 > synthesized=1) already exists in entryTrust() but is only used to pick a winner AFTER a merge is approved, never to decide whether asking is needed at all.
+  - fix: When a synonym-group pair mixes sources (one 'user', one 'observed'/'synthesized'), auto-merge silently: the user-stated value wins as the surviving value, the observed value goes to history as corroborating evidence — the user should never be asked to adjudicate between what they said and what Junior noticed. Reserve the pop-up strictly for pairs where BOTH entries are source:'user' with genuinely different values (two conflicting claims only the user can settle), and for structured entities.
+- [ ] **med/should-ask** `dedupMerge.js:137` (ask-with-buttons)
+  - now: Auto-merge rule `cos >= 0.88` fires on embedding similarity alone, with no value-equality and no source check — so two conflicting user-stated facts with near-identical wording (e.g. "gym at 6am" vs "gym at 7am") can be silently merged, with the newer claim winning and the older one demoted to a 3-slot history the user never sees.
+  - fix: Keep cosine>=0.88 auto-merge only when values are compatible or sources differ in trust. When both entries are source:'user' AND normalized values conflict, downgrade to the ask path regardless of cosine: "I have two versions of the same thing — 'gym at 6am' (from March) and 'gym at 7am' (from last week). Which is right?" with [6am] [7am] [Keep both] buttons.
+- [ ] **high/internal-jargon** `scheduler.js:764-775` (ask-with-buttons)
+  - now: Nightly duplicate card shows raw internal keys and category with NO values: 'While tidying my memory I found entries that might be the same thing: "sleep_pattern" and "sleep_schedule" (behaviour). Want me to merge them?' — and only possible[0] gets a card; every other flagged pair exists only in a console.log and is never surfaced to anyone.
+  - fix: The card must show what the user needs to DECIDE: humanized key names (underscores→spaces) plus BOTH stored values — 'I have two notes that look like the same thing: Sleep pattern: "sleeps ~2am" and Sleep schedule: "2am–10am". Same thing?' [Yes, combine them] [No, keep both]. Drop the category name (behaviour/work_environment are internal file names). Surface every flagged pair — one card listing each pair with its own button row, or queue them one per night — never silently drop pairs 2..N.
+- [ ] **high/command-speak** `agentLoop.js:868` (ask-with-buttons)
+  - now: The 'clean your memory' reply ends with command-speak: 'flagged dob/birthday_date as possible duplicates — say "merge memory dob and birthday_date" if they're the same thing'.
+  - fix: Attach the same question-block used by the nightly card: show both humanized keys with their values and [Combine them] [Keep both] buttons (button internally sends the merge command). Never instruct the user to type/say a command string.
+- [ ] **high/command-speak** `approvalGate.js:63` (ask-with-buttons)
+  - now: In-app approval fallback is chat text with command-speak: '🔐 <prompt> — reply "approve" or "deny".' — buttons only appear when the caller passed custom blocks; the common no-blocks path makes the user type a magic word, and the line scrolls away in chat.
+  - fix: Always attach a default question block when no custom blocks are given: the prompt plus [Approve] [Deny] buttons wired to /screen/approve with the approvalId. The chat message is the card, not an instruction to reply with keywords.
+- [ ] **high/command-speak** `approvalGate.js:96` (ask-with-buttons)
+  - now: askChoice renders options as a numbered text list ending '(reply with the number or the name)' — the user is told how to type an answer instead of being given tappable options.
+  - fix: Render each option as its own button (label = option text, tap resolves with that value); keep the free-text reply as a silent fallback for voice, but never print the '(reply with…)' instruction.
+- [ ] **high/ok-but-wording** `approvalGate.js:32-36` (ask-with-buttons)
+  - now: An approval record carries only {kind, prompt, title} — one free-text line. There is no structured what/why/impact, and payment kinds carry no amount/to/reason fields, so the phone card can only show whatever sentence the calling engine happened to write. defaultTitle also has no entries for 'action' and 'ask' (both fall to the generic 'Junior needs your OK').
+  - fix: Extend the record to { kind, what, why, impact, details } and have the DECISIONS-CENTER card render per kind: PASSWORD — what: 'Sign in to <site> as you'; will-do: 'type your saved password once'; why-you: 'passwords are never used without your OK'. OTP — what: 'a one-time code arrived for <site>'; will-do: 'enter code ending ••34'; why-you: 'codes prove it's really you'. CARD — what: 'payment page on <site>'; will-do: 'fill card ending 1234 — you type the CVV yourself, it is never stored'; why-you: 'your card details are about to be shared with this site'. PAY — details REQUIRED: {amount, to, reason} → 'Pay ₹2,499 to Amazon for the AirPods case'; will-do: 'press Pay once, nothing else'; why-you: 'money leaves your account'. ORDER — details: {item, price, address, total} → 'Place this order?'; will-do: 'click Place Order'; why-you: 'this spends money and may not be cancellable'. CAPTCHA — what: 'the site wants proof a human is present' + screenshot; why-you: 'only you can solve it'. COMMIT — what: the exact content about to be sent/posted/deleted, verbatim; why-you: 'this can't be undone once sent'. CHOICE — the question + each option as a button; why-you: 'I don't know your preference here yet'. ACTION — what it will do, on which app/site, what changes. ASK — the plain question, why Junior can't know the answer itself. Every card = one-line what-this-is, one-line what-Junior-will-do, one-line why-it-needs-you, then buttons.
+- [ ] **med/should-ask** `approvalGate.js:120` (ask-with-buttons)
+  - now: resolveApproval with no id resolves the NEWEST pending approval — a bare 'approve' in chat while two gates hang (e.g. a parked order and a fresh sign-in) approves whichever arrived last, which may not be the one the user was looking at.
+  - fix: When more than one approval is pending and no id was given, don't guess: reply with a card listing each pending item by its title with per-item [Approve] [Deny] buttons. Buttons always carry the id, so only ambiguous typed/voice replies hit this path.
+- [ ] **low/vanishes-in-chat** `approvalGate.js:77` (fine)
+  - now: A parked gate that expires (up to 6h wait) silently returns {approved:false, timedOut:true} and deletes the record — nothing tells the user their queued order/task was abandoned; it just vanishes from the approvals queue.
+  - fix: On park-timeout, deliver one plain notice: 'I waited 6 hours for your OK on "Order: AirPods Pro" and then stopped — say the word and I'll pick it up again' with a [Restart it] button if the engine supports resume.
+- [ ] **med/should-be-auto** `repairAgent.js:303` (auto)
+  - now: Successful Layer-1 self-heals notify the user with internals: '🔧 Junior self-heal: auto-healed: restarted junior-nowplaying, restarted junior-whatsapp — all healthy now' — pm2 process names for a routine, reversible, already-completed fix.
+  - fix: A successful safe remediation is the memory-cleaning case: do it silently (log to repair_log.jsonl only). If any user-visible symptom existed (e.g. music tracking was down), at most one plain line: 'Music tracking hiccuped earlier — fixed.' Never process names.
+- [ ] **med/internal-jargon** `repairAgent.js:304-305` (auto)
+  - now: Escalation/deferral notify strings expose internals the user can't act on: 'asked Claude to diagnose: message_summaries.jsonl (see repair_proposals.jsonl)' and 'deferred (Claude budget): x_messages.jsonl' — filenames, an internal proposals file, and budget mechanics.
+  - fix: Map each stale source to its plain feature name (x_messages.jsonl→'WhatsApp messages', nowplaying_events.jsonl→'music tracking', world_state.json→'my picture of your day') and say only: 'Something's off with WhatsApp message tracking — I'm working on a fix and will tell you if I need you.' Budget deferrals are internal scheduling: stay silent (log only).
+- [ ] **med/internal-jargon** `repairAgent.js:346-349` (auto)
+  - now: runSystemRepair's summary notify leaks the same internals plus a raw line from the LLM-facing report: 'unresolved: <first line of reportForLLM(after)>' — text formatted for a model, shown to the user.
+  - fix: Silent when healed. When something stays broken AND has a user-visible effect, one plain sentence naming the feature in human terms ('I still can't read your WhatsApp messages — working on it'); never reportForLLM output, filenames, or 'Claude budget'.
+- [ ] **high/command-speak** `selfHeal.js:66` (ask-with-buttons)
+  - now: Non-critical behavior finding tells the user to speak a command: 'I'm keeping an eye on it; say "heal yourself" to force a fix now.'
+  - fix: 'Heads up — <plain summary>. I'm keeping an eye on it.' with buttons [Fix it now] (internally sends the heal command) and [It's fine].
+- [ ] **med/internal-jargon** `selfHeal.js:87` (fine)
+  - now: Post-fix confirmation exposes internals: 'Fixed it — errors resolved (2 file(s) changed, backup d2f6095).' — issue.key fragments, file counts, and a git hash mean nothing to a user (issue.summary at lines 68-69 likewise carries behaviorMonitor's pm2 names, e.g. 'junior-nowplaying logged the same error').
+  - fix: Translate both the summary and the confirmation to feature language via the same process→feature map: 'Found a problem — I kept logging the same music-tracking error. Fixed it.' Keep file counts and backup hashes in repair_log.jsonl only.
+- [ ] **low/internal-jargon** `connectorManager.js:115` (fine)
+  - now: addConnector failure string surfaced in chat: 'Added "GitHub" but it didn't connect — check the token/args. It's saved; fix and hit Reconnect.' — 'args' is developer jargon and 'check the token' gives no path to do so.
+  - fix: 'GitHub didn't connect — the token looks wrong or expired. Open Settings → Connectors → GitHub to re-enter it, or tap below to try again.' with a [Try again] button where the UI supports blocks.
+- [ ] **med/internal-jargon** `connectorManager.js:177-181` (ask-with-buttons)
+  - now: probeConnectors returns the raw config key as `name` (e.g. 'gdrive', 'sqlite'), and selfHeal.js:135 pipes it straight into the user notification: 'The gdrive connector has stopped working: gdrive (never connected (bad token, sign-in needed, or install failure))' — internal id, doubled parentheses, and a three-guess why-string.
+  - fix: Resolve the display name from CATALOG (gdrive→'Google Drive') before returning, and make `why` a single human clause per case: 'needs you to sign in again' / 'its access token stopped working' / 'stopped responding'. The pop-up then reads 'Google Drive lost access — reconnect?' [Reconnect] [Not now], which selfHeal already renders as buttons.
+- [ ] **med/command-speak** `agentLoop.js:903` (ask-with-buttons)
+  - now: Failed connector-token paste replies with command-speak: 'That token didn't work: … fix it in Settings → Connectors, or say "connect github" to retry.'
+  - fix: 'That token didn't work — it may be missing a permission or have a typo.' with [Try another token] (re-opens the paste flow) and [Open Settings] buttons; never 'say connect <id>'.

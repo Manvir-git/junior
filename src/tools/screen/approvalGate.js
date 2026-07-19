@@ -18,6 +18,41 @@ function defaultTitle(kind) {
             pay: 'Payment needs your OK', order: 'Order needs your OK', captcha: 'Captcha — needs you',
             commit: 'Action needs your OK', choice: 'Junior needs you to pick' })[kind] || 'Junior needs your OK'
 }
+// Plain-language definitions per kind — the Decisions Center renders these so a user who knows
+// NOTHING about Junior's internals still understands: what this is, what Junior will do on
+// approve, and why it needs a human. Callers can override any field via `explain`.
+const KIND_EXPLAIN = {
+  password: { what: 'A website is asking Junior to sign in for you.',
+              why:  'Passwords are yours — Junior never enters one without your OK.',
+              impact: 'Approve: Junior signs in and continues the task. Deny: the task stops, nothing is entered.' },
+  otp:      { what: 'A one-time code arrived to verify a sign-in Junior is doing for you.',
+              why:  'Codes prove it\'s really you — so you confirm before Junior uses one.',
+              impact: 'Approve: Junior enters the code and continues. Deny: the sign-in is abandoned.' },
+  card:     { what: 'A payment step needs your card\'s security code (CVV).',
+              why:  'Junior never stores or reuses your CVV — you provide it fresh, every time.',
+              impact: 'Approve with the code: payment goes through. Deny: nothing is charged.' },
+  pay:      { what: 'Junior is about to make a payment on your behalf.',
+              why:  'Money never moves without your explicit yes.',
+              impact: 'Approve: the payment is made. Deny: nothing is charged, the cart stays as-is.' },
+  order:    { what: 'An order is ready to be placed.',
+              why:  'Junior fills everything but never buys without your OK.',
+              impact: 'Approve: the order is placed. Deny: nothing is ordered, the cart is kept.' },
+  captcha:  { what: 'A website is showing a "prove you\'re human" test Junior can\'t (and shouldn\'t) pass alone.',
+              why:  'Captchas are meant for you — Junior won\'t fake being you.',
+              impact: 'Solve it and the task continues; ignore it and the task waits, then stops.' },
+  commit:   { what: 'Junior reached a step that changes something for real (post, send, submit).',
+              why:  'Anything that can\'t be undone gets your look first.',
+              impact: 'Approve: the action happens. Deny: it\'s skipped, everything before is kept.' },
+  choice:   { what: 'Junior hit a fork and both paths are reasonable.',
+              why:  'This is a taste call, not a technical one — it\'s yours.',
+              impact: 'Pick one and the task continues down that path.' },
+  ask:      { what: 'Junior needs one piece of information to keep going.',
+              why:  'Only you know this.',
+              impact: 'Answer and the task continues; leave it and the task waits.' },
+  action:   { what: 'Junior wants to take an action that touches your stuff.',
+              why:  'It affects your accounts or data, so it asks first.',
+              impact: 'Approve: it happens. Deny: it doesn\'t — nothing else changes.' },
+}
 // Update-in-place: an already-registered approval's decision (set by the endpoint / voice / chat).
 // Lets the queue be answered later without the calling engine losing the record.
 
@@ -29,11 +64,16 @@ function defaultTitle(kind) {
 // of timing out in ~90s, so several tasks can queue up and Manvir approves them at his leisure. `title`
 // labels the queue row (e.g. "Order: AirPods Pro"). Only detachable/background tasks should park —
 // an inline /command that parks would hold the HTTP request open.
-export async function requestApproval({ kind = 'action', prompt, value = null, screenshot = null, waitSec = 90, blocks = null, title = null, park = false, parkHours = 6 } = {}) {
+export async function requestApproval({ kind = 'action', prompt, value = null, screenshot = null, waitSec = 90, blocks = null, title = null, park = false, parkHours = 6, explain = null, pay = null } = {}) {
   const id = newId()
   const all = load()
   if (park) waitSec = Math.max(waitSec, parkHours * 3600)
-  all[id] = { id, kind, prompt, value, screenshot, ts: Date.now(), decision: null, title: title || defaultTitle(kind), park: !!park }
+  // explain {what,why,impact} + pay {amount,to,reason} feed the Decisions Center — plain language
+  // a user with zero Junior knowledge can act on. pay.reason defaults to "on your request" when
+  // the action came from an explicit user command (caller sets it; e.g. "you asked me to send this").
+  all[id] = { id, kind, prompt, value, screenshot, ts: Date.now(), decision: null, title: title || defaultTitle(kind), park: !!park,
+              explain: { ...(KIND_EXPLAIN[kind] || KIND_EXPLAIN.action), ...(explain || {}) },
+              ...(pay ? { pay: { amount: pay.amount ?? null, to: pay.to ?? null, reason: pay.reason ?? 'on your request' } } : {}) }
   save(all)
 
   // Mirror onto an ACTIVE live-task card (e.g. shopping) so its gate shows inline on that task's card.
@@ -59,8 +99,15 @@ export async function requestApproval({ kind = 'action', prompt, value = null, s
       })
     }
   } catch {}
-  // Also surface in-app: a tap-to-approve block (e.g. a masked CVV form) when given, else reply in chat.
-  try { const { appendMessage } = await import('../../dashboard/chatStore.js'); const bl = blocks ? blocks.map(b => ({ ...b, id })) : null; appendMessage('proactive', `🔐 ${prompt}${bl ? '' : ' — reply "approve" or "deny".'}`, bl ? { topic: 'approval', approvalId: id, blocks: bl } : { topic: 'approval', approvalId: id }) } catch {}
+  // Also surface in-app: custom blocks when given, else a DEFAULT Approve/Deny button block —
+  // never 'reply "approve" or "deny"' command-speak (users tap; voice still works as a bonus).
+  try {
+    const { appendMessage } = await import('../../dashboard/chatStore.js')
+    const bl = blocks ? blocks.map(b => ({ ...b, id }))
+      : [{ id, type: 'question', question: prompt, options: [
+          { label: 'Approve', command: 'approve' }, { label: 'Deny', command: 'deny' } ] }]
+    appendMessage('proactive', `🔐 ${prompt}`, { topic: 'approval', approvalId: id, blocks: bl })
+  } catch {}
 
   // Poll for a decision.
   const deadline = Date.now() + waitSec * 1000

@@ -764,13 +764,15 @@ schedule('50 21 * * *', async () => {   // 21:20 UTC ≈ 02:50 IST
     if (r.possible.length) {
       const { deliver } = await import('./utils/deliver.js')
       const p = r.possible[0]
+      // PLAIN language, no internal key names as-is, buttons carry the command invisibly.
+      const ha = p.a.replace(/_/g, ' '), hb = p.b.replace(/_/g, ' ')
       await deliver(
-        `While tidying my memory I found entries that might be the same thing: "${p.a}" and "${p.b}" (${p.cat}). Want me to merge them?`,
+        `I've got two notes that look like the same thing — one filed as "${ha}", one as "${hb}". Should I combine them into one?`,
         { topic: 'system health', title: 'Junior · memory', blocks: [{
-          type: 'question', question: `Merge "${p.a}" and "${p.b}"?`,
+          type: 'question', question: `Combine "${ha}" and "${hb}"?`,
           options: [
-            { label: 'Merge them', command: `merge memory ${p.a} and ${p.b}` },
-            { label: 'Keep both', command: null },
+            { label: 'Combine them', command: `merge memory ${p.a} and ${p.b}` },
+            { label: 'Keep separate', command: null },
           ],
         }] }).catch(() => {})
     }
