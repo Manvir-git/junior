@@ -2066,6 +2066,44 @@ app.post('/decisions/respond', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
+// ── SCREEN CONTROL — mirror the WHOLE Mac to the phone + drive the real cursor/keyboard. Start/stop.
+app.get('/screen/frame.jpg', auth, async (req, res) => {
+  try {
+    const { latestScreenFrame } = await import('../tools/screen/screenShare.js')
+    const f = latestScreenFrame()
+    if (!f?.buf) return res.status(404).end()
+    res.set('Content-Type', 'image/jpeg'); res.set('Cache-Control', 'no-store'); res.send(f.buf)
+  } catch { res.status(500).end() }
+})
+app.get('/screen/status', auth, async (req, res) => {
+  try { const { screenStatus } = await import('../tools/screen/screenShare.js'); res.json(screenStatus()) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/screen/start', auth, async (req, res) => {
+  try { const { startScreenShare } = await import('../tools/screen/screenShare.js'); res.json(await startScreenShare()) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/screen/stop', auth, async (req, res) => {
+  try { const { stopScreenShare } = await import('../tools/screen/screenShare.js'); res.json(stopScreenShare()) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/screen/tap', auth, async (req, res) => {
+  try { const { screenTap } = await import('../tools/screen/screenShare.js'); const b = req.body || {}; res.json(await screenTap(b.x, b.y, { kind: b.kind })) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/screen/scroll', auth, async (req, res) => {
+  try { const { screenScroll } = await import('../tools/screen/screenShare.js'); const b = req.body || {}; res.json(await screenScroll(b.dx || 0, b.dy || 0)) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/screen/type', auth, async (req, res) => {
+  try { const { screenType } = await import('../tools/screen/screenShare.js'); res.json(await screenType(req.body?.text)) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+app.post('/screen/key', auth, async (req, res) => {
+  try { const { screenKey } = await import('../tools/screen/screenShare.js'); res.json(await screenKey(req.body?.combo)) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 // ── WEB TASK — "my phone becomes my Mac": a headless browser Junior drives, streamed to the phone
 // as JPEG frames; the phone's taps map back to real clicks. MANUAL = few-FPS stream + tap-to-click;
 // AUTOPILOT = Junior drives, on-demand stills, stuck→hint. Frame is served binary for low latency.
