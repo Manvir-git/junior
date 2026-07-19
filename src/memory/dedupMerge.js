@@ -22,7 +22,7 @@ import path from 'path'
 import crypto from 'crypto'
 import { homedir } from 'os'
 import { writeJsonAtomic } from '../utils/atomicWrite.js'
-import { isProtectedKey } from './factMemory.js'
+import { isProtectedKey, synGroupOf } from './factMemory.js'
 
 const FACTS_DIR   = path.join(homedir(), '.junior', 'memory', 'facts')
 const EMB_CACHE   = path.join(homedir(), '.junior', 'memory', 'fact_embeddings.json')
@@ -32,22 +32,8 @@ const OLLAMA_URL  = process.env.OLLAMA_URL || 'http://localhost:11434'
 // Simple fact categories only — entity files (people, relationships, core…) are never touched.
 const SWEEP_CATEGORIES = ['personal', 'preferences', 'behaviour', 'goals', 'schedule', 'communication', 'technology', 'work_environment', 'misc']
 
-// Curated same-fact key groups; first entry = the canonical key kept after a merge.
-const KEY_SYNONYM_GROUPS = [
-  ['dob', 'birthday_date', 'birthday', 'date_of_birth', 'birth_date'],
-  ['sleep_schedule', 'sleep_pattern', 'sleep_time', 'sleep_routine', 'sleeping_schedule'],
-  ['favourite_food', 'loves_eating', 'go_to_meal', 'favourite_dish', 'favourite_meal'],
-  ['favourite_music', 'music_taste', 'favourite_songs', 'favourite_genre'],
-  ['hometown', 'home_village', 'home_town', 'native_place', 'native_village'],
-  ['personal_email', 'email', 'email_address', 'mail_id'],
-  ['phone_number', 'phone', 'mobile', 'mobile_number', 'contact_number'],
-  ['employer', 'workplace', 'company', 'works_at'],
-  ['education', 'college', 'university', 'studies_at'],
-]
-function synGroupOf(key) {
-  const k = String(key).toLowerCase()
-  return KEY_SYNONYM_GROUPS.find(g => g.includes(k)) || null
-}
+// Same-fact key groups live in factMemory.js (synGroupOf) — the WRITE path uses them first;
+// this sweep re-applies them only as the backstop for entries written before the gate existed.
 
 export function logHygiene(op, detail) {
   try { fs.appendFileSync(HYGIENE_LOG, JSON.stringify({ ts: new Date().toISOString(), op, ...detail }) + '\n') } catch {}
@@ -118,6 +104,9 @@ export async function semanticSweep({ dir = FACTS_DIR, apply = true } = {}) {
   const merged = [], possible = []
   const cache = loadEmbCache()
   let cacheDirty = false
+  // Only sweeps of the REAL store write the audit log — a dry-run/test dir must not pollute it
+  // (the hygiene-volume health check counts that log; test runs made it cry wolf).
+  const audit = dir === FACTS_DIR ? logHygiene : () => {}
 
   for (const cat of SWEEP_CATEGORIES) {
     const file = path.join(dir, `${cat}.json`)
@@ -163,10 +152,10 @@ export async function semanticSweep({ dir = FACTS_DIR, apply = true } = {}) {
           data[canonical] = mergedEntry
           gone.add(vanished)                                     // survivor may still absorb a 3rd dupe
           merged.push({ cat, kept: canonical, dropped: vanished, why: grp ? 'synonym-group' : eq ? 'equal-values' : `cosine ${cos.toFixed(2)}` })
-          logHygiene('merge', { cat, kept: canonical, dropped: vanished, why: merged[merged.length - 1].why })
+          audit('merge', { cat, kept: canonical, dropped: vanished, why: merged[merged.length - 1].why })
         } else {
           possible.push({ cat, a: a.key, b: b.key, cosine: +cos.toFixed(3) })
-          logHygiene('possible-duplicate', { cat, a: a.key, b: b.key, cosine: +cos.toFixed(3) })
+          audit('possible-duplicate', { cat, a: a.key, b: b.key, cosine: +cos.toFixed(3) })
         }
       }
     }

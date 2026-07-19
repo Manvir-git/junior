@@ -166,6 +166,28 @@ function checkConversationIntegrity() {
     detail: problems.join('\n') + `\nStore: ${THREADS}` }
 }
 
+// ── 7. Hygiene volume — the memory sweep should find NOTHING ──────────────────
+// Every write-time gate (closed categories, null/episodic rejection, synonym groups, trust guard)
+// exists so facts are written right the FIRST time — the nightly sweep is a verifier, not a
+// garbage collector. So a sweep that keeps finding junk means a write gate is leaking (a new
+// write path bypassing writeFact, a gate regression) — that's a BUG signal, not routine cleaning.
+function checkHygieneVolume() {
+  const log = join(JUNIOR_DIR, 'memory_hygiene_log.jsonl')
+  let entries = []
+  try {
+    const cutoff = Date.now() - 26 * H
+    entries = readFileSync(log, 'utf8').trim().split('\n')
+      .map(l => { try { return JSON.parse(l) } catch { return null } })
+      .filter(e => e && new Date(e.ts).getTime() > cutoff)
+      .filter(e => e.op === 'merge' || (e.op === 'sanitize' && /^(drop|demote)/.test(e.change || '')))
+  } catch { return null }
+  if (entries.length < 8) return null                 // a few stragglers (old data, edge cases) are fine
+  const sample = entries.slice(-4).map(e => e.op === 'merge' ? `merge ${e.dropped}→${e.kept}` : e.change).join(', ')
+  return { key: 'hygiene-volume', severity: 'warn',
+    summary: `memory sweep caught ${entries.length} problems in 24h — writes should be clean at the source; a write gate may be leaking`,
+    detail: `Write-time gates (categories/null/episodic/synonyms/trust) should make the nightly sweep a no-op.\nRecent catches: ${sample}\nLog: ${log}` }
+}
+
 // ── 5. Error bursts ───────────────────────────────────────────────────────────
 // "Any kind of error — Junior should heal itself." Errors that don't kill the process just
 // accumulate in pm2 logs where nobody looks. Scan only the NEW bytes of every *-error.log since
@@ -245,7 +267,7 @@ export function runBehaviorChecks() {
   const state = loadState()
   if (!state.logOffsets) state.logOffsets = {}
   const issues = []
-  for (const check of [checkProactiveSilence, checkRepeatEscape, checkCategoryStarvation, checkMemoryFrozen, checkConversationIntegrity]) {
+  for (const check of [checkProactiveSilence, checkRepeatEscape, checkCategoryStarvation, checkMemoryFrozen, checkConversationIntegrity, checkHygieneVolume]) {
     try { const r = check(); if (r) issues.push(r) } catch (e) { console.warn(`[behavior] ${check.name} error:`, e.message) }
   }
   try { issues.push(...checkErrorBursts(state)) } catch (e) { console.warn('[behavior] checkErrorBursts error:', e.message) }

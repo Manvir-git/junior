@@ -57,6 +57,28 @@ export function canonKey(key) {
     .replace(/_+/g, '_').replace(/^_|_$/g, '')
 }
 
+// Curated same-fact key groups — the WRITE-TIME dedup knowledge (first entry = canonical name).
+// Manvir: "why do we need a cleanup at all? it should be perfectly written beforehand" — right:
+// everything knowable at write time IS enforced at write time (these groups, canon keys, closed
+// categories, null/episodic gates, trust guard). The nightly sweep only handles what a single
+// write can't know: aggregate similarity, conflicts created by LATER writes, and calls that need
+// the user's decision. The sweep finding a lot = a write gate is leaking (behaviorMonitor flags it).
+export const KEY_SYNONYM_GROUPS = [
+  ['dob', 'birthday_date', 'birthday', 'date_of_birth', 'birth_date'],
+  ['sleep_schedule', 'sleep_pattern', 'sleep_time', 'sleep_routine', 'sleeping_schedule'],
+  ['favourite_food', 'loves_eating', 'go_to_meal', 'favourite_dish', 'favourite_meal'],
+  ['favourite_music', 'music_taste', 'favourite_songs', 'favourite_genre'],
+  ['hometown', 'home_village', 'home_town', 'native_place', 'native_village'],
+  ['personal_email', 'email', 'email_address', 'mail_id'],
+  ['phone_number', 'phone', 'mobile', 'mobile_number', 'contact_number'],
+  ['employer', 'workplace', 'company', 'works_at'],
+  ['education', 'college', 'university', 'studies_at'],
+]
+export function synGroupOf(key) {
+  const k = String(key).toLowerCase()
+  return KEY_SYNONYM_GROUPS.find(g => g.includes(k)) || null
+}
+
 // Same fact, differently worded key → find it. Exact canon match first, then WORD-SUBSET:
 // {favourite,fruit} ⊆ {favourite,test,fruit} merges, but favourite_punjabi_song vs
 // favourite_english_song does NOT (differing distinctive words must never merge).
@@ -155,7 +177,15 @@ export function writeFact(category, key, value, options = {}) {
   const data = readFactFile(filePath)
   // Merge into the existing key for this fact instead of minting a near-duplicate —
   // the extractor wrote favourite_fruit next to favourite_test_fruit ("test" dropped).
-  const target = fuzzyMatchKey(Object.keys(data), key) || canonKey(key)
+  // WRITE-TIME synonym resolution: "sleep_pattern" arriving while "sleep_schedule" exists merges
+  // NOW (not at the nightly sweep) — and a fresh group member is born under its canonical name,
+  // so "birthday" never mints a sibling of "dob" in the first place.
+  let target = fuzzyMatchKey(Object.keys(data), key)
+  if (!target) {
+    const grp = synGroupOf(canonKey(key))
+    if (grp) target = Object.keys(data).find(k => grp.includes(canonKey(k))) || grp[0]
+  }
+  if (!target) target = canonKey(key)
   // TRUST GUARD — a USER-stated fact is never silently clobbered by a lower-trust source
   // (mined conversation guess, observer inference). The newcomer lands in history instead,
   // so nothing is lost but the truth stays on top. User→user updates overwrite normally.
