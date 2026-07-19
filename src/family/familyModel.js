@@ -128,6 +128,32 @@ export function confirmFamilyMember(key, { relation = null, livesWithUser = null
   return entry
 }
 
+// The user said "not family" — record the rejection so seeding never re-proposes this entry.
+export function rejectFamilyMember(key) {
+  let rels = {}
+  try { rels = JSON.parse(fs.readFileSync(FACTS, 'utf8')) } catch {}
+  const k = keyOf(key)
+  const entry = rels[k]
+  if (!entry) return null
+  entry.family = false
+  entry.confirmed_by_user = true                     // confirmed as NOT family — final
+  entry.needs_confirmation = false
+  entry.last_updated = new Date().toISOString()
+  fs.writeFileSync(FACTS, JSON.stringify(rels, null, 2))
+  return entry
+}
+
+// Top pending-confirmation entries with their KEYS (for decision cards, not just display strings).
+export function pendingFamily(limit = 2) {
+  let rels = {}
+  try { rels = JSON.parse(fs.readFileSync(FACTS, 'utf8')) } catch {}
+  return Object.entries(rels)
+    .filter(([, r]) => r && typeof r === 'object' && r.needs_confirmation && r.displayName)
+    .sort(([, a], [, b]) => (/father|mother|grand/i.test(b.relation) ? 1 : 0) - (/father|mother|grand/i.test(a.relation) ? 1 : 0))
+    .slice(0, limit)
+    .map(([key, r]) => ({ key, name: r.displayName, relation: r.relation, confidence: r.relation_confidence }))
+}
+
 // The open questions Junior should ask the user — PRIORITISED by who they actually talk to
 // (confirming Dad and Bebe Ji matters; a Kuwait uncle called once in years can wait), capped
 // so the user is never flooded.

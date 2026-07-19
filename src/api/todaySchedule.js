@@ -4,6 +4,9 @@
 // The Today screen's other sections (routine, listened, did, Junior-did, upcoming, mail) come
 // from already-wired endpoints — this fills the one gap that needs Calendar access.
 import { execSync } from 'child_process'
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
 
 let _cache = { at: 0, items: [] }
 const TTL_MS = 5 * 60 * 1000
@@ -43,5 +46,14 @@ export function todaySchedule() {
   let items = []
   try { items = scrapeCalendar() } catch { items = [] }
   _cache = { at: Date.now(), items }
+  // Persist every successful read so OTHER features (meeting auto-quiet) can use today's calendar
+  // WITHOUT their own osascript call — the TCC popup storm came from every consumer scraping
+  // independently. One prompt-bearing reader (this, user/app-triggered), many file-readers.
+  if (items.length) {
+    try {
+      fs.writeFileSync(path.join(os.homedir(), '.junior', 'calendar_today.json'),
+        JSON.stringify({ date: new Date().toISOString().slice(0, 10), at: Date.now(), items }))
+    } catch {}
+  }
   return items
 }

@@ -261,8 +261,8 @@ export async function onCodingStart() {
     if (cs?.music?.playing) return   // already has sound on — nothing to offer
     const hour = parseInt(new Date().toLocaleTimeString('en-GB', { hour: '2-digit', timeZone: 'Asia/Kolkata' }))
     if (hour < 8) return             // no music offers at dawn
-    await deliver(`Coding session starting — want the focus mix on the 13? Just say "play focus songs".`,
-      { topic: 'music', title: 'Junior' })
+    await deliver(`Coding session starting — want your focus mix on?`,
+      { topic: 'music', title: 'Junior', blocks: [{ type: 'question', question: 'Focus mix?', options: [ { label: 'Play it', command: 'play focus songs' }, { label: 'Not now', command: null } ] }] })
     markFired(state, 'coding_music')
     writeState(state)
   } catch {}

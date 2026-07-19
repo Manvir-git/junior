@@ -48,6 +48,39 @@ export async function setMode(mode, reason = 'user request', autoResumeMinutes =
   console.log(`[mode] → ${mode}${reason !== 'user request' ? ` (${reason})` : ''}${autoResumeMinutes ? ` — auto-resume in ${autoResumeMinutes}min` : ''}`)
 }
 
+// Auto-quiet during meetings — CACHED, prompt-free. The osascript version below fired a macOS
+// TCC popup on every restart, so it was unwired and the feature silently DIED (registry gap).
+// This variant only READS ~/.junior/calendar_today.json (written whenever todaySchedule scrapes
+// for the Today screen / brief) — zero prompts, ever. Events are assumed ≤60 min for quieting.
+export async function checkCalendarModeCached() {
+  try {
+    const f = path.join(JUNIOR_DIR, 'calendar_today.json')
+    if (!fs.existsSync(f)) return
+    const cal = JSON.parse(fs.readFileSync(f, 'utf8'))
+    if (cal.date !== new Date().toISOString().slice(0, 10)) return   // stale day — no guesses
+    const now = new Date()
+    const active = (cal.items || []).find(e => {
+      const m = String(e.time || '').match(/(\d{1,2}):(\d{2})\s*([AP]M)?/i)
+      if (!m) return false
+      let h = parseInt(m[1], 10)
+      if (m[3] && /pm/i.test(m[3]) && h < 12) h += 12
+      if (m[3] && /am/i.test(m[3]) && h === 12) h = 0
+      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h, parseInt(m[2], 10))
+      return now >= start && now - start < 60 * 60000
+    })
+    const raw = fs.existsSync(MODE_FILE) ? JSON.parse(fs.readFileSync(MODE_FILE, 'utf8')) : {}
+    if (active && (raw.mode ?? 'active') === 'active') {
+      fs.writeFileSync(MODE_FILE, JSON.stringify({
+        mode: 'passive', since: new Date().toISOString(),
+        reason: `calendar: ${String(active.title).slice(0, 40)}`, autoResume: null,
+      }, null, 2))
+      console.log(`[mode] auto-passive — in "${active.title}" (cached calendar, no prompt)`)
+    } else if (!active && raw.mode === 'passive' && raw.reason?.startsWith('calendar:')) {
+      await setMode('active', 'calendar-event-ended')
+    }
+  } catch {}
+}
+
 // Auto-check calendar and set passive during active events
 export async function checkCalendarMode() {
   try {

@@ -252,7 +252,7 @@ async function dispatchTool(name, args, userId) {
       const attachLine = attachmentPaths.length > 0
         ? `\n Attachments: ${attachmentPaths.map(p => path.basename(p)).join(', ')}`
         : ''
-      return `📧 Ready to send:\n To: ${to}\n Subject: ${subject}${replyLine}${attachLine}\n---\n${body}\n---\nReply 'yes' to send.`
+      return `📧 Ready to send:\n To: ${to}\n Subject: ${subject}${replyLine}${attachLine}\n---\n${body}\n---\nSend it? (yes / no, or tell me what to change)`
     }
 
     case 'getLatestEmails':
@@ -302,7 +302,7 @@ async function dispatchTool(name, args, userId) {
         `${i + 1}. *${f.name}* — ${f.modified}, ${f.size}\n   ${f.path}`
       ).join('\n')
       const newest = matches[0]
-      return `Found ${matches.length} file(s) for "${args.description}":\n${list}\n\nNewest: *${newest.name}* (${newest.modified}). Reply with a number to pick, or I'll use the newest automatically.`
+      return `Found ${matches.length} file(s) for "${args.description}":\n${list}\n\nNewest: *${newest.name}* (${newest.modified}). Pick a number, or I'll just use the newest.`
     }
 
     case 'searchFiles':

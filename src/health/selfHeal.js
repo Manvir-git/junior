@@ -63,12 +63,16 @@ export async function runSelfHeal({ notify = deliver, force = false } = {}) {
     const critical = issue.severity === 'critical'
     // The message tells the TRUTH about what happens next, per whether a repair agent exists here.
     const msg = !critical
-      ? `Heads up — ${issue.summary}. I'm keeping an eye on it; say "heal yourself" to force a fix now.`
+      ? `Heads up — ${issue.summary}. I'm keeping an eye on it.`
       : canRepair
         ? `Found a problem with how I'm behaving: ${issue.summary}. I'm on it — I'll confirm once it's fixed.`
         : `Found a problem with how I'm behaving: ${issue.summary}. I can't fix this kind of thing myself on this machine — I've logged the details so it can be sorted, and I'll keep it from getting worse where I can.`
     // No repair agent + a critical → ASK (buttons, not commands: the user won't know what to say).
     // If they have a Claude subscription, one tap wires it up for real self-repair. Once per 24h.
+    const fixNowBlocks = !critical ? [{
+      type: 'question', question: 'Want it fixed right now?',
+      options: [ { label: 'Fix it now', command: 'heal yourself' }, { label: 'Just watch it', command: null } ],
+    }] : null
     const askBlocks = (critical && !canRepair && fresh('askedClaude', 24)) ? [{
       type: 'question',
       question: 'I can fix problems like this myself if Claude Code is available on this Mac. Do you have a Claude subscription?',
@@ -78,13 +82,14 @@ export async function runSelfHeal({ notify = deliver, force = false } = {}) {
       ],
     }] : null
     if (askBlocks) state.askedClaude = now
-    await notify(msg, { topic: 'system health', title: 'Junior · self-check', ...(askBlocks ? { blocks: askBlocks } : {}) }).catch(() => {})
+    const blk = askBlocks || fixNowBlocks
+    await notify(msg, { topic: 'system health', title: 'Junior · self-check', ...(blk ? { blocks: blk } : {}) }).catch(() => {})
     // Only attempt the code-edit escalation when the agent is actually present (else it's a lie + a no-op).
     if (critical && canRepair) {
       try {
         const r = await escalateToClaude(`Behavior monitor: ${issue.summary}`, issue.detail, force)
         if (r.ok) {
-          await notify(`Fixed it — ${issue.key.split(':')[0]} resolved (${r.filesChanged?.length || 0} file(s) changed, backup ${r.backup}).`,
+          await notify(`Fixed the problem I mentioned — everything's back to normal (and the fix is fully reversible if anything looks off).`,
             { topic: 'system health', title: 'Junior · self-heal' }).catch(() => {})
         } else if (!r.budgetSkipped) {
           console.warn(`[selfheal] behavior escalation failed: ${r.reason}`)

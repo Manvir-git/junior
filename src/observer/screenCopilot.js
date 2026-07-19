@@ -68,6 +68,22 @@ export async function screenCopilotCheck(sc) {
     }
   }
 
+  // ── 1.5 Draft assist — he's composing a substantial chat reply → offer a polish, once per app
+  // per 2h. (Replaces the watchDraftContext placeholder that silently did nothing for months.)
+  if (sc.contentType === 'chat' && typeof sc.focusedText === 'string' && sc.focusedText.trim().length > 80) {
+    const last = state.draftOffers?.[sc.app] || 0
+    if (now - last > 2 * 3600_000) {
+      state.draftOffers = state.draftOffers || {}
+      state.draftOffers[sc.app] = now; dirty = true
+      enqueue({
+        type: 'screen', source: 'screenCopilot', salience: 0.55,
+        subject: `composing a long reply in ${sc.app}`,
+        text: `He's writing a longer message in ${sc.app}${sc.contact ? ` to ${sc.contact}` : ''} (~${sc.focusedText.trim().length} chars). If it seems laboured, offer once: want me to tighten it or suggest a cleaner version? Otherwise stay quiet.`,
+        evidence: 'screen_context focusedText (chat)',
+      })
+    }
+  }
+
   // ── 2. Binge check → one GENTLE nudge a day, only when it's actually a lot (3+ sessions or 2.5h+).
   // The candidate hands the reasoner the numbers + anything he's committed to; the value bar demands
   // the final message carry a concrete offer, and theme fatigue stops any repeat.

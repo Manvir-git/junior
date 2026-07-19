@@ -784,10 +784,8 @@ Reply ONLY as JSON array: [{"song":"...","artist":"...","moods":["..."]}]`
 
 // ── Draft file watcher — polls chat_draft.json written by ax_helper ──────────
 
-export function watchDraftContext() {
-  // Placeholder: ax_helper does not yet write chat_draft.json
-  // When it does, pass draft text through understandChatTwoPass for suggestion
-}
+// (watchDraftContext placeholder removed — it silently did nothing for months. The real draft
+// assist lives in screenCopilot: chat-composition detected from the ax capture's focusedText.)
 
 // Debounced entry point — collapses rapid ax_helper / iCloud bursts into one run
 export function synthesizeActivity(trigger, eventData = {}) {

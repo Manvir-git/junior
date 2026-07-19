@@ -946,6 +946,24 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
         }
         return `I'll help you kill it — opening ${cx[1].trim()}'s account page is step one, but I don't have its cancellation flow mapped yet. Tell me the service's site and I'll take you straight there.`
       }
+      // FAMILY CONFIRM — the weekly family-card buttons ("Is Jasvir Bhua your aunt?").
+      const fc = nMsg.match(/^\s*(?:junior[,: ]+)?confirm\s+family\s+([\w]+)\s+(yes|no)\s*\.?\s*$/i)
+      if (fc) {
+        const { confirmFamilyMember, rejectFamilyMember } = await import('../family/familyModel.js')
+        const e = fc[2].toLowerCase() === 'yes' ? confirmFamilyMember(fc[1]) : rejectFamilyMember(fc[1])
+        if (!e) return `Hmm, I couldn't find that person anymore — they may have been confirmed already.`
+        return fc[2].toLowerCase() === 'yes'
+          ? `Noted for good — ${e.displayName} is your ${e.relation}. I'll treat that as fact from now on.`
+          : `Got it — ${e.displayName} isn't family. I won't ask about them again.`
+      }
+      // EMERGENCY CONTACT — "my emergency contact is <name>".
+      const ec = nMsg.match(/^\s*(?:junior[,: ]+)?(?:my\s+)?emergency\s+contact\s+(?:is\s+|should\s+be\s+)?(.+?)\s*\.?\s*$/i)
+      if (ec && ec[1].length > 2 && !/\?$/.test(nMsg)) {
+        const { confirmFamilyMember } = await import('../family/familyModel.js')
+        const e = confirmFamilyMember(ec[1], { emergency: true })
+        return e ? `Done — ${e.displayName} (${e.relation}) is your emergency contact. If something ever looks wrong, that's who I reach for.`
+                 : `I don't have "${ec[1]}" in your people yet — save them in Contacts (or tell me who they are) and say it again.`
+      }
       // CLEAN YOUR MEMORY — run the full hygiene pass now (nightly does it automatically).
       if (/^\s*(?:junior[,: ]+)?(?:clean|tidy|organi[sz]e|dedupe?|fix)\s+(?:up\s+)?(?:your|the|my)\s+memor(?:y|ies)\s*\.?\s*$/i.test(nMsg)) {
         const { runMemoryHygiene } = await import('../memory/dedupMerge.js')
@@ -970,7 +988,7 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
           } catch {}
         }
         if (!done) return `I couldn't find both "${mm[1]}" and "${mm[2]}" in the same place — maybe one was already merged.`
-        return done.ok ? `Merged — kept "${done.kept}", folded "${done.dropped}" into it (old value saved in its history).`
+        return done.ok ? `Merged those two into one — nothing was lost, the older detail is kept in its history.`
                        : `Couldn't merge those: ${done.error}`
       }
       // PENDING TOKEN CAPTURE — the very next paste after "connect X" completes it.
@@ -1047,9 +1065,12 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
           const { listThreads } = await import('./threads.js')
           const th = listThreads()
           if (!th.length) return `Nothing parked — we're just on this one.`
+          // Tappable rows, not "say <command>" — the buttons send the resume command invisibly.
+          if (rich?.blocks) rich.blocks.push({ type: 'question', question: 'Pick one back up?',
+            options: th.slice(0, 6).map(t => ({ label: t.title.slice(0, 30), command: `back to the ${t.title} conversation` })) })
           return `Parked conversations (${th.length}${th.length >= 50 ? ', at the 50 cap' : ''}):\n`
             + th.slice(0, 12).map((t, i) => `${i + 1}. ${t.title}${t.turns ? ` — ${t.turns} turns` : ''}`).join('\n')
-            + `\n\nSay "back to the <name> conversation" to reopen any.`
+            + `\n\nTap one to pick it back up — or just mention it and I'll load it.`
         }
         // RESUME — match a parked topic if there is one; if NOT, don't refuse — just START FRESH on
         // whatever he named (Manvir: "it's not Junior's place to stop me — start a new one on whatever
@@ -1061,9 +1082,11 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
           const t = await resumeConversation(topic)
           // Several parked topics match closely → ASK instead of guessing the wrong one.
           if (t && t.ambiguous) {
+            if (rich?.blocks) rich.blocks.push({ type: 'question', question: 'Which one?',
+              options: t.candidates.map((c, i) => ({ label: c.title.slice(0, 30), command: String(i + 1) })) })
             return `A few match "${topic}":\n`
               + t.candidates.map((c, i) => `${i + 1}. ${c.title}`).join('\n')
-              + `\nWhich one — say the number.`
+              + `\nWhich one?`
           }
           if (t) return `Back on "${t.title}". Where we left off — ${t.recap || "we were just getting into it"}.`
           // No match → don't refuse; start fresh on it, but be HONEST that the live topic got parked.
@@ -1207,7 +1230,10 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
     // ── DEVICE STATUS — bare "status" is ambiguous → ask which device (quick replies);
     // "iphone battery" / "mac storage" filter to that device inside the card builders.
     if (/^(?:device|phone)?\s*status\s*\??$/i.test(nMsg.trim())) {
-      return `Which device — or everything?\n• "mac status"\n• "iphone 13 status"\n• "full system status" for all devices`
+      if (rich?.blocks) rich.blocks.push({ type: 'question', question: 'Which device?',
+        options: [ { label: 'Mac', command: 'mac status' }, { label: 'iPhone', command: 'iphone 13 status' },
+                   { label: 'Everything', command: 'full system status' } ] })
+      return `Which device — or everything?`
     }
     // ── BATTERY / STORAGE — answer from the SAME device rows the card shows. The old
     // fast-path always answered with the MAC's battery even for "iphone 13 battery".
@@ -3868,7 +3894,7 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
         const ok = await savePaymentProfile({ cardNumber: num, expiry: exp, name: 'Manvir Singh' })
         setFocus(wc, 'payment'); saveWC(wc)
         return ok
-          ? `Card saved — •••• ${num.slice(-4)}, exp ${exp}, encrypted in your Mac's Keychain. I never store the CVV: at pay time reply "approve <cvv>". ${hasPendingSubscription() ? 'Ready when you are — "approve <cvv>" to finish this payment.' : ''}`
+          ? `Card saved — •••• ${num.slice(-4)}, exp ${exp}, encrypted in your Mac's Keychain. I never store the security code — you'll enter it fresh each time on the payment card that pops up. ${hasPendingSubscription() ? 'Ready when you are — the payment card is in your queue (top right).' : ''}`
           : `Couldn't write to the Keychain — nothing saved. Try again?`
       }
       return `To save it I need the number and expiry — like: save card 4111 1111 1111 1111 exp 12/27. (Stored encrypted in the Keychain; CVV never stored.)`
@@ -3900,7 +3926,7 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
           ? `Approved — paying${subPending.total ? ` ${subPending.total}` : ''} on ${subPending.domain}: filling your saved card, then reading the bank OTP from your Messages. I'll confirm only when the site shows it went through.`
           : `Okay — NOT paying. Cancelling the ${subPending.domain} plan. Nothing charged.`
       }
-      return `You're at the ${subPending.domain} payment step${subPending.total ? ` (${subPending.total})` : ''}. Reply "approve <cvv>" (like "approve 123") to pay — I'll fill your saved card and read the bank OTP from your Messages — or "no" to cancel. I won't charge anything until you say approve.`
+      return `You're at the ${subPending.domain} payment step${subPending.total ? ` (${subPending.total})` : ''}. Enter your card's 3-digit security code on the payment card in your queue (top right) and I'll finish it — I fill your saved card and read the bank OTP myself. Nothing is charged until you do. Prefer voice? "approve" plus the code works too.`
     }
     const pending = hasPendingCredentialRequest()
     if (pending) {
@@ -3927,7 +3953,7 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
           ? `Got it — entering your number on ${pending.domain}. If it can't read the OTP itself, I'll ask you for it here.`
           : `Got it — signing in to ${pending.domain} and finishing "${pending.goal}". I've saved the login so this is the last time you'll type it.`
       }
-      return `I'm still waiting on the ${pending.domain} login for "${pending.goal}". Send it like "user: yourID pass: yourpass" (or the mobile number), or say "cancel".`
+      return `I still need your ${pending.domain} login to finish "${pending.goal}". Send the username and password in one message (like: user myID pass myPassword) — I use them once and never store them — or say cancel.`
     }
     // Same, for a parked ORDER waiting on a login.
     const { hasPendingOrderCredentials, resumeOrderWithCredentials, cancelOrderCredentials } = await import('./actionLayer.js')
@@ -3943,7 +3969,7 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
         setFocus(wc, ord.productName); saveWC(wc)
         return `Got it — signing in to ${ord.domain}, reading the OTP from your Messages, and taking the ${ord.productName} order to the pay step. I'll show you the total before anything is paid.`
       }
-      return `Still need the ${ord.domain} login for the ${ord.productName} order — send it like "user: yourID pass: yourpass", or "cancel".`
+      return `Still need your ${ord.domain} login for the ${ord.productName} order — username and password in one message (like: user myID pass myPassword), used once, never stored. Or say cancel.`
     }
   } catch (e) { console.error('[wc] credential-gate error:', e.message) }
 
@@ -4094,7 +4120,13 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
       const p = [...pendingApprovals()].sort((a, b) => (a.ts || 0) - (b.ts || 0))
       if (!p.length) return `Nothing's waiting for your approval right now.`
       const lines = p.map((a, i) => `${i + 1}. ${a.title || 'Needs your OK'} — ${a.prompt}`)
-      return `${p.length} thing${p.length > 1 ? 's' : ''} waiting for your OK:\n${lines.join('\n')}\n\nSay "approve 1", "approve all", or "deny 2".`
+      if (opts?.rich?.blocks) {
+        for (const [i, a] of p.slice(0, 3).entries()) opts.rich.blocks.push({ type: 'question',
+          question: a.title || a.prompt, options: [ { label: 'Approve', command: `approve ${i + 1}` }, { label: 'Deny', command: `deny ${i + 1}` } ] })
+        if (p.length > 1) opts.rich.blocks.push({ type: 'question', question: 'Or clear the lot:',
+          options: [ { label: 'Approve all', command: 'approve all' }, { label: 'Deny all', command: 'deny all' } ] })
+      }
+      return `${p.length} thing${p.length > 1 ? 's' : ''} need${p.length === 1 ? 's' : ''} your OK:\n${lines.join('\n')}\n\nTap the buttons here, or the badge at the top right.`
     }
   } catch (e) { console.error('[wc] approval list error:', e.message) }
 

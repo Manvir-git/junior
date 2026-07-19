@@ -821,6 +821,37 @@ schedule('30 5 * * 0', async () => {   // 05:30 UTC Sun = 11:00 IST
   } catch (e) { console.warn('[money] subscription review error:', e.message) }
 })
 
+// ── Meeting auto-quiet — every 5 min, CACHED calendar only (zero TCC prompts) ──
+// Junior goes passive during a calendar event and resumes after. Was silently DEAD for months
+// (the osascript version fired permission popups on every restart, so its import was removed).
+schedule('*/5 * * * *', async () => {
+  try { const { checkCalendarModeCached } = await import('./observer/modeManager.js'); await checkCalendarModeCached() }
+  catch (e) { console.warn('[mode] cached calendar check error:', e.message) }
+})
+
+// ── Family model seeding — weekly Sat 10:30 IST (was built but NEVER called — registry gap) ──
+// Scans the address book for kinship-named contacts (Bebe Ji, Jasvir Bhua…), seeds candidates,
+// and asks about the top TWO via Decisions-Center cards — never a flood, never auto-confirmed.
+schedule('0 5 * * 6', async () => {   // 05:00 UTC Sat = 10:30 IST
+  try {
+    const { seedFamilyFromContacts, pendingFamily } = await import('./family/familyModel.js')
+    const r = seedFamilyFromContacts()
+    if (r.seeded.length) console.log(`[family] seeded ${r.seeded.length}: ${r.seeded.slice(0, 3).join('; ')}`)
+    const { recordDecision } = await import('./utils/decisions.js')
+    for (const p of pendingFamily(2)) {
+      recordDecision({
+        title: `Family: ${p.name}`,
+        question: `Is ${p.name} your ${p.relation}?`,
+        text: p.confidence?.startsWith('low') ? `The name suggests it, but this term is also used for friends — that's why I'm asking.` : `Their saved name suggests it — confirming so I never guess about family.`,
+        options: [
+          { label: `Yes — my ${p.relation.split(' ')[0]}`, command: `confirm family ${p.key} yes` },
+          { label: 'Not family', command: `confirm family ${p.key} no` },
+        ],
+      })
+    }
+  } catch (e) { console.warn('[family] seeding error:', e.message) }
+})
+
 // ── Self-healing data-source health check — every 6h ──────────────────────────
 // Flags any pipeline (ingestion, music, activity, learning) that has gone stale, so a
 // dead source never again fails silently for weeks.
