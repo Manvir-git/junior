@@ -33,6 +33,8 @@ final class Mirror: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private let sampleQueue = DispatchQueue(label: "mirror.samples", qos: .userInitiated)
     private let out = FileHandle.standardOutput
+    private var lastJpeg: Data?          // last encoded frame, for the idle keepalive
+    private var lastEmit = Date()
 
     func start() {
         if !CGPreflightScreenCaptureAccess() {
@@ -81,8 +83,14 @@ final class Mirror: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
         if let atts = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-           let raw = atts.first?[.status] as? Int, let status = SCFrameStatus(rawValue: raw), status != .complete { return }   // idle/blank skip
+           let raw = atts.first?[.status] as? Int, let status = SCFrameStatus(rawValue: raw), status != .complete {
+            // Idle/blank: don't re-encode, but KEEPALIVE — re-emit the last frame if the pipe's gone
+            // quiet, so Node knows we're alive and its stall-watchdog doesn't false-trip on a static screen.
+            if let last = lastJpeg, Date().timeIntervalSince(lastEmit) > 1.3 { writeFrame(last) }
+            return
+        }
         guard let pb = sampleBuffer.imageBuffer, let cg = Self.cgImage(from: pb), let jpeg = Self.encodeJPEG(cg, quality: quality) else { return }
+        lastJpeg = jpeg
         writeFrame(jpeg)
     }
     func stream(_ stream: SCStream, didStopWithError error: Error) { logErr("mirror: stream stopped: \(error)"); exit(5) }
@@ -105,6 +113,7 @@ final class Mirror: NSObject, SCStreamOutput, SCStreamDelegate {
         return data as Data
     }
     private func writeFrame(_ jpeg: Data) {
+        lastEmit = Date()
         var len = UInt32(jpeg.count).bigEndian
         var frame = Data(bytes: &len, count: 4); frame.append(jpeg)
         do { try out.write(contentsOf: frame) } catch { logErr("mirror: stdout closed, exiting"); exit(0) }

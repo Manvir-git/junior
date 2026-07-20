@@ -29,12 +29,25 @@ export async function startScreenShare({ quality = 'medium' } = {}) {
   if (!existsSync(BIN)) return { ok: false, error: 'mirror helper not built — run: swiftc -O mirror.swift -o mirror …' }
   const info = await mac.screenInfo().catch(() => null)
   const pW = info?.pointsW || 1512, pH = info?.pointsH || 982
-  S = { child: null, parse: Buffer.alloc(0), latest: null, ts: 0, pW, pH, quality: q, err: null, frames: 0 }
+  S = { child: null, parse: Buffer.alloc(0), latest: null, ts: 0, pW, pH, quality: q, err: null, frames: 0, stopping: false, restarts: 0, watchdog: null }
   spawnMirror()
+  startWatchdog()
   // Give it a beat to fail fast on a permission error, so the phone gets a clear message.
   await new Promise(res => setTimeout(res, 400))
   if (S && S.err && !S.latest) { const err = S.err; return { ok: false, error: err } }
   return { ok: true, w: pW, h: pH, quality: q }
+}
+
+// Self-heal: the mirror can crash (display reconfig, memory) or stall (SCStream wedges). Without this
+// the phone freezes on the last frame forever. The keepalive refreshes ts every ~1.3s while alive, so
+// a >6s gap means a real stall (not a static screen) → kick it.
+function startWatchdog() {
+  if (!S || S.watchdog) return
+  S.watchdog = setInterval(() => {
+    if (!S || S.stopping) return
+    if (!S.child) { spawnMirror(); return }
+    if (S.ts && Date.now() - S.ts > 6000) { try { S.child.kill('SIGKILL') } catch {} ; S.child = null; spawnMirror() }
+  }, 2000)
 }
 
 function spawnMirror() {
@@ -51,7 +64,7 @@ function spawnMirror() {
       const len = S.parse.readUInt32BE(0)
       if (len <= 0 || len > 40_000_000) { S.parse = Buffer.alloc(0); break }   // resync on garbage
       if (S.parse.length < 4 + len) break
-      S.latest = Buffer.from(S.parse.subarray(4, 4 + len)); S.ts = Date.now(); S.err = null; S.frames++
+      S.latest = Buffer.from(S.parse.subarray(4, 4 + len)); S.ts = Date.now(); S.err = null; S.frames++; S.restarts = 0   // frames flowing → reset the crash-loop counter
       S.parse = S.parse.subarray(4 + len)
     }
   })
@@ -59,7 +72,14 @@ function spawnMirror() {
     const s = String(d)
     if (/denied|permission|failed|no displays/i.test(s)) S && (S.err = 'Junior needs Screen Recording permission (System Settings → Privacy & Security → Screen Recording), then Start again.')
   })
-  child.on('exit', (code) => { if (S && S.child === child) { S.child = null; if (code && !S.err) S.err = `mirror exited (${code})` } })
+  child.on('exit', (code) => {
+    if (!S || S.child !== child) return   // a newer child (quality change) already took over
+    S.child = null
+    if (S.stopping) return
+    S.restarts = (S.restarts || 0) + 1
+    if (S.restarts > 10) { S.err = 'mirror kept restarting — check Screen Recording permission / logs'; return }
+    setTimeout(() => { if (S && !S.stopping && !S.child) spawnMirror() }, 500)   // unexpected death → respawn
+  })
   child.on('error', (e) => { if (S) S.err = e.message })
 }
 
@@ -113,7 +133,11 @@ export async function screenKey(combo) {
 }
 
 export function stopScreenShare() {
-  if (S?.child) { try { S.child.kill('SIGTERM') } catch {} }
+  if (S) {
+    S.stopping = true                                   // so the exit handler + watchdog don't respawn
+    if (S.watchdog) { clearInterval(S.watchdog); S.watchdog = null }
+    if (S.child) { try { S.child.kill('SIGTERM') } catch {} }
+  }
   S = null
   return { ok: true }
 }
