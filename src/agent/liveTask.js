@@ -50,20 +50,27 @@ export function stepTask(id, label, { done = false } = {}) {
   notifyPhone('step')
 }
 
-export function askApproval(id, question) {
+// opts: { options?: [{label, verdict}], screenshot?: '/media/...', kind?: 'approval'|'help', hintable?: bool }
+// A binary Approve/Deny still works with no opts; `options` renders N buttons (for the "stuck → help"
+// card: Take control / Later), `screenshot` shows where Junior is, `kind:'help'` styles it, and
+// `hintable` tells the phone a typed/spoken hint is also accepted (resolves with verdict:'hint', value).
+export function askApproval(id, question, opts = {}) {
   const t = read()
   if (!t || t.id !== id || t.endedAt) return
-  t.approval = { question, verdict: null, askedAt: new Date().toISOString() }
+  t.approval = { question, verdict: null, value: null, askedAt: new Date().toISOString(),
+    options: opts.options || null, screenshot: opts.screenshot || null,
+    kind: opts.kind || 'approval', hintable: !!opts.hintable }
   t.updatedAt = new Date().toISOString()
   write(t)
   notifyPhone('approval')
-  console.log(`[liveTask] ⏸ approval: ${question}`)
+  console.log(`[liveTask] ⏸ ${opts.kind === 'help' ? 'help' : 'approval'}: ${question}`)
 }
 
-export function resolveApproval(id, verdict) {
+export function resolveApproval(id, verdict, value = null) {
   const t = read()
   if (!t || t.id !== id || !t.approval) return null
   t.approval.verdict = verdict
+  if (value != null) t.approval.value = value
   t.approval.answeredAt = new Date().toISOString()
   t.updatedAt = new Date().toISOString()
   write(t)
@@ -73,15 +80,29 @@ export function resolveApproval(id, verdict) {
 
 // Engines await this after askApproval — resolves when the app answers (or times out → null).
 export async function waitForApproval(id, timeoutMs = 5 * 60000) {
+  const r = await waitForResponse(id, timeoutMs)
+  return r ? r.verdict : null
+}
+// Like waitForApproval but returns { verdict, value } — for the help card, where the answer can carry
+// a text hint. Returns null on timeout or if the task vanished.
+export async function waitForResponse(id, timeoutMs = 10 * 60000) {
   const t0 = Date.now()
   while (Date.now() - t0 < timeoutMs) {
     const t = read()
     if (!t || t.id !== id) return null
-    if (t.approval?.verdict) return t.approval.verdict
-    await new Promise(r => setTimeout(r, 800))
+    if (t.approval?.verdict) return { verdict: t.approval.verdict, value: t.approval.value || null }
+    await new Promise(r => setTimeout(r, 700))
   }
   return null
 }
+// Re-arm the SAME task's gate for another round (e.g. after a hint, if still stuck; or to await
+// "continue" during a takeover) without ending the card.
+export function reArm(id) {
+  const t = read()
+  if (!t || t.id !== id) return
+  t.approval = null; t.updatedAt = new Date().toISOString(); write(t)
+}
+export function currentApproval() { const t = read(); return t?.approval || null }
 
 export function endTask(id, { ok = true, note = '' } = {}) {
   const t = read()

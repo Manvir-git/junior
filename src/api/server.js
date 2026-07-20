@@ -2218,14 +2218,20 @@ app.delete('/threads/:id', auth, async (req, res) => {
 
 app.post('/livetask/respond', auth, async (req, res) => {
   try {
-    const verdict = String(req.body?.verdict) === 'deny' ? 'deny' : 'approve'
-    // One decision, both ledgers: the card itself AND the approval gate engines poll on.
+    // Classic approve/deny PLUS the collaborative-help verdicts (hint/takeover/later/continue). A hint
+    // carries free text in `value`; the computerUse loop reads {verdict, value} via waitForResponse.
+    const raw = String(req.body?.verdict || 'approve')
+    const verdict = ['approve', 'deny', 'takeover', 'later', 'continue', 'hint'].includes(raw) ? raw : 'approve'
+    const value = req.body?.value != null ? String(req.body.value) : null
     const lt = await import('../agent/liveTask.js')
     const t = lt.currentTask()
-    if (t?.approval && !t.approval.verdict) lt.resolveApproval(t.id, verdict)
-    const { resolveApproval: gateResolve } = await import('../tools/screen/approvalGate.js')
-    const r = gateResolve({ decision: verdict })
-    res.json({ ok: true, verdict, gate: r.ok })
+    if (t?.approval && !t.approval.verdict) lt.resolveApproval(t.id, verdict, value)
+    // Keep the classic approval gate (sensitive fields / money) in sync only for its approve/deny.
+    if (verdict === 'approve' || verdict === 'deny') {
+      const { resolveApproval: gateResolve } = await import('../tools/screen/approvalGate.js')
+      gateResolve({ decision: verdict })
+    }
+    res.json({ ok: true, verdict })
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 

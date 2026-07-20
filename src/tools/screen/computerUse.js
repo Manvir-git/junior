@@ -485,6 +485,54 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
     await sleep(3200)
     return true
   }
+  // COLLABORATIVE HELP — when Junior truly can't proceed, don't silently give up: pull Manvir in.
+  // Speak the situation + raise a help card (Take control / Later, plus a typed/spoken hint), then act
+  // on the answer: a hint feeds the next decision (like tryReset's injected guidance), "take control"
+  // opens the live mirror on the phone and waits for "continue", "later" parks the thread as needs-you.
+  let helpCardId = null
+  const ensureHelpCard = async () => {
+    const { currentTask, startTask } = await import('../../agent/liveTask.js')
+    const cur = currentTask()
+    if (cur && !cur.endedAt) { helpCardId = cur.id; return cur.id }
+    const id = 'cu-' + Date.now(); startTask(id, goal.slice(0, 56)); helpCardId = id; return id
+  }
+  const collaborate = async (situation, why) => {
+    const lt = await import('../../agent/liveTask.js')
+    const cardId = await ensureHelpCard()
+    try { const { speak } = await import('../tts.js'); await speak(`I'm stuck. ${why || situation}. Want to hint me, take control, or leave it for later?`, { force: true }) } catch {}
+    try { const { deliver } = await import('../../utils/deliver.js'); await deliver(`I'm stuck — ${situation}. Tell me what to try, tap Take control to do it yourself, or Later to park it.`, { topic: 'task', title: 'Junior needs a hand', transactional: true }) } catch {}
+    lt.askApproval(cardId, `Stuck: ${situation}`, { options: [{ label: 'Take control', verdict: 'takeover' }, { label: 'Later', verdict: 'later' }], kind: 'help', hintable: true })
+    const res = await lt.waitForResponse(cardId, 10 * 60000)
+    if (res?.verdict === 'hint' && res.value) {
+      history.push(`(HELP FROM MANVIR: ${res.value})`); lt.reArm(cardId)
+      log(`hint from Manvir: ${String(res.value).slice(0, 60)}`); return { act: 'continue', reset: false }
+    }
+    if (res?.verdict === 'takeover') {
+      try { const { startScreenShare } = await import('./screenShare.js'); await startScreenShare({}) } catch {}
+      try { const { sendToPhone } = await import('../../api/server.js'); sendToPhone?.('task', { kind: 'takeover' }) } catch {}
+      try { const { speak } = await import('../tts.js'); await speak('Go ahead — I put the screen on your phone. Do the step, then tap Junior continue.', { force: true }) } catch {}
+      lt.askApproval(cardId, 'You have control — do the step, then tap Continue (or say "continue").', { options: [{ label: 'Junior, continue', verdict: 'continue' }, { label: 'Park it', verdict: 'later' }], kind: 'takeover' })
+      const r = await lt.waitForResponse(cardId, 15 * 60000)
+      if (r?.verdict === 'continue') { log('resuming after your takeover — re-reading the screen'); return { act: 'continue', reset: true } }
+    }
+    // later / park / timeout → park the thread as "needs you"
+    try { const { enqueueTask } = await import('../../agent/taskBrain.js'); enqueueTask({ goal, priority: 2, blocker: { type: 'event', ref: 'user-help:' + Date.now() }, source: 'computeruse', note: situation }) } catch {}
+    try { lt.endTask(cardId, { ok: false, note: 'parked — needs you' }) } catch {}
+    return { act: 'park' }
+  }
+  // Funnel a give-up into the help loop. Returns true if the caller should `continue` the loop, false
+  // if it should return a "parked" result (message provided on `parkMsg`).
+  let parkMsg = ''
+  const escalate = async (situation, why) => {
+    const c = await collaborate(situation, why)
+    if (c.act === 'continue') {
+      if (c.reset) { focusPt = null; prevSig = null; lastFingerprint = ''; noProgress = 0; targetApp = null; for (const k of Object.keys(sigCount)) delete sigCount[k]; await sleep(600) }
+      else await sleep(300)
+      return true
+    }
+    parkMsg = `Parked "${goal}" — it's on your plate as "needs you". Say "continue" or give me the next step whenever you're ready.`
+    return false
+  }
   if (steps && steps.length) log(`walking ${steps.length} atomic steps`)
   for (let step = 0; step < maxSteps; step++) {
     let fa = await mac.frontApp()
@@ -671,7 +719,9 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
       // still rendering) — DON'T abort the order. Retry; the stepAttempts budget best-effort-advances
       // or ends the run if it truly can't proceed.
       if (steps && steps.length) { log(`step ${stepIdx + 1} not ready (${(decision.why || '').slice(0, 48)}) — retrying`); await sleep(900); continue }
-      return { ok: false, status: 'stuck', message: `I got partway through "${goal}" and stopped rather than click something I wasn't sure about — ${decision.why || 'the next step wasn\'t clear'}. Take over from here, or tell me the exact next step and I'll continue.`, steps: step + 1 }
+      // Instead of silently handing back: pull Manvir in (speak + help card + hint/takeover/later).
+      if (await escalate(`on ${app}, trying to ${goal}`, decision.why || "the next step isn't clear")) continue
+      return { ok: false, status: 'parked', message: parkMsg, steps: step + 1 }
     }
 
     // Redundant-type guard: if we already entered this text INTO THIS FIELD (or the field shows it),
@@ -706,7 +756,8 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
         // invisible infinite skip that never reaches the loop-guard.
         if (++retypeStuck >= 3) {
           if (await tryReset(`the "${String(decision.text).slice(0, 20)}" fill kept being re-asked`)) continue
-          return { ok: false, status: 'stuck', message: `I filled "${String(decision.text).slice(0, 24)}" and submitted it, but kept being told to type it again — I'm likely missing an autocomplete suggestion to click, or it's the wrong field. Stopping instead of looping — tell me the exact next click.`, steps: step + 1 }
+          if (await escalate(`on ${app}, I keep being asked to re-type "${String(decision.text).slice(0, 24)}"`, 'likely a missing autocomplete suggestion to click, or the wrong field')) continue
+          return { ok: false, status: 'parked', message: parkMsg, steps: step + 1 }
         }
         history.push('(already entered + confirmed — not re-typing)')
         log('text already present + confirmed — not re-typing')
@@ -723,7 +774,8 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
     sigCount[sig] = (sigCount[sig] || 0) + 1
     if (sigCount[sig] >= 3) {
       if (await tryReset(`clicking "${(decision._el?.label || tgt).toString().slice(0, 30)}" did nothing 3×`)) continue
-      return { ok: false, status: 'stuck', message: `I clicked "${(decision._el?.label || tgt).toString().slice(0, 40)}" three times with no effect on "${goal}" — that usually means a prerequisite is missing (e.g. an item or a reason needs to be selected first). I stopped instead of looping. Tell me the exact next step, or take it from here.`, steps: step + 1 }
+      if (await escalate(`on ${app}, clicking "${(decision._el?.label || tgt).toString().slice(0, 40)}" isn't doing anything`, 'a prerequisite is probably missing — an item or a reason to select first')) continue
+      return { ok: false, status: 'parked', message: parkMsg, steps: step + 1 }
     }
 
     // MONEY GATE: the final place-order / pay click. Everything up to here (search, add-to-cart,
