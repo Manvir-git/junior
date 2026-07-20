@@ -8,10 +8,15 @@
 // Control is unchanged in spirit: a phone tap → a real CGEvent click via mac_control, so it works on
 // ANY app. We no longer grab-after-action — the live stream already shows the result.
 
-import { spawn } from 'child_process'
+import { spawn, execFile } from 'child_process'
 import { join } from 'path'
 import { existsSync } from 'fs'
 import { mac } from './macControl.js'
+
+// Nuke every capturer process — belt-and-suspenders so the macOS screen-recording indicator (the
+// purple dot) always clears on Stop, even if a respawn or a prior session left a stray holding the
+// ScreenCaptureKit stream. Matches the mirror binary by its path so nothing else is touched.
+function killStrayMirrors() { try { execFile('pkill', ['-9', '-f', 'src/tools/screen/mirror'], () => {}) } catch {} }
 
 const BIN = join(process.cwd(), 'src', 'tools', 'screen', 'mirror')
 
@@ -29,7 +34,9 @@ export async function startScreenShare({ quality = 'medium' } = {}) {
   if (!existsSync(BIN)) return { ok: false, error: 'mirror helper not built — run: swiftc -O mirror.swift -o mirror …' }
   const info = await mac.screenInfo().catch(() => null)
   const pW = info?.pointsW || 1512, pH = info?.pointsH || 982
+  killStrayMirrors()   // clean slate — clear any orphan capturer before starting a fresh one
   S = { child: null, parse: Buffer.alloc(0), latest: null, ts: 0, pW, pH, quality: q, err: null, frames: 0, stopping: false, restarts: 0, watchdog: null }
+  await new Promise(res => setTimeout(res, 120))   // let the kill land so we don't double up
   spawnMirror()
   startWatchdog()
   // Give it a beat to fail fast on a permission error, so the phone gets a clear message.
@@ -136,8 +143,9 @@ export function stopScreenShare() {
   if (S) {
     S.stopping = true                                   // so the exit handler + watchdog don't respawn
     if (S.watchdog) { clearInterval(S.watchdog); S.watchdog = null }
-    if (S.child) { try { S.child.kill('SIGTERM') } catch {} }
+    if (S.child) { try { S.child.kill('SIGKILL') } catch {} }
   }
   S = null
+  killStrayMirrors()   // guarantee the purple dot clears — kill any lingering/orphan capturer too
   return { ok: true }
 }

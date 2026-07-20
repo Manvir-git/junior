@@ -68,15 +68,16 @@ func clickAt(_ x: Double, _ y: Double, button: CGMouseButton = .left, count: Int
         let cs = Int64(i + 1)
         let d = CGEvent(mouseEventSource: evSource, mouseType: down, mouseCursorPosition: p, mouseButton: button)
         d?.setIntegerValueField(.mouseEventClickState, value: cs); post(d)
-        usleep(8000)
+        usleep(14000)   // press duration — long enough that every app (incl. web fields) registers the click
         let u = CGEvent(mouseEventSource: evSource, mouseType: up, mouseCursorPosition: p, mouseButton: button)
         u?.setIntegerValueField(.mouseEventClickState, value: cs); post(u)
-        usleep(20000)
+        usleep(24000)
     }
 }
 
 // ── Keyboard ──────────────────────────────────────────────────────────────────
 func typeString(_ s: String) {
+    usleep(45000)   // let a just-focused field settle before the first keystroke — else the first type into a new textbox is often dropped
     for ch in s.unicodeScalars {
         let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
         var u = UniChar(ch.value == 10 ? 13 : ch.value)   // treat \n as return
@@ -580,15 +581,15 @@ case "move":
     guard args.count >= 3, let x = Double(args[1]), let y = Double(args[2]) else { out(["ok": false, "error": "move X Y"]) }
     smoothMove(x, y); out(["ok": true])
 case "click", "leftclick":
-    if args.count >= 3, let x = Double(args[1]), let y = Double(args[2]) { warpTo(x, y); clickAt(x, y) }   // teleport — instant
+    if args.count >= 3, let x = Double(args[1]), let y = Double(args[2]) { warpTo(x, y); usleep(12000); clickAt(x, y) }   // teleport + hover-settle so the click registers
     else { let p = CGEvent(source: nil)?.location ?? .zero; clickAt(p.x, p.y) }
     out(["ok": true])
 case "rightclick":
     guard args.count >= 3, let x = Double(args[1]), let y = Double(args[2]) else { out(["ok": false, "error": "rightclick X Y"]) }
-    warpTo(x, y); clickAt(x, y, button: .right); out(["ok": true])
+    warpTo(x, y); usleep(12000); clickAt(x, y, button: .right); out(["ok": true])
 case "doubleclick":
     guard args.count >= 3, let x = Double(args[1]), let y = Double(args[2]) else { out(["ok": false, "error": "doubleclick X Y"]) }
-    warpTo(x, y); clickAt(x, y, count: 2); out(["ok": true])
+    warpTo(x, y); usleep(12000); clickAt(x, y, count: 2); out(["ok": true])
 case "type":
     guard args.count >= 2 else { out(["ok": false, "error": "type \"text\""]) }
     typeString(args[1]); out(["ok": true])
