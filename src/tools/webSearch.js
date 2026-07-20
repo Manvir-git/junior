@@ -94,27 +94,17 @@ const WMO = {
   95: 'thunderstorm', 96: 'thunderstorm with hail', 99: 'thunderstorm with hail',
 }
 async function weatherAnswer(query) {
-  const m = String(query).toLowerCase().match(/\b(?:weather|temperature|mausam|forecast)\b(?:\s+(?:in|for|at|of))?\s*([a-z\s]+?)?\s*(?:right now|today|now|abhi)?\s*\??$/i)
-  if (!m) return null
-  // strip filler + TIME words so "weather right now" doesn't parse "right now" as a city
-  let city = (m[1] || '').trim()
-    .replace(/\b(the|city|in|of|for|at|right|now|today|tonight|tomorrow|currently|abhi|kaisa|kaisi|hai|kya)\b/g, ' ')
-    .replace(/\s+/g, ' ').trim()
-  if (!city) { try { const { ownerCity } = await import('./../profile.js'); city = ownerCity() } catch {} }
-  if (!city) return null   // no city named and none in profile → let normal search answer, don't guess a location
+  // Delegate to the ONE weather source (src/tools/weather.js) so a tool-driven weather answer
+  // uses the exact same location rule and numbers as the card and the spoken fast-path.
+  if (!/\b(?:weather|temperature|mausam|forecast|how (?:hot|cold)|raining|will it rain)\b/i.test(String(query))) return null
   try {
-    const geo = await (await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1`, { signal: AbortSignal.timeout(8000) })).json()
-    const loc = geo?.results?.[0]
-    if (!loc) return null
-    const wx = await (await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${loc.latitude}&longitude=${loc.longitude}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=2`, { signal: AbortSignal.timeout(8000) })).json()
-    const c = wx?.current, d = wx?.daily
-    if (!c) return null
-    const cond = WMO[c.weather_code] || ''
-    const today = d ? ` Today ${Math.round(d.temperature_2m_min[0])}–${Math.round(d.temperature_2m_max[0])}°C, rain chance ${d.precipitation_probability_max[0]}%.` : ''
+    const { getWeather, spokenWeather } = await import('./weather.js')
+    const w = await getWeather(query)
+    if (!w) return null
     return [{
-      title: `Weather in ${loc.name}`,
+      title: `Weather in ${w.place || 'your area'}`,
       url: 'https://open-meteo.com',
-      snippet: `LIVE WEATHER ${loc.name}: ${Math.round(c.temperature_2m)}°C (feels ${Math.round(c.apparent_temperature)}°C), ${cond}, humidity ${c.relative_humidity_2m}%, wind ${Math.round(c.wind_speed_10m)} km/h.${today}`,
+      snippet: `LIVE WEATHER ${spokenWeather(w)}`,
     }]
   } catch { return null }
 }

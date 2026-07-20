@@ -298,7 +298,12 @@ function classifyMsgKind(cmd = '', reply = '') {
   if (/system (check|status)|full system|check (my|the) (mac|system)|\b(mac(book)?|iphone(\s*(13|x|\d+))?|device)s?\s+status\b/i.test(c)) return 'system'
   if (/°c|°f|humidity|rain chance|forecast/i.test(r)) return 'weather'
   if (/recent calls|missed|↙|↗|call log/i.test(r)) return 'calls'
-  if (/how (did|long|much).*(sleep|slept)|sleep (chart|data|hours|score|last night)|how did i sleep|मेरी नींद/i.test(c) || /you slept \d|sleep: \d+h|(?:this week|over the last \w+) you(?:'re| )averag/i.test(r)) return 'sleep'
+  // SLEEP — any sleep question (incl. "compare my sleep past 2 months", "sleep trend", ranges),
+  // not just "how did I sleep last night". Excludes sleep-as-action ("put me to sleep", timers).
+  if ((/\b(sleep|slept|neend|नींद)\b/i.test(c)
+        && /\b(how|did|last|night|week|month|day|days|compare|comparison|vs|average|avg|trend|pattern|chart|data|hours?|score|much|long|over the|past|recover|rest(?:ed)?)\b/i.test(c)
+        && !/\b(timer|mode|go(?:ing)? to sleep|put .* (to )?sleep|before .* sleep|make .* sleep|screen)\b/i.test(c))
+      || /you slept \d|sleep: \d+h|you averaged .* a night|(?:this week|over the last [\w\s]+?) you(?:'re| )averag/i.test(r)) return 'sleep'
   if (/\b(?:health|vitals?|heart\s*rate|resting|hrv|steps?|blood\s*oxygen|spo2)\b/i.test(c) && /\b(?:how|show|my|report|chart|trend|snapshot|status|today|check|data|stats?|doing|latest)\b/i.test(c) || /^here's where you're at right now:/i.test(r)) return 'health'
   if (/\bworkout|exercise\b/i.test(c) || /your most recent workout|workouts? logged|don't have any workouts/i.test(r)) return 'workouts'
   if (/\bbattery\b|charge (left|remaining)/i.test(c) || (/battery/i.test(r) && /\d+\s?%/.test(r) && r.length < 250)) return 'battery'
@@ -372,8 +377,12 @@ async function syncChatContext() {
 
 // ── Command: synchronous — process inline and return reply ────────────────────
 app.post('/command', auth, async (req, res) => {
-  const { message, sourceDevice, captureMode, source } = req.body
+  const { message, sourceDevice, captureMode, source, silent } = req.body
   if (!message?.trim()) return res.status(400).json({ error: 'No message' })
+  // SILENT actions (card buttons that "do the work" — e.g. music transport, toggles): execute and
+  // return the reply in the HTTP response, but DON'T add a user/assistant bubble or push any chat
+  // echo. Keeps the card interactive in place instead of spamming the thread with command bubbles.
+  const silentAction = silent === true
   noteDeviceActivity(sourceDevice)   // spoken proactivity follows the device he's USING
 
   // BULLETPROOF latency-report block: some client (a stale HUD tab, the phone app's diagnostics)
@@ -529,8 +538,7 @@ app.post('/command', auth, async (req, res) => {
     }
   }
 
-  appendChat('user', message_)
-  await syncChatContext()
+  if (!silentAction) { appendChat('user', message_); await syncChatContext() }
 
   // CONTROL COMMANDS — highest priority after the wake gate. Two ways these were being
   // eaten: (1) "i dont want X" reads as a DECLINE to the draft/conversational paths, and
@@ -541,7 +549,7 @@ app.post('/command', auth, async (req, res) => {
     const { handleControlCommand } = await import('../config/controls.js')
     const ctl = handleControlCommand(message.trim())
     if (ctl.handled) {
-      appendChat('assistant', ctl.reply)
+      if (!silentAction) appendChat('assistant', ctl.reply)
       return res.json({ reply: ctl.reply, topic: 'controls' })
     }
   } catch {}
@@ -565,15 +573,17 @@ app.post('/command', auth, async (req, res) => {
       const { decompose, dispatch } = await import('../agent/dispatcher.js')
       const plan = await decompose(message_)
       if (plan.multi) {
-        sendToPhone('llm_chunk', { text: `Running ${plan.units.length} things…\n\n` })
+        if (!silentAction) sendToPhone('llm_chunk', { text: `Running ${plan.units.length} things…\n\n` })
         const r = await dispatch(message_, {
-          onUnitDone: (u, res) => sendToPhone('llm_chunk', { text: `**${u.command}**\n${res.error ? '⚠️ ' + res.error : res.output}\n\n` }),
+          onUnitDone: (u, res) => { if (!silentAction) sendToPhone('llm_chunk', { text: `**${u.command}**\n${res.error ? '⚠️ ' + res.error : res.output}\n\n` }) },
           baseOpts: { signal: AbortSignal.timeout(150000), sourceDevice: sourceDevice || 'mac' },
         })
         const finalReply = r.units.map((u, i) => `**${i + 1}. ${u.command}**\n${u.error ? '⚠️ ' + u.error : u.output}`).join('\n\n')
-        appendChat('assistant', finalReply)
-        sendToPhone('llm_done', { reply: finalReply })
-        maybePushReply(finalReply, { source, sourceDevice })   // AUDIT FIX: multi-command replies never reached a backgrounded phone
+        if (!silentAction) {
+          appendChat('assistant', finalReply)
+          sendToPhone('llm_done', { reply: finalReply })
+          maybePushReply(finalReply, { source, sourceDevice })   // AUDIT FIX: multi-command replies never reached a backgrounded phone
+        }
         return res.json({ reply: finalReply, multi: true, units: r.units })
       }
     }
@@ -589,6 +599,7 @@ app.post('/command', auth, async (req, res) => {
     let _streamMode = 'buffering'   // buffering | pass | suppress
     const TOOL_MARKER = /^\s*(<\|?tool|```json|\{\s*"name"\s*:|\[TOOL|<tool_call)/i
     const onStream = (chunk) => {
+      if (silentAction) return   // silent card action: no live token streaming to the thread
       if (_streamMode === 'suppress') return
       if (_streamMode === 'pass') { sendToPhone('llm_chunk', { text: chunk }); return }
       _streamHead += chunk
@@ -680,22 +691,26 @@ app.post('/command', auth, async (req, res) => {
       const card = await buildCard(chatMeta.category, message_, finalReply, rich.blocks)
       if (card) chatMeta.card = card
     } catch (e) { console.warn('[cards]', e.message) }
-    appendChat('assistant', finalReply, chatMeta)
-    sendToPhone('llm_done', { reply: finalReply, blocks: rich.blocks.length ? rich.blocks : undefined, category: chatMeta.category, card: chatMeta.card })
-    maybePushReply(finalReply, { source, sourceDevice })   // lock-screen push when app is backgrounded
-    // LEARN from every exchange, async (adds zero latency): the model checks "do I already
-    // know what he just told me?" and saves what's new; the raw utterance also lands in
-    // semantic memory. Junior's whole purpose — learn from/about him.
-    import('../memory/conversationLearner.js')
-      .then(m => m.learnFromMessage(message))
-      .catch(e => console.warn('[learner] failed:', e.message))
+    if (!silentAction) {
+      appendChat('assistant', finalReply, chatMeta)
+      sendToPhone('llm_done', { reply: finalReply, blocks: rich.blocks.length ? rich.blocks : undefined, category: chatMeta.category, card: chatMeta.card })
+      maybePushReply(finalReply, { source, sourceDevice })   // lock-screen push when app is backgrounded
+      // LEARN from every exchange, async (adds zero latency): the model checks "do I already
+      // know what he just told me?" and saves what's new; the raw utterance also lands in
+      // semantic memory. Junior's whole purpose — learn from/about him.
+      import('../memory/conversationLearner.js')
+        .then(m => m.learnFromMessage(message))
+        .catch(e => console.warn('[learner] failed:', e.message))
+    }
     // blocks is ALWAYS an array — the app's card renderer got `undefined` on most replies and
     // rendered cards inconsistently ("sometimes cards appear, sometimes they don't").
     res.json({ reply: finalReply, blocks: rich.blocks, topic: topic || undefined, category: chatMeta.category, card: chatMeta.card })
   } catch (e) {
     const errMsg = e.name === 'TimeoutError' ? 'Took too long — try a simpler request.' : `Error: ${e.message}`
-    appendChat('assistant', errMsg)
-    sendToPhone('llm_done', { reply: errMsg })
+    if (!silentAction) {
+      appendChat('assistant', errMsg)
+      sendToPhone('llm_done', { reply: errMsg })
+    }
     res.json({ reply: errMsg })
   }
 })
@@ -1240,6 +1255,17 @@ app.get('/music/now', auth, async (req, res) => {
     const { musicNow } = await import('./cards.js')
     res.json(await musicNow())
   } catch (e) { res.json({ state: 'stopped', error: e.message }) }
+})
+
+// Live sleep snapshot for the chat's sleep card — re-derives from the CURRENT health_history.json at
+// request time, so the phone and the simulator never show frozen, divergent values (the stale "3:56 AM"
+// vs fresh "10:29 AM" split). Read-only. Mirrors GET /music/now. Optional ?q= carries a range like "2 weeks".
+app.get('/sleep', auth, async (req, res) => {
+  try {
+    const { sleepCard } = await import('./cards.js')
+    const card = sleepCard(String(req.query.q || ''))
+    res.json(card?.sleep || { nights: [] })
+  } catch (e) { res.json({ nights: [], error: e.message }) }
 })
 
 // Artwork of the current Apple Music track. Unauthenticated like /media/:token —
@@ -3899,29 +3925,66 @@ app.post('/iphone/sensor', auth, async (req, res) => {
         if (snap.steps != null)         d.steps = Math.max(d.steps ?? 0, snap.steps)   // steps accumulate over the day
         if (snap.activeCalories != null) d.activeCalories = Math.max(d.activeCalories ?? 0, snap.activeCalories)
         if (snap.bloodOxygen != null)   d.bloodOxygen = snap.bloodOxygen
+        // SLEEP is keyed by its own WAKE-DAY (the local day the main session ends). A live push at, say,
+        // 1 AM reports LAST night, whose wake-day is yesterday — NOT the server's calendar "today". Writing
+        // it to hist[wakeDay] keeps the live snapshot on the same row the backfill heals, so they never
+        // fight and yesterday's sleep never lands on today's row. INVARIANT: sleepMinutes === sum(sessions).
+        const sumSessions = (ss) => Array.isArray(ss) ? Math.round(ss.reduce((s, x) => s + (Number(x.minutes) || 0), 0)) : null
         if (snap.sleep && typeof snap.sleep === 'object') {
-          if (snap.sleep.asleepMinutes != null) d.sleepMinutes = snap.sleep.asleepMinutes
-          if (snap.sleep.startTime) d.sleepStart = snap.sleep.startTime
-          if (snap.sleep.endTime)   d.sleepEnd = snap.sleep.endTime
+          const sleepDay = (typeof snap.sleep.wakeDay === 'string' && snap.sleep.wakeDay) || day
+          const sd = (sleepDay === day) ? d : (hist[sleepDay] ?? {})   // when it's today, write onto d itself
+          const liveHasSessions = Array.isArray(snap.sleep.sessions) && snap.sleep.sessions.length
+          if (liveHasSessions) {
+            sd.sleepSessions = snap.sleep.sessions
+            sd.sleepCount    = snap.sleep.sessionCount ?? snap.sleep.sessions.length
+            sd.sleepMinutes  = sumSessions(snap.sleep.sessions)
+          } else if (Array.isArray(sd.sleepSessions) && sd.sleepSessions.length) {
+            sd.sleepMinutes  = sumSessions(sd.sleepSessions)          // session truth wins over a bare live sum
+          } else if (snap.sleep.asleepMinutes != null) {
+            sd.sleepMinutes  = snap.sleep.asleepMinutes
+          }
+          // Only move the headline window when this push actually carries sessions (don't let a bare push
+          // stamp a wrong start/end over healed session data).
+          if (liveHasSessions || sd.sleepStart == null) {
+            if (snap.sleep.startTime) sd.sleepStart = snap.sleep.startTime
+            if (snap.sleep.endTime)   sd.sleepEnd   = snap.sleep.endTime
+          }
+          if (snap.sleep.source)     sd.sleepSource     = snap.sleep.source
+          if (snap.sleep.confidence) sd.sleepConfidence = snap.sleep.confidence
+          if (typeof snap.sleep.measured === 'boolean') sd.sleepMeasured = snap.sleep.measured
+          if (sleepDay !== day) { sd.updatedAt = new Date().toISOString(); hist[sleepDay] = sd }
         }
-        // SLEEP BACKFILL — the app sends the last 14 nights from HealthKit once a day, so
-        // history exists beyond "since this endpoint was fixed" (the watch had it all along).
-        // Only fills days that are missing/empty — the live push above stays authoritative for today.
+        d.updatedAt = new Date().toISOString()
+        hist[day] = d
+
+        // SLEEP BACKFILL — last 14 nights from HealthKit once a day, session-aware = source of truth for past
+        // nights: OVERWRITE to heal old merged data. Each night written to its own wake-day (n.date).
         if (Array.isArray(health.sleepHistory)) {
           for (const n of health.sleepHistory.slice(0, 31)) {
             if (!n?.date || n.asleepMinutes == null) continue
             const e = hist[n.date] ?? {}
-            if (e.sleepMinutes == null) {
-              e.sleepMinutes = n.asleepMinutes
+            const hasSessions    = Array.isArray(n.sessions) && n.sessions.length
+            const rowHasSessions = Array.isArray(e.sleepSessions) && e.sleepSessions.length
+            if (!hasSessions && rowHasSessions) {
+              // Bare (older-build) backfill entry, but this row already holds real per-session data →
+              // keep session truth; a plain asleepMinutes must not clobber it (mirrors the live-path defense).
+              e.sleepMinutes = sumSessions(e.sleepSessions)
+              e.updatedAt = new Date().toISOString()
+              hist[n.date] = e
+            } else if (e.sleepMinutes == null || hasSessions || !rowHasSessions) {
+              e.sleepMinutes = hasSessions ? sumSessions(n.sessions) : n.asleepMinutes
               if (n.startTime) e.sleepStart = n.startTime
               if (n.endTime)   e.sleepEnd   = n.endTime
-              e.updatedAt = e.updatedAt ?? new Date().toISOString()
+              if (hasSessions)            e.sleepSessions = n.sessions      // [{start,end,minutes}] real per-session
+              if (n.sessionCount != null) e.sleepCount    = n.sessionCount
+              if (n.source)     e.sleepSource     = n.source
+              if (n.confidence) e.sleepConfidence = n.confidence
+              if (typeof n.measured === 'boolean') e.sleepMeasured = n.measured
+              e.updatedAt = new Date().toISOString()
               hist[n.date] = e
             }
           }
         }
-        d.updatedAt = new Date().toISOString()
-        hist[day] = d
         await fs.writeFile(HH_FILE, JSON.stringify(hist, null, 2))
       } catch {}
     }

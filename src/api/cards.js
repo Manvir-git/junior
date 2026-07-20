@@ -141,27 +141,69 @@ export async function currentArtworkFile() {
   return ok === 'OK' && fss.existsSync(file) ? file : null
 }
 
-// ── SLEEP: last-14-nights chart from health_history.json ──────────────────────
-export function sleepCard() {
+// ── SLEEP: chart from health_history.json — RANGE follows what was asked ───────
+// "sleep" → last 14 nights. "last 2 days" → 2 daily bars. "compare 2 months" → 8-9
+// WEEKLY-average bars. The range is parsed from the message so the card matches the
+// question (Manvir: cards must be dynamic to the parameters asked, not a fixed 2 weeks).
+export function sleepCard(message = '') {
   let hist
   try { hist = JSON.parse(fss.readFileSync(path.join(JUNIOR_DIR, 'health_history.json'), 'utf8')) } catch { return null }
-  const nights = []
-  for (let i = 13; i >= 0; i--) {
-    const d = new Date(Date.now() - i * 86400000)
-    const key = d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
-    const day = d.toLocaleDateString('en-US', { weekday: 'short', timeZone: 'Asia/Kolkata' })
-    const e = hist[key]
-    nights.push({ day, date: key, minutes: e?.sleepMinutes != null ? Math.round(e.sleepMinutes) : null,
-                  start: e?.sleepStart || null, end: e?.sleepEnd || null })
-  }
-  if (!nights.some(n => n.minutes != null)) return null
   const avgOf = (arr) => {
     const w = arr.filter(n => n.minutes != null)
     return w.length ? Math.round(w.reduce((s, n) => s + n.minutes, 0) / w.length) : null
   }
-  const last = [...nights].reverse().find(n => n.minutes != null)
+  // The health source sometimes returns a BROKEN sleepEnd — e.g. start 8:32 PM, end 2:50 PM next day
+  // (18h "in bed") while sleepMinutes says only 7h 24m — which rendered a nonsensical "→ 2:50 PM".
+  // When the raw in-bed span is implausible vs the real duration, show wake = start + sleepMinutes
+  // (8:32 PM → 3:56 AM). Keeps a valid raw end when it's reasonable. (Manvir: "check actual data".)
+  const saneEnd = (start, end, minutes) => {
+    if (!start || minutes == null) return end || null
+    const s = new Date(start).getTime()
+    if (Number.isNaN(s)) return end || null
+    const consistent = new Date(s + minutes * 60000).toISOString()
+    if (!end) return consistent
+    const e = new Date(end).getTime()
+    if (Number.isNaN(e)) return consistent
+    const inBedMin = (e - s) / 60000
+    return (inBedMin <= 0 || inBedMin > minutes + 180 || inBedMin > 16 * 60) ? consistent : end
+  }
+  const hasRange = /\b(day|week|month)s?\b/i.test(String(message))
+  const { bucketDays, label, span } = parseComparePeriod(message)
+  const totalDays = Math.max(2, Math.min(hasRange ? bucketDays : 14, 120))
+  const weekly = totalDays > 28   // months of daily bars are unreadable → weekly averages
+  const rangeLabel = hasRange
+    ? `Last ${span > 1 ? span + ' ' : ''}${label}${span > 1 ? 's' : ''}${weekly ? ' · weekly avg' : ''}` : null
+
+  // Daily sleep across the whole span (oldest → newest).
+  const daily = []
+  for (let i = totalDays - 1; i >= 0; i--) {
+    const d = new Date(Date.now() - i * 86400000)
+    const key = d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+    const e = hist[key]
+    const mins = e?.sleepMinutes != null ? Math.round(e.sleepMinutes) : null
+    const sessions = Array.isArray(e?.sleepSessions) && e.sleepSessions.length ? e.sleepSessions : null
+    daily.push({ day: d.toLocaleDateString('en-US', { weekday: 'short', timeZone: 'Asia/Kolkata' }),
+                 date: key, minutes: mins,
+                 start: e?.sleepStart || null, end: saneEnd(e?.sleepStart, e?.sleepEnd, mins),
+                 sessions, sessionCount: e?.sleepCount ?? (sessions ? sessions.length : null),
+                 source: e?.sleepSource || null,            // watch | thirdparty:<name> | schedule | phone-estimate
+                 measured: e?.sleepMeasured ?? null,        // false = estimated (in-bed / phone signals), not measured sleep
+                 confidence: e?.sleepConfidence || null })
+  }
+  if (!daily.some(n => n.minutes != null)) return null
+
+  let nights = daily
+  if (weekly) {
+    nights = []
+    for (let s = 0; s < daily.length; s += 7) {
+      const chunk = daily.slice(s, s + 7)
+      nights.push({ day: new Date(chunk[0].date + 'T00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+                    date: chunk[chunk.length - 1].date, minutes: avgOf(chunk), start: null, end: null })
+    }
+  }
+  const lastNight = [...daily].reverse().find(n => n.minutes != null)   // the REAL last night, never a bucket
   return { kind: 'sleep',
-           sleep: { nights, avgMinutes: avgOf(nights.slice(7)), avg14: avgOf(nights), lastNight: last },
+           sleep: { nights, avgMinutes: avgOf(nights.slice(-7)), avg14: avgOf(nights), lastNight, rangeLabel, bucket: weekly ? 'week' : 'day' },
            actions: [{ label: 'Health report', command: 'give me my full health report' },
                      { label: 'Heart & HRV', command: 'how is my heart rate and hrv today' }] }
 }
@@ -175,11 +217,35 @@ export function sleepAnswer() {
   const card = sleepCard()
   const last = card?.sleep?.lastNight
   if (!last?.minutes) return null
-  let line = `You slept ${_hm(last.minutes)} last night`
-  const s = _clock(last.start), e = _clock(last.end)
-  if (s && e) line += ` — ${s} to ${e}`
-  if (card.sleep.avgMinutes) line += `. 7-day average: ${_hm(card.sleep.avgMinutes)}.`
-  else line += '.'
+  const sessions = Array.isArray(last.sessions) && last.sessions.length ? last.sessions : null
+  // Honest source: only watch/3rd-party bands MEASURE sleep. iPhone Sleep Schedule = time IN BED (estimate),
+  // and the phone-signal fallback is an estimate too. Never call an estimate "measured sleep".
+  const measured = last.measured !== false && last.source !== 'schedule' && last.source !== 'phone-estimate'
+  const verb = measured ? 'slept' : 'were in bed for'
+  let line
+  if (sessions && sessions.length > 1) {
+    // More than one sleep logged — spell out each session (fragmented sleep is the point).
+    const parts = sessions.map(x => {
+      const a = _clock(x.start), b = _clock(x.end)
+      return a && b ? `${a}–${b} (${_hm(x.minutes)})` : _hm(x.minutes)
+    })
+    line = `You ${verb} ${_hm(last.minutes)} total across ${sessions.length} sessions last night: ${parts.join(', ')}`
+    const woke = sessions.length - 1
+    line += woke >= 2
+      ? `. Waking ${woke} times and re-sleeping fragments your rest — that hurts sleep quality even when the hours add up.`
+      : `. You woke once and slept again — one broken night, worth keeping an eye on.`
+  } else {
+    line = `You ${verb} ${_hm(last.minutes)} last night`
+    const s = _clock(last.start), e = _clock(last.end)
+    if (s && e) line += ` — ${s} to ${e}`
+    line += '.'
+  }
+  if (!measured) {
+    line += last.source === 'schedule'
+      ? ` (Estimated from your iPhone Sleep Schedule — no watch, so this is time in bed, not measured sleep.)`
+      : ` (Estimated from your phone — no watch data.)`
+  }
+  if (card.sleep.avgMinutes) line += ` 7-day average: ${_hm(card.sleep.avgMinutes)}.`
   return { reply: line, card }
 }
 
@@ -218,7 +284,7 @@ function parseComparePeriod(msg) {
 export function sleepCompareAnswer(message = '') {
   const { bucketDays, label, span } = parseComparePeriod(message)
   const all = sleepDaysBack(bucketDays * 2)
-  const card = sleepCard()
+  const card = sleepCard(message)   // card range matches the compared period
   if (!all.length) return card ? { reply: `I don't have enough sleep history logged yet to compare that range.`, card } : null
   const recent = all.slice(-bucketDays)
   const prior = all.slice(0, all.length - bucketDays)
@@ -714,41 +780,18 @@ const wmoIcon = (c, night = false) =>
 
 export async function weatherCard(cmd = '') {
   try {
-    let lat, lon, place = null
-    const m = String(cmd).toLowerCase().match(/\b(?:weather|forecast|mausam)\b(?:\s+(?:in|for|at|of))?\s+([a-z][a-z\s]{2,30}?)\s*(?:today|now|tomorrow)?\s*\??$/i)
-    const city = m?.[1]?.trim()
-    if (city && !/right now|today|tomorrow|outside|here/.test(city)) {
-      const geo = await (await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1`, { signal: AbortSignal.timeout(6000) })).json()
-      const g = geo?.results?.[0]
-      if (g) { lat = g.latitude; lon = g.longitude; place = g.name }
-    }
-    if (lat == null) {
-      try {
-        const st = JSON.parse(fss.readFileSync(path.join(HOME, '.junior', 'current_state.json'), 'utf8'))
-        if (st.location?.lat) { lat = st.location.lat; lon = st.location.lon; place = st.location.area || st.location.district || 'Your location' }
-      } catch {}
-    }
-    if (lat == null) return null
-    const wx = await (await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code&timezone=auto&forecast_days=6`, { signal: AbortSignal.timeout(8000) })).json()
-    const c = wx?.current
-    if (!c) return null
-    const hour = new Date().getHours(), night = hour < 6 || hour >= 19
+    // ONE weather source (src/tools/weather.js): identical numbers + location to what Junior speaks.
+    const { getWeather } = await import('../tools/weather.js')
+    const w = await getWeather(cmd)
+    if (!w) return null
     const dateLabel = new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric', timeZone: 'Asia/Kolkata' })
-    const days = (wx.daily?.time || []).map((t, i) => {
-      const dd = new Date(t + 'T00:00')
-      return {
-        day: dd.toLocaleDateString('en-US', { weekday: 'short' }),
-        dayDate: dd.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
-        min: Math.round(wx.daily.temperature_2m_min[i]), max: Math.round(wx.daily.temperature_2m_max[i]),
-        rainPct: wx.daily.precipitation_probability_max?.[i] ?? null,
-        condition: WMO[wx.daily.weather_code?.[i]] || '',
-        icon: wmoIcon(wx.daily.weather_code?.[i] ?? 0),
-      }
-    }).slice(1, 6)
+    // Forecast strip = tomorrow onward (today already shown big up top); today's rain rides the
+    // now-block via rainTodayPct so the card's rain matches the spoken "rain chance X%".
+    const days = (w.days || []).slice(1, 6)
     return { kind: 'weather', weather: {
-        place, dateLabel, tempC: Math.round(c.temperature_2m), feelsC: Math.round(c.apparent_temperature),
-        condition: WMO[c.weather_code] || '', icon: wmoIcon(c.weather_code, night),
-        humidity: c.relative_humidity_2m, windKmh: Math.round(c.wind_speed_10m), days },
+        place: w.place, dateLabel, tempC: w.tempC, feelsC: w.feelsC,
+        condition: w.condition, icon: w.icon,
+        humidity: w.humidity, windKmh: w.windKmh, rainTodayPct: w.rainTodayPct, days },
       actions: [{ label: 'Going out?', command: 'am i good to go out' },
                 { label: 'This week', command: 'weekly forecast' }] }
   } catch { return null }
@@ -908,7 +951,7 @@ export async function buildCard(category, cmd = '', reply = '', blocks = []) {
           ? { kind: 'music', music: m, actions: [] }
           : null
       }
-      case 'sleep':   return sleepCard()
+      case 'sleep':   return sleepCard(cmd)
       case 'health':  return healthCard()
       case 'workouts':return workoutCard()
       case 'battery': return batteryCard(cmd)

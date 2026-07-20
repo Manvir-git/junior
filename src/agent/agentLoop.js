@@ -2665,9 +2665,28 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   // ("Should I do that now?"). Detect a plain command → force the TOOL-CAPABLE 'complex' tier (gemma
   // still decides WHICH tool) and drive the force-a-tool override below so it actually acts.
   const _cmdMsg = String(effectiveMessage || '').trim()
-  const userIssuedCommand = !isVoice && !isTradingSignal(effectiveMessage) && (
-    /^(please\s+|can you\s+|could you\s+|would you\s+|pls\s+|hey\s+)?(junior[,\s]+)?(play|pause|resume|skip|next|previous|open|launch|close|quit|kill|run|execute|show me|pull up|bring up|search|find|look ?up|google|send|text|email|call|write|create|make|generate|save|download|install|delete|remove|rename|move|copy|screenshot|record|turn on|turn off|switch|toggle|enable|disable|connect|set|remind|schedule|lock|unlock|mute|unmute|book|order)\b/i.test(_cmdMsg)
-    || /\b(what'?s?|whats|check|get|how'?s|hows) (my |the |current )?(battery|wi-?fi|wifi|bluetooth|volume|brightness|storage|disk|screen ?time|now playing|what'?s? playing)\b/i.test(_cmdMsg)
+  // Strip any stack of leading filler/politeness ("hey junior can you please …", "ok now …",
+  // "yaar …") so the verb test can anchor on the real first word.
+  const _cmdLead = /^(?:\s*(?:please|pls|plz|kindly|can you|could you|would you|will you|can u|could u|would you mind|hey|hi|yo|ok|okay|now|so|then|actually|just|junior|yaar|bhai|bro|maybe|,)\b[,\s]*)*/i
+  const _cmdCore = _cmdMsg.replace(_cmdLead, '').trim()
+  // Idioms that merely START with a command verb but aren't commands ("make sense", "call it a
+  // day", "find out"…) — veto these so a chat line doesn't get forced into a tool.
+  const _cmdIdiom = /^(?:make (?:sense|sure)|makes sense|got it|get (?:it|well|some rest|going|started|ready|lost)|call it|find (?:out|it)|read (?:up|it|that|this)|show off|set (?:aside|off)|turn (?:out|around)|start(?:ing)? (?:to|over)|stop(?:ping)? by|check (?:it out|this out))\b/i
+  // Verb-led imperative (English) — greatly widened vs the old list.
+  const _cmdVerb = /^(?:go ?to|goto|navigate to|take me to|visit|open|launch|fire up|start|run|execute|play|put on|pause|resume|unpause|skip|next|previous|prev|rewind|close|quit|exit|kill|stop|restart|reboot|shut ?down|power off|log ?out|sign out|update|upgrade|search|find|look ?up|google|show me|pull up|bring up|display|send|text|message|msg|dm|whatsapp|imessage|ping|email|mail|call|ring|dial|facetime|write|draft|compose|reply|respond|forward|create|make|generate|build|add|queue|append|save|store|download|upload|install|uninstall|delete|remove|clear|rename|move|copy|duplicate|screenshot|capture|record|share|book|order|buy|purchase|pay|checkout|remind|schedule|set|change|adjust|turn|switch|toggle|enable|disable|activate|connect|disconnect|pair|lock|unlock|mute|unmute|silence|snooze|dim|brighten|raise|lower|increase|decrease|read|check|fetch|get|watch|stream|translate|summari[sz]e|calculate|convert|define)\b/i
+  // Noun-first controls ("lights off", "volume up", "wifi off", "music next").
+  const _cmdNounFirst = /^(?:the\s+|my\s+)?(lights?|lamp|volume|sound|audio|brightness|screen|wi-?fi|wifi|bluetooth|hotspot|airplane mode|do not disturb|dnd|music|song|track|flashlight|torch|mic|camera|display)\b[\s\w]{0,20}\b(on|off|up|down|louder|quieter|higher|lower|brighter|dimmer|mute|unmute|next|previous|play|pause|stop|skip)\b/i
+  // Hinglish / Punjabi verb-FINAL imperatives (verb can sit anywhere) — "gaana chalao",
+  // "spotify kholo", "timer laga do", "message kar do", "band karo".
+  const _cmdHinglish = /\b(chal(?:a|aa)?o|chala\s?do|chalu\s?kar(?:o|\s?do)?|laga\s?(?:do|de|o)|lag(?:a|aa)o|khol(?:o|\s?do|\s?de)|band\s?kar(?:o|\s?do|\s?de)?|bhej(?:o|\s?do|\s?de)|baj(?:a|aa)(?:o|\s?do)|dikha(?:o|\s?do)|dhoo?ndo|sun(?:a|aa)o|nikaal?o|rok\s?do|kar(?:o|do|de|\s?do|\s?de))\b/i
+  // Device / system queries — widened lead words and noun set.
+  const _cmdDeviceQ = /\b(what'?s?|whats|what is|check|get|how'?s?|hows|how much|is|are|am i|do i have|show me)\b[\s\w]{0,24}\b(battery|charge|charging|wi-?fi|wifi|bluetooth|volume|brightness|storage|disk|free space|ram|memory|cpu|ip(?: address)?|screen ?time|now playing|what'?s? playing|uptime|connected|network|hotspot)\b/i
+  // A verb-led match that also carries a PAST-time marker is almost always narration
+  // ("read a good book last week"), not a command — veto the verb branch in that case.
+  const _cmdPastNarr = /\b(last (?:week|month|night|year|time)|yesterday|earlier today|a while ago|days? ago|weeks? ago|months? ago|the other day|back then|used to|had been)\b/i
+  const userIssuedCommand = !isVoice && !isTradingSignal(effectiveMessage) && !_cmdIdiom.test(_cmdCore) && (
+    (_cmdVerb.test(_cmdCore) && !_cmdPastNarr.test(_cmdMsg))
+    || _cmdNounFirst.test(_cmdCore) || _cmdHinglish.test(_cmdMsg) || _cmdDeviceQ.test(_cmdMsg)
   )
   if (userIssuedCommand && tier === 'normal') {
     tier = 'complex'
@@ -4109,27 +4128,18 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
   // message or the owner profile). Reliable, instant, real numbers.
   try {
     if (/\b(weather|temperature|forecast|mausam|how (?:hot|cold)|raining|will it rain)\b/i.test(userMessage) && userMessage.length < 90) {
-      const { webSearch } = await import('../tools/webSearch.js')
-      // Normalize casual phrasing ("hows the weather looking tomorrow") to a query the open-meteo
-      // fast-path can geocode: "weather in <city> [tomorrow]" — fluffy words made it return null and
-      // the turn fell through to chat, which ASKED instead of answering.
-      let wq = userMessage
-      if (!/\b(?:in|at|for)\s+[A-Za-z]{3,}/i.test(userMessage)) {
-        let city = ''
-        try { const { getProfile } = await import('../profile.js'); city = getProfile()?.city || '' } catch {}
-        if (city) wq = `weather in ${city}${/\btomorrow\b/i.test(userMessage) ? ' tomorrow' : ''}`
-      }
-      // Bound it: this calls webSearch DIRECTLY (not via executeTool's deadline), and its backend
-      // retries can stack into a multi-minute hang (measured 184s on a hamlet that wouldn't geocode).
-      // Cap at 10s → fall through to the normal LLM path instead of freezing the turn.
-      const hits = await Promise.race([
-        webSearch(wq, 3),
+      // ONE source of truth (src/tools/weather.js): the card, this spoken answer, the going-out
+      // check and the context slice all read getWeather() → same location (current GPS unless a
+      // city is explicitly named) and same numbers, so the card can never disagree with the words.
+      // Bounded at 10s (geocode/forecast can stack retries) → fall through to the LLM path on miss.
+      const { getWeather, spokenWeather } = await import('../tools/weather.js')
+      const w = await Promise.race([
+        getWeather(userMessage),
         new Promise(res => setTimeout(() => res(null), 10000)),
       ])
-      const live = hits && hits.find(h => /LIVE WEATHER/i.test(h.snippet || ''))
-      if (live) {
+      if (w) {
         setFocus(wc, 'weather'); saveWC(wc)
-        return live.snippet.replace(/^LIVE WEATHER\s*/i, '').trim()
+        return spokenWeather(w)
       }
     }
   } catch (e) { console.error('[wc] weather-gate error:', e.message) }

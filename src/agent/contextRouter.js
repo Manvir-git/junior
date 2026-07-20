@@ -20,13 +20,12 @@ const HOME = os.homedir()
 const SLICES = {
   async weather() {
     try {
-      const { weatherCard } = await import('../api/cards.js')
-      const c = await weatherCard('weather')
-      if (!c) return ''
-      const w = c.weather
+      const { getWeather } = await import('../tools/weather.js')
+      const w = await getWeather('weather')
+      if (!w) return ''
       let s = `Weather (${w.place || 'here'}): ${w.tempC}°C, ${w.condition}, feels ${w.feelsC}°, humidity ${w.humidity}%, wind ${w.windKmh} km/h.`
-      const today = (w.days || [])[0]
-      if (today && today.rainPct != null) s += ` Rain chance ${today.rainPct}%.`
+      if (w.rainTodayPct != null) s += ` Rain chance today ${w.rainTodayPct}%.`
+      if (w.todayMin != null) s += ` Today ${w.todayMin}–${w.todayMax}°C.`
       return s
     } catch { return '' }
   },
@@ -172,9 +171,9 @@ return out`
 const PROFILES = [
   {
     name: 'going_out',
-    match: (m) => /\b(go(ing)? out|head(ing)? out|leav(e|ing) (the )?(house|home)|before i (leave|go|head out)|step(ping)? out|going somewhere|ready to (leave|go out)|about to (leave|go out)|heading somewhere|do i need (an )?(umbrella|jacket|sweater)|should i (carry|take|bring) (an )?umbrella|what should i wear|will it rain)\b/i.test(m),
-    slices: ['weather', 'health', 'schedule', 'battery', 'time'],
-    prompt: `The user is about to go out. Using ONLY the context below, give a short, practical readiness check: call out anything that matters (rain → umbrella, heat → water, low battery → charge, an upcoming calendar event, low energy/poor sleep). 2-4 sentences, concrete, no filler, no web links. If everything's fine, say so briefly.`,
+    match: (m) => /\b(am i (good|ready|ok|okay) to (go|head|step)|go(ing)? out|head(ing)? out|leav(e|ing) (the )?(house|home)|before i (leave|go|head out)|step(ping)? out|going somewhere|ready to (leave|go out)|about to (leave|go out)|heading somewhere|do i need (an )?(umbrella|jacket|sweater)|should i (carry|take|bring) (an )?umbrella|what should i wear|will it rain)\b/i.test(m),
+    slices: ['weather', 'schedule', 'time'],
+    prompt: `The user is asking whether they're good to go out. Using ONLY the context below, answer with a clear VERDICT first (e.g. "You're good to go" or "Hold on"), then the one or two things that actually matter when leaving the house: rain → umbrella, heat → water, cold → jacket, an upcoming calendar event. Weather is for their CURRENT location. Do NOT mention the Mac's battery — it stays home. 1-3 sentences, decisive, no filler, no web links.`,
   },
   {
     name: 'exercise_advice',

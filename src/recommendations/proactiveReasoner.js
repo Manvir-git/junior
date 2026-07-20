@@ -515,7 +515,21 @@ Output ONLY JSON:
     }
   }
 
-  await deliver(message, { topic: decision.topic || 'proactive', title: 'Junior' })
+  // If this proactive nudge drew on world/news items, surface them as a NEWS CARD, not just text
+  // (Manvir: "world info is still given as text — why"). Built from the exact items the model used.
+  const usedKeys = new Set(Array.isArray(decision.usedWorld) ? decision.usedWorld : [])
+  const usedItems = (ctx.worldItems || []).filter(w => usedKeys.has(w.key))
+  let worldCard = null, worldCat = null
+  if (usedItems.length) {
+    const rows = usedItems.slice(0, 6)
+      .map(w => ({ title: w.headline || w.summary,
+                   source: (Array.isArray(w.sources) && w.sources[0]) || (w.cat ? String(w.cat).toUpperCase() : null),
+                   url: null }))
+      .filter(r => r.title)
+    if (rows.length) { worldCard = { kind: 'news', news: rows, actions: [] }; worldCat = 'news' }
+  }
+  await deliver(message, { topic: decision.topic || 'proactive', title: 'Junior',
+                           ...(worldCard ? { card: worldCard, category: worldCat } : {}) })
   markSpoken(decision.topic || 'proactive', message)
   markRaised(decision.message.trim(), { wbSig: ctx.wbSig, loopSigs: ctx.loopSigs })   // remember the STATE it spoke about → repeats only on real change
   // LEARNING (Phase 4): log this delivery to the interaction ledger so the outcome loop can track it.
@@ -528,8 +542,6 @@ Output ONLY JSON:
   } catch {}
   // Mark any world items Junior drew on as surfaced + record their category for rotation, so news
   // stays diverse (career can't dominate) and nothing resurfaces.
-  const usedKeys = new Set(Array.isArray(decision.usedWorld) ? decision.usedWorld : [])
-  const usedItems = (ctx.worldItems || []).filter(w => usedKeys.has(w.key))
   if (usedItems.length) { try { markWorldSurfaced(usedItems) } catch {} }
   return { spoke: true, message: decision.message.trim(), topic: decision.topic }
 }

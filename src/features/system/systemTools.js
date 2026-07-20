@@ -487,61 +487,40 @@ async function getCurrentDateTime() {
 }
 
 async function goingOutCheck() {
-  const items = []
+  // A DECISION, not a stats dump. "Should I go out?" wants a verdict about the things that
+  // actually change when you LEAVE THE HOUSE: the weather (umbrella/jacket/water), the phone
+  // and earbuds that go WITH you, and what's on the calendar. The Mac stays home — never lead
+  // with its battery. Weather comes from the ONE weather source so it matches the card + spoken.
+  const advice = []
+  let w = null
+  try { const { getWeather } = await import('../../tools/weather.js'); w = await getWeather('') } catch {}
 
-  // Mac battery
-  try {
-    const raw = execSync('pmset -g batt', { encoding: 'utf8', timeout: 3000 })
-    const pct = parseInt(raw.match(/(\d+)%/)?.[1] ?? '100')
-    const charging = raw.includes('AC Power') || /\bcharging\b/.test(raw)
-    const timeLeft = raw.match(/(\d+:\d+) remaining/)
-    if (charging) {
-      items.push(`Mac: ${pct}% (charging)`)
-    } else if (pct < 30) {
-      items.push(`Mac: ${pct}% — LOW, charge before leaving${timeLeft ? ` (~${timeLeft[1]} left)` : ''}`)
-    } else {
-      items.push(`Mac: ${pct}%${timeLeft ? ` (~${timeLeft[1]} remaining)` : ''}`)
-    }
-  } catch { items.push('Mac battery: unknown') }
+  if (w) {
+    const rain = w.rainTodayPct
+    if (rain != null && rain >= 50) advice.push(`take an umbrella — ${rain}% rain today`)
+    else if (rain != null && rain >= 30) advice.push(`maybe grab an umbrella (${rain}% rain)`)
+    if (w.feelsC != null && w.feelsC >= 35) advice.push(`it's hot (feels ${w.feelsC}°) — carry water`)
+    else if (w.tempC != null && w.tempC <= 12) advice.push(`it's cold (${w.tempC}°) — grab a jacket`)
+    if ((w.code === 0 || w.code === 1) && w.feelsC >= 30 && !w.night) advice.push('bright sun — shades/sunscreen')
+  }
 
-  // iPhone battery from last proactive hook state (written when iPhone pings)
+  // iPhone + earbuds — the batteries that leave with you (the Mac's doesn't matter here)
   try {
     const hookState = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.junior', 'proactive_hooks_state.json'), 'utf8'))
-    if (hookState?.lastIphonePct != null) {
-      const p = hookState.lastIphonePct
-      if (p < 30) items.push(`iPhone: ${p}% — LOW, charge before leaving`)
-      else items.push(`iPhone: ${p}%`)
-    }
+    if (hookState?.lastIphonePct != null && hookState.lastIphonePct < 30)
+      advice.push(`charge your phone first — ${hookState.lastIphonePct}%`)
   } catch {}
-
-  // AirPods / Watch via ioreg
   try {
     const ioOut = execSync('ioreg -r -c AppleDeviceManagementHIDEventService -k BatteryPercent 2>/dev/null',
       { encoding: 'utf8', shell: true, timeout: 5000 })
-    const blocks = ioOut.split('+-o ')
-    for (const block of blocks) {
-      const pctM = block.match(/"BatteryPercent"\s*=\s*(\d+)/)
-      const nameM = block.match(/"Product"\s*=\s*"([^"]+)"/) || block.match(/"Name"\s*=\s*"([^"]+)"/)
-      if (pctM && nameM) {
-        const p = parseInt(pctM[1])
-        const n = nameM[1]
-        const note = p < 15 ? ' — LOW' : ''
-        items.push(`${n}: ${p}%${note}`)
-      }
+    for (const block of ioOut.split('+-o ')) {
+      const p = parseInt(block.match(/"BatteryPercent"\s*=\s*(\d+)/)?.[1] ?? 'NaN')
+      const n = (block.match(/"Product"\s*=\s*"([^"]+)"/) || block.match(/"Name"\s*=\s*"([^"]+)"/))?.[1]
+      if (n && p < 20) advice.push(`${n} is low (${p}%)`)
     }
   } catch {}
 
-  // Weather
-  try {
-    const WEATHER_CACHE = path.join(os.homedir(), '.junior', 'weather_cache.json')
-    const w = JSON.parse(fs.readFileSync(WEATHER_CACHE, 'utf8'))
-    const age = Date.now() - new Date(w.fetchedAt).getTime()
-    if (age < 2 * 3600000) {
-      items.push(`Weather: ${w.temp_C}°C, ${w.weatherDesc}${w.uvIndex > 6 ? ` — UV ${w.uvIndex} (high, take sunscreen)` : ''}`)
-    }
-  } catch {}
-
-  // Calendar events in next 4 hours
+  // Calendar events in the next 4 hours — worth knowing before you head out
   try {
     const script = `tell application "Calendar"
   set cutoff to (current date) + 14400
@@ -556,22 +535,13 @@ async function goingOutCheck() {
 end tell`
     const out = execSync(`osascript -e '${script.replace(/'/g, "'\\''")}'`,
       { encoding: 'utf8', timeout: 8000, stdio: 'pipe' }).trim()
-    if (out) items.push(`Upcoming: ${out}`)
+    if (out) advice.push(`heads up — ${out} coming up`)
   } catch {}
 
-  // WiFi status — will they lose connection?
-  try {
-    const iface = execSync(`/usr/sbin/networksetup -listallhardwareports | grep -A1 'Wi-Fi' | grep Device | awk '{print $2}'`,
-      { encoding: 'utf8', shell: true }).trim() || 'en0'
-    const wifi = execSync(`/usr/sbin/networksetup -getairportnetwork ${iface}`, { encoding: 'utf8' }).trim()
-    const ssid = wifi.replace(/^Current AirPort Network:\s*/i, '').trim()
-    if (!ssid.toLowerCase().includes('not associated')) {
-      items.push(`Connected to: ${ssid} (will disconnect when you leave)`)
-    }
-  } catch {}
-
-  if (!items.length) return 'Everything looks ready — you\'re good to go.'
-  return items.join('\n')
+  const wx = w ? `${w.tempC}°C, ${(w.condition || '').toLowerCase()}` : null
+  if (!advice.length) return wx ? `You're good to go — ${wx}, nothing to flag.` : `You're good to go — nothing to flag.`
+  const head = wx ? `You can head out (${wx}) — just` : `Before you head out —`
+  return `${head} ${advice.join('; ')}.`
 }
 
 export { getBatteryStatus, getClipboard, setClipboard, getDiskSpace, getSystemStats, lockScreen, takeScreenshot, getProcessInfo, getRunningApps, openApp, openURL, runShellCommand, setDarkMode, setBrightness, setDoNotDisturb, getMacActivity, getCurrentDateTime, goingOutCheck }
