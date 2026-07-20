@@ -95,6 +95,16 @@ final class Mirror: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     func stream(_ stream: SCStream, didStopWithError error: Error) { logErr("mirror: stream stopped: \(error)"); exit(5) }
 
+    // GRACEFUL shutdown — call stopCapture() so ScreenCaptureKit releases the session and macOS clears
+    // the recording indicator (the purple dot). SIGKILL'ing us instead left the dot stuck even after
+    // the process was gone. Fallback-exit guards against stopCapture's completion never firing.
+    func shutdown() {
+        if let s = stream {
+            s.stopCapture { _ in exit(0) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1.2) { exit(0) }
+        } else { exit(0) }
+    }
+
     private static func cgImage(from pb: CVPixelBuffer) -> CGImage? {
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
@@ -120,13 +130,17 @@ final class Mirror: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 }
 
-signal(SIGPIPE, SIG_IGN)   // a closed Node pipe must not SIGKILL us mid-write
+signal(SIGPIPE, SIG_IGN)                              // a closed Node pipe must not SIGKILL us mid-write
+signal(SIGTERM, SIG_IGN); signal(SIGINT, SIG_IGN)     // default-ignore; handled gracefully via dispatch sources
+let mirror = Mirror()
 // Parent-death watchdog: if Node/pm2 dies while the screen is STATIC (no frame write to notice the
-// broken pipe), we'd otherwise hold the ScreenCaptureKit session forever. Exit within ~2s of reparenting.
+// broken pipe), exit GRACEFULLY (releasing the ScreenCaptureKit session) within ~2s of reparenting.
 let ppid0 = getppid()
 DispatchQueue.global(qos: .background).async {
-    while true { if getppid() != ppid0 { exit(0) }; Thread.sleep(forTimeInterval: 2) }
+    while true { if getppid() != ppid0 { mirror.shutdown() }; Thread.sleep(forTimeInterval: 2) }
 }
-let mirror = Mirror()
+// Graceful shutdown on TERM/INT → stopCapture() releases the stream so macOS clears the purple dot.
+let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main); termSrc.setEventHandler { mirror.shutdown() }; termSrc.resume()
+let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main); intSrc.setEventHandler { mirror.shutdown() }; intSrc.resume()
 mirror.start()
 dispatchMain()

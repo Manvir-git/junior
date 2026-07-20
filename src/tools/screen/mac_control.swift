@@ -41,12 +41,13 @@ func post(_ e: CGEvent?) { e?.post(tap: .cghidEventTap) }
 func moveTo(_ x: Double, _ y: Double) {
     post(CGEvent(mouseEventSource: evSource, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: .left))
 }
-// TELEPORT the real cursor instantly (no animation) — for the phone remote, which wants clicks to
-// land NOW, not after a ~150ms smoothMove. CGWarpMouseCursorPosition jumps the OS cursor (so apps
-// that hit-test the real pointer align), then we re-associate + post a mouseMoved so hover registers.
+// Place the cursor instantly via mouse EVENTS (they stick) — NOT CGWarpMouseCursorPosition. Warping
+// then re-associating the mouse sometimes snapped the cursor back to the hardware position, so it
+// never actually moved and the click missed (Manvir: "click only works when the cursor moves; it
+// fails when the cursor doesn't move"). A couple of mouseMoved events land it reliably and instantly.
 func warpTo(_ x: Double, _ y: Double) {
-    CGWarpMouseCursorPosition(CGPoint(x: x, y: y))
-    CGAssociateMouseAndMouseCursorPosition(1)
+    moveTo(x, y); usleep(2500)
+    moveTo(x, y); usleep(2500)
     moveTo(x, y)
 }
 func smoothMove(_ x: Double, _ y: Double, steps: Int = 18) {
