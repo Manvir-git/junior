@@ -160,6 +160,11 @@ export function recordOffer(wc, { text, action, topic, source = 'chat' }) {
 // Junior committed to deliver something ("on it", "you'll have it"). Should be backed by a real task.
 export function recordPromise(wc, { text, action, topic, taskId = null }) {
   if (!action) return
+  const norm = action.toLowerCase().trim()
+  // Dedup by action like recordOffer does — repeating the same promise must REFRESH, not stack (why
+  // "researching which gym do I go to" piled up 5× and polluted the open-loop list the model reads).
+  const dup = wc.openLoops.find(l => l.status === 'open' && l.kind === 'promise' && l.action?.toLowerCase().trim() === norm)
+  if (dup) { dup.ts = Date.now(); if (taskId) dup.taskId = taskId; return }
   wc.openLoops.push({ id: uid(), kind: 'promise', text, action, topic: topic || topicOf(action), ts: Date.now(), taskId, status: 'open' })
   appendLedger({ kind: 'task', action, topic: topic || topicOf(action) })
 }
@@ -285,9 +290,16 @@ export function bindReference(wc, msg) {
   const byTopic = loops.find(l => kw.some(k => (l.topic || '').includes(k) || (l.action || '').toLowerCase().includes(k)))
 
   if (isAffirmation(msg)) {
-    // Accept the most recent open OFFER (fall back to any recent open loop).
-    const offer = byTopic || [...loops].reverse().find(l => l.kind === 'offer') || loops[loops.length - 1]
+    // Bind "yes / do that" ONLY to an offer that is FRESH (this turn / the last few minutes) or that
+    // matches the topic he named — NEVER a stale open loop. Falling back to any old offer made "yes do
+    // that as well" hijack an hour-old "send whatsapp" thread and shift the whole conversation
+    // (Manvir: "junior shifts convo context itself — he should not"). No fresh/on-topic offer → return
+    // null so the affirmation is read in the CURRENT conversation, not bound to a dead thread.
+    const AFFIRM_WINDOW = 4 * 60 * 1000   // 4 min
+    const freshOffer = [...loops].reverse().find(l => l.kind === 'offer' && (Date.now() - (l.ts || 0)) < AFFIRM_WINDOW)
+    const offer = byTopic || freshOffer
     if (offer) { touch(offer); return { type: 'accept', loop: offer } }
+    return null
   }
   if (isStatusQuery(msg)) {
     // Prefer a delivered result MATCHING the topic he named; if he named a topic and nothing matches,
