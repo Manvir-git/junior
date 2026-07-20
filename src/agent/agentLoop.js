@@ -2659,6 +2659,22 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
     }
   }
 
+  // SINGLE-ACTION SAFETY NET — Manvir: "Junior still doesn't DO what I ask." The multi-step detector
+  // only catches CHAINS (>=2 verbs); a one-verb imperative ("open swiggy", "skip this", "what's my
+  // battery", "pull up the news") fell through to the tool-LESS 'normal' tier, so gemma could only chat
+  // ("Should I do that now?"). Detect a plain command → force the TOOL-CAPABLE 'complex' tier (gemma
+  // still decides WHICH tool) and drive the force-a-tool override below so it actually acts.
+  const _cmdMsg = String(effectiveMessage || '').trim()
+  const userIssuedCommand = !isVoice && !isTradingSignal(effectiveMessage) && (
+    /^(please\s+|can you\s+|could you\s+|would you\s+|pls\s+|hey\s+)?(junior[,\s]+)?(play|pause|resume|skip|next|previous|open|launch|close|quit|kill|run|execute|show me|pull up|bring up|search|find|look ?up|google|send|text|email|call|write|create|make|generate|save|download|install|delete|remove|rename|move|copy|screenshot|record|turn on|turn off|switch|toggle|enable|disable|connect|set|remind|schedule|lock|unlock|mute|unmute|book|order)\b/i.test(_cmdMsg)
+    || /\b(what'?s?|whats|check|get|how'?s|hows) (my |the |current )?(battery|wi-?fi|wifi|bluetooth|volume|brightness|storage|disk|screen ?time|now playing|what'?s? playing)\b/i.test(_cmdMsg)
+  )
+  if (userIssuedCommand && tier === 'normal') {
+    tier = 'complex'
+    if (!intent || intent === 'chat' || intent === 'proactive') intent = 'general'
+    console.log(`[agent] single-action command → tier:complex (was tool-less normal), intent:${intent}`)
+  }
+
   // Trading route (additive): the trading EDGE is deterministic code, not the model — a bigger
   // model does NOT trade better (blind tests showed LLM-on-strategy subtracts alpha). So for
   // trading messages we pick a LANE: qualitative/research → Claude; everything else → local gemma.
@@ -3302,12 +3318,16 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
         // calledTools.size === 0 means no tool ran yet this turn (catches multi-iteration hallucinations)
         // Skip OVERRIDE if the model asked a REAL clarifying question — but a fake "give me a sec, ok?" is
         // NOT a real question; a promise or fabricated inability must still be forced to act.
-        const isAskingQuestion = !promisedAction && !claimedLimitation && content.includes('?') && content.length < 200 && calledTools.size === 0
+        // A "?" reply is a real clarifying question ONLY if the user DIDN'T give a clear command. When
+        // Manvir issued an imperative ("open swiggy"), gemma's "Should I do that now?" is a DODGE, not a
+        // question — don't let it excuse inaction.
+        const isAskingQuestion = !promisedAction && !claimedLimitation && !userIssuedCommand && content.includes('?') && content.length < 200 && calledTools.size === 0
         const isHallucination = !isAskingQuestion
           && tier !== 'normal'
           && iterations < 3
           && (
             (TOOL_REQUIRED_INTENTS.has(intent) && calledTools.size === 0)
+            || (userIssuedCommand && calledTools.size === 0)   // a plain command MUST act, even at 'general' intent
             || promisedAction
             || claimedLimitation
             || hasCJK
@@ -3376,6 +3396,8 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
               specificHint = ` Call writeFile({path, content}) RIGHT NOW with an absolute path like ${homedir()}/Documents/<name>. It works — do not claim permission problems.`
             else if (/\b(read|open|show|find)\b.{0,30}\bfile\b/.test(msg))
               specificHint = ' Call findFile or readFile RIGHT NOW.'
+            else if (/^(open|launch|go ?to|start)\b/.test(msg))
+              specificHint = ' Call openApp (for a Mac app) or openURL (for a website like swiggy.com) RIGHT NOW — do not ask, just open it.'
             else if (/\b(find|search|look ?up|google|recommend|suggest|best|top|options|where|near me|show me|restaurant|place|hotel|flight|buy|price|cheapest|news|weather|who is|what is|when|how much|compare)\b/.test(msg))
               specificHint = ` Call webSearch RIGHT NOW with a focused query for what he asked — do NOT describe searching, actually call the tool.`
             overrideContent = `[HALT]${priorFake}${limitLie}\nDo NOT write text. Do NOT ask questions.${specificHint} Available tools: ${availableToolNames.join(', ')}.${shellHint}`
