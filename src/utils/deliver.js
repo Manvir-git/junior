@@ -50,7 +50,7 @@ async function notifyApp(text, topic, title) {
   } catch {}  // dashboard may not be running — silent
 }
 
-export async function deliver(text, { topic = 'general', title = 'Junior', transactional = false, blocks = null } = {}) {
+export async function deliver(text, { topic = 'general', title = 'Junior', transactional = false, blocks = null, card = null, category = null } = {}) {
   const clean = text.replace(/[*_`#~]/g, '').trim()
   if (!clean) return 'empty'
 
@@ -150,7 +150,13 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
   // conversation as a "[Junior said proactively]" turn, so follow-ups have context. Previously only
   // proactiveEngine wrote this; the reasoner's messages (via deliver) were invisible to feed+convo.
   const blk = blocks ? (Array.isArray(blocks) ? blocks : [blocks]) : null   // accept a single block or an array
-  try { const { appendMessage } = await import('../dashboard/chatStore.js'); appendMessage('proactive', clean, blk?.length ? { topic, blocks: blk } : { topic }) } catch {}
+  // Carry a structured card + category through so proactive world/news/etc. render as a CARD, not a
+  // plain text bubble (Manvir: "world info is still given in text — why"). The phone already decodes
+  // card+category on a proactive message, so no app change is needed to render it.
+  try {
+    const { appendMessage } = await import('../dashboard/chatStore.js')
+    appendMessage('proactive', clean, { topic, ...(blk?.length ? { blocks: blk } : {}), ...(card ? { card } : {}), ...(category ? { category } : {}) })
+  } catch {}
 
   // THE SYSTEMIC FIX (Manvir: "maybe user ignores it for some time and it vanishes in the chat"):
   // any message carrying a QUESTION block is a DECISION — chat is just where it's mentioned. The
