@@ -35,7 +35,9 @@ async function classify(text) {
   if (!pending) return { kind: null }
   const t = String(text || '').trim()
   if (!t || t.length < 2) return { kind: null }
-  if (/\b(show me|let me see|where are you|where (you'?re|u r|ur) stuck|share (your |the )?screen|screen ?shot|see (the |your )?screen)\b/i.test(t)) return { kind: 'show' }
+  // "Let me see where you're stuck" — recognise MANY natural phrasings → share the live screen.
+  const SHOW = /\b(show me|show (me )?(the |your )?screen|let me (see|look|watch|control|drive|take (it|over|control))|lemme (see|control|drive)|where (are|r) (you|u)( at)?|where (you'?re|u ?r|ur) stuck|share (your |the )?screen|share it|screen ?shot|see (the |your )?screen|open (the )?controls?|control panel|control screen|put it on (my )?(phone|screen)|mirror( it)?|cast( it)?|i (wanna|want to|wanna) (see|control|drive)|gimme the screen|screen please|can i (see|control|drive)|take (control|over)|i'?ll (do it|take it|handle))\b/i
+  if (SHOW.test(t)) return { kind: 'show' }
   // Obvious other-intent commands are never hints — let them run normally.
   if (/\b(play|pause|next song|volume|weather|time|timer|remind|call|text|message|open (the )?\w+ app)\b/i.test(t)) return { kind: null }
   try {
