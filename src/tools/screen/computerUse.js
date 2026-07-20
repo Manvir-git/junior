@@ -502,7 +502,11 @@ export async function runComputerTask(goal, { onLog = () => {}, maxSteps = MAX_S
     try { const { speak } = await import('../tts.js'); await speak(`I'm stuck. ${why || situation}. Want to hint me, take control, or leave it for later?`, { force: true }) } catch {}
     try { const { deliver } = await import('../../utils/deliver.js'); await deliver(`I'm stuck — ${situation}. Tell me what to try, tap Take control to do it yourself, or Later to park it.`, { topic: 'task', title: 'Junior needs a hand', transactional: true }) } catch {}
     lt.askApproval(cardId, `Stuck: ${situation}`, { options: [{ label: 'Take control', verdict: 'takeover' }, { label: 'Later', verdict: 'later' }], kind: 'help', hintable: true })
+    // Open the FOCUSED hint window — a spoken/typed reply about THIS problem resolves the card; the
+    // voice router routes only relevant utterances here (unrelated speech is ignored). "Show me" shares.
+    try { const { openHelpWindow } = await import('../../agent/helpRouter.js'); openHelpWindow({ cardId, goal, situation }) } catch {}
     const res = await lt.waitForResponse(cardId, 10 * 60000)
+    try { const { closeHelpWindow } = await import('../../agent/helpRouter.js'); closeHelpWindow(cardId) } catch {}
     if (res?.verdict === 'hint' && res.value) {
       history.push(`(HELP FROM MANVIR: ${res.value})`); lt.reArm(cardId)
       log(`hint from Manvir: ${String(res.value).slice(0, 60)}`); return { act: 'continue', reset: false }

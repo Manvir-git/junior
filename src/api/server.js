@@ -600,6 +600,13 @@ app.post('/command', auth, async (req, res) => {
       }
     }
 
+    // If Junior is stuck and waiting for a hint, a reply about THAT problem is fed to the task (not run
+    // as a fresh command); unrelated messages fall through to the normal agent.
+    try {
+      const { tryConsumeHelpUtterance } = await import('../agent/helpRouter.js')
+      if (await tryConsumeHelpUtterance(message_)) return res.json({ reply: 'On it — trying that.', blocks: [] })
+    } catch {}
+
     // Rich envelope: gates push typed blocks (cards / question / confirm) into this as they work,
     // and the app renders them natively — buttons instead of typed "yes", cards instead of text walls.
     const rich = { blocks: [] }
@@ -1493,6 +1500,12 @@ app.post('/voice', auth, upload.single('audio'), async (req, res) => {
     const sourceDevice = req.body?.sourceDevice || 'iphone_x'
     console.log(`[voice] sourceDevice: ${sourceDevice}`)
     const vrich = { blocks: [] }   // voice path gets the SAME rich envelope as typed chat
+    // Stuck-task hint interception: a spoken reply about the open problem feeds the task, not a fresh
+    // command; unrelated speech falls through. (Focused mic — Manvir's design.)
+    try {
+      const { tryConsumeHelpUtterance } = await import('../agent/helpRouter.js')
+      if (await tryConsumeHelpUtterance(gatedTranscript)) { const ack = 'On it — trying that.'; sse({ type: 'sentence', text: ack }); sse({ type: 'done', reply: ack }); return res.end() }
+    } catch {}
     const reply = await agentLoop(gatedTranscript, 'app', {
       send:         (m) => { responses.push(String(m)); return Promise.resolve() },
       signal:       AbortSignal.timeout(60000),

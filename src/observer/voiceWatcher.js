@@ -108,6 +108,10 @@ setInterval(async () => {
     const userId = Object.keys(chatIds).find(k => /^\d+$/.test(k)) || Object.keys(chatIds)[0]
     if (!userId) { console.log('[voice-watcher] no userId — skipping'); return }
 
+    // If Junior is stuck and waiting for a hint, a relevant reply is consumed HERE (fed to the task),
+    // not run as a fresh command — and unrelated speech falls through to the normal agent below.
+    try { const { tryConsumeHelpUtterance } = await import('../agent/helpRouter.js'); if (await tryConsumeHelpUtterance(cmd.transcript)) { console.log('[voice-watcher] ↪ hint for the stuck task'); return } } catch {}
+
     const response = await agentLoop(cmd.transcript, userId, { isVoice: true, sourceDevice: 'mac' })
     console.log(`[voice-watcher] response: "${String(response).slice(0, 80)}"`)
 
