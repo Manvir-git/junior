@@ -44,7 +44,7 @@ function spawnMirror() {
   S.child = child
   S.parse = Buffer.alloc(0)
   child.stdout.on('data', (chunk) => {
-    if (!S) return
+    if (!S || S.child !== child) return   // a respawned (quality-change) child must not feed the old buffer
     S.parse = Buffer.concat([S.parse, chunk])
     // length-prefixed frames: [4-byte BE length][JPEG]
     while (S.parse.length >= 4) {

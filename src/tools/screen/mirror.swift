@@ -63,7 +63,7 @@ final class Mirror: NSObject, SCStreamOutput, SCStreamDelegate {
             cfg.captureResolution = .best                  // full-res render then GPU-downscale → crisp text
             cfg.pixelFormat = kCVPixelFormatType_32BGRA
             cfg.colorSpaceName = CGColorSpace.sRGB         // SDR sRGB (correct on HDR/EDR panels)
-            cfg.showsCursor = true                         // the real cursor is in the frame — no extra work on the phone
+            cfg.showsCursor = false                        // target-lock: the phone draws the reticle; don't bake a 2nd stale OS cursor into frames
             cfg.queueDepth = 4
             cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
 
@@ -71,7 +71,7 @@ final class Mirror: NSObject, SCStreamOutput, SCStreamDelegate {
             try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
             try await s.startCapture()
             self.stream = s
-            // First line on stdout is a JSON header (so Node learns the geometry); then binary frames.
+            // Geometry is logged to stderr; stdout carries ONLY length-prefixed binary JPEG frames (no header).
             logErr("mirror: streaming \(w)x\(h) @ \(fps)fps q=\(quality) display=\(display.displayID) pts=\(display.width)x\(display.height)")
         } catch {
             logErr("mirror: setup failed: \(error)"); exit(4)
@@ -112,6 +112,12 @@ final class Mirror: NSObject, SCStreamOutput, SCStreamDelegate {
 }
 
 signal(SIGPIPE, SIG_IGN)   // a closed Node pipe must not SIGKILL us mid-write
+// Parent-death watchdog: if Node/pm2 dies while the screen is STATIC (no frame write to notice the
+// broken pipe), we'd otherwise hold the ScreenCaptureKit session forever. Exit within ~2s of reparenting.
+let ppid0 = getppid()
+DispatchQueue.global(qos: .background).async {
+    while true { if getppid() != ppid0 { exit(0) }; Thread.sleep(forTimeInterval: 2) }
+}
 let mirror = Mirror()
 mirror.start()
 dispatchMain()
