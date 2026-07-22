@@ -362,10 +362,28 @@ export function renderForPrompt(wc) {
   // nudge/answer "what do I owe people" without a memory lookup. Never let a tracker failure
   // break the render.
   try {
-    const commits = getOpenCommitments(14).slice(0, 3)
+    let commits = getOpenCommitments(14).slice(0, 3)
+    // FALLBACK: the commitment tracker's store is often empty (commitments.jsonl unwritten), yet
+    // personEnricher records real "still open with them" items as per-person openLoops. Surface those
+    // so "what do I owe people" is never empty when there IS genuinely something pending — Manvir's
+    // stated #1 ("remembering commitments").
+    if (!commits.length) {
+      try {
+        const people = JSON.parse(fs.readFileSync(join(JUNIOR_DIR, 'memory', 'people.json'), 'utf8'))
+        const loops = []
+        for (const [k, e] of Object.entries(people)) {
+          const lp = e?.openLoops?.[0]
+          if (lp && !/no (immediate )?(open )?loops?|none identified/i.test(lp)) {
+            loops.push({ what: lp, person: e.name || e.displayName || k })
+            if (loops.length >= 3) break
+          }
+        }
+        commits = loops
+      } catch {}
+    }
     if (commits.length) {
-      parts.push('Manvir\'s open commitments to people (he made these; gently track them):')
-      for (const c of commits) parts.push(`  • ${c.what || '(unknown)'}${c.person ? ` (to ${c.person})` : ''}${c.dueDate ? ` — due ${c.dueDate}` : ''}`)
+      parts.push('Pending with people (things still open / he owes — gently track):')
+      for (const c of commits) parts.push(`  • ${c.what || '(unknown)'}${c.person ? ` (with ${c.person})` : ''}${c.dueDate ? ` — due ${c.dueDate}` : ''}`)
     }
   } catch {}
   return parts.length ? `[Working memory — your live state across this conversation]\n${parts.join('\n')}` : ''

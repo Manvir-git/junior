@@ -173,7 +173,7 @@ function diagnoseWellbeing(ws, hs, insights) {
 function buildContext() {
   const ws = readJson(join(JUNIOR_DIR, 'world_state.json'), {}) || {}
   const mem = readJson(join(JUNIOR_DIR, 'junior_memory.json'), {}) || {}
-  const active = getActiveContacts(24)
+  const active = getActiveContacts(48)   // was 24h — the comment says "last 2 days"; 24h silently dropped day-old pings from important people
   const now = new Date()
   const timeStr = now.toLocaleString('en-IN', { weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: true })
 
@@ -282,6 +282,22 @@ function buildContext() {
   // Owed replies: people who pinged in the last 2 days and it's been ≥1h with no reply from Manvir.
   // Shorter timescale than open loops (hours, not days) — the "Harmander texted 1.5h ago" case. Listed
   // as facts so Junior can CHOOSE to nudge and offer a ready draft; not auto-sent, not forced.
+  // Relationship weight: who actually matters. A pinned/family/mentor contact outranks an acquaintance,
+  // so a mentor's direct question beats a reel-forwarder for "who should I reply to".
+  const peopleRich = readJson(join(JUNIOR_DIR, 'memory', 'people.json'), {}) || {}
+  const relWeight = name => {
+    const nm = String(name).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+    for (const e of Object.values(peopleRich)) {
+      if (!e || typeof e !== 'object') continue
+      const en = String(e.name || e.displayName || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+      if (en && (en === nm || en.startsWith(nm + ' ') || nm.startsWith(en + ' '))) {
+        if (e.pinned === true || e.pinned === 'true') return 3
+        if (/family|mentor|father|mother|brother|bhai|sister|boss|dad|mom|bhabi/i.test(String(e.relation || ''))) return 3
+        return 2
+      }
+    }
+    return 1
+  }
   const owedSigs = {}
   const owedReplies = active
     .filter(a => a.pingedYou && a.minsAgo >= 60)
@@ -293,10 +309,20 @@ function buildContext() {
       owedSigs[key] = sig
       return !owedUnchanged(key, sig)
     })
+    .map(a => {
+      // Reply-worthiness score: relationship weight + content (a direct question/request outweighs a
+      // forwarded reel/link) + a small recency bump. So Junior nudges about what MATTERS, not just newest.
+      const prev = String(a.preview || '')
+      let score = relWeight(a.name)
+      if (/\?\s*$|\b(can you|could you|when|kal|karega|karoge|bhej|send|help|need|please|pls|reply|batao|dasso)\b/i.test(prev)) score += 2
+      if (/reel|instagram\.com|https?:\/\/|\[media\]|forwarded|sticker|photo|video|😂|🤣/i.test(prev)) score -= 2
+      if (a.minsAgo < 180) score += 1
+      return { name: a.name, hoursAgo: Math.round(a.minsAgo / 60 * 10) / 10, preview: prev, score }
+    })
+    .sort((x, y) => y.score - x.score)
     .slice(0, 3)
-    .map(a => ({ name: a.name, hoursAgo: Math.round(a.minsAgo / 60 * 10) / 10, preview: a.preview || '' }))
   const owedStr = owedReplies.length
-    ? owedReplies.map(o => `- ${o.name} messaged ${o.hoursAgo}h ago, no reply yet${o.preview ? `: "${o.preview}"` : ''}`).join('\n')
+    ? owedReplies.map(o => `- ${o.name} messaged ${o.hoursAgo}h ago, no reply yet${o.score >= 4 ? ' (worth a reply — matters to you / asked something)' : ''}${o.preview ? `: "${o.preview}"` : ''}`).join('\n')
     : ''
 
   // Stable change-gate key: the MEANINGFUL state only — excludes the ticking clock + idle-minutes,

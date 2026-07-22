@@ -203,7 +203,26 @@ function getRelationshipContext() {
       return hit ? relByName[hit] : null
     }
 
-    const lines = observed.map(c => {
+    // Rich per-person knowledge (the deep model personEnricher builds nightly): deep_summary + open
+    // loops + interests. This is what lets Junior say "Karam's still waiting to hear how your OA went"
+    // in NORMAL talk — previously it only reached the prompt as frequency+relation, and the deep facts
+    // were used solely when a person was named in a task goal. Loaded once, matched to contacts by name.
+    let rich = {}
+    try { rich = JSON.parse(readFileSync(path.join(JUNIOR_DIR, 'memory', 'people.json'), 'utf8')) } catch {}
+    const richByName = {}
+    for (const [k, e] of Object.entries(rich)) {
+      if (!e || typeof e !== 'object') continue
+      const nm = String(e.name || e.displayName || k).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+      if (nm && !richByName[nm]) richByName[nm] = e
+    }
+    const lookupRich = name => {
+      const nm = String(name).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+      if (richByName[nm]) return richByName[nm]
+      const hit = Object.keys(richByName).find(k => k === nm || k.startsWith(nm + ' ') || nm.startsWith(k + ' '))
+      return hit ? richByName[hit] : null
+    }
+
+    const lines = observed.map((c, i) => {
       const daysAgo = Math.floor((Date.now() - new Date(c.lastAt).getTime()) / 86400000)
       // Frequency in words + talk time, not raw counts — counts only when explicitly asked
       // (they live in the live-stats block for that).
@@ -218,6 +237,14 @@ function getRelationshipContext() {
       const style = r?.inferred?.communicationStyle ?? r?.observed?.communicationStyle ?? null
       if (relation) parts.push(relation)
       if (style) parts.push(style)
+      // Deep model for the top few contacts (and anyone pinned): the actual substance of the bond.
+      const rm = lookupRich(c.name)
+      if (rm && (i < 3 || rm.pinned === true || rm.pinned === 'true')) {
+        const ds = String(rm.deep_summary || '').split(/(?<=[.!?])\s/)[0].slice(0, 160)
+        if (ds) parts.push(`about them: ${ds}`)
+        if (rm.openLoops?.[0]) parts.push(`STILL OPEN with them: ${String(rm.openLoops[0]).slice(0, 120)}`)
+        if (Array.isArray(rm.interests) && rm.interests.length) parts.push(`cares about: ${rm.interests.slice(0, 2).map(x => String(x).slice(0, 55)).join('; ')}`)
+      }
       return parts.join(', ')
     })
 
