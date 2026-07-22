@@ -30,6 +30,17 @@ schedule('*/30 * * * *', async () => {
     buildDayLedger()
   } catch (e) { console.warn('[scheduler] day ledger error:', e.message) }
 })
+
+// Keep the home-screen greeting READY (Manvir: "junior has all the data, keep the lines ready and
+// write it"). Recomposes only when the context signature changed, so it's cheap and stable — the
+// phone types the ready line instantly and only re-types when something real changed. Every 6 min so
+// morning↔afternoon↔evening turns and fresh sync (sleep, weather, going out) land promptly.
+schedule('*/6 * * * *', async () => {
+  try {
+    const { refreshHeroGreeting } = await import('./api/heroGreeting.js')
+    await refreshHeroGreeting()
+  } catch (e) { console.warn('[scheduler] hero greeting error:', e.message) }
+})
 schedule('10 3 * * *', async () => {
   try {
     const { buildDayLedger } = await import('./observer/dayLedger.js')
@@ -37,6 +48,18 @@ schedule('10 3 * * *', async () => {
     buildDayLedger(y)
     console.log('[scheduler] yesterday ledger finalised')
   } catch (e) { console.warn('[scheduler] ledger finalise error:', e.message) }
+})
+
+// ── NIGHTLY KNOWLEDGE SYNTHESIS (3:30am) — distill what Manvir READ today into the durable per-topic
+// knowledge index (topic_knowledge.json), BEFORE the size-triggered screen_memory rotation can drop old
+// raw captures. This is what lets Junior know what he's already studied so it stops re-researching his
+// own tabs and re-explaining things he read (Manvir: "he never knows what I've already studied").
+schedule('30 3 * * *', async () => {
+  try {
+    const { runKnowledgeSynthesis } = await import('./observer/knowledgeSynthesizer.js')
+    const r = await runKnowledgeSynthesis()
+    console.log(`[scheduler] knowledge synthesis: ${JSON.stringify(r)}`)
+  } catch (e) { console.warn('[scheduler] knowledge synthesis error:', e.message) }
 })
 
 // ── NIGHTLY RELIABILITY CHECK (3:47am) — run the 16-gate harness against the live system and

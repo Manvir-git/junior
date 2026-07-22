@@ -17,7 +17,9 @@ import { OLLAMA_URL } from '../constants.js'
 
 const STORE = path.join(homedir(), '.junior', 'memory', 'semantic.jsonl')
 
-async function embed(text) {
+// Exported so the knowledge model (knowledgeIndex/knowledgeSynthesizer) reuses the SAME local
+// nomic-embed-text embeddings + cosine — one embedding space across all of Junior's semantic layers.
+export async function embed(text) {
   const r = await fetch(OLLAMA_URL + '/api/embeddings', {
     method: 'POST',
     body: JSON.stringify({ model: 'nomic-embed-text', prompt: String(text).slice(0, 2000) }),
@@ -28,7 +30,8 @@ async function embed(text) {
   return j.embedding
 }
 
-const cos = (a, b) => {
+export const cos = (a, b) => {
+  if (!a || !b || a.length !== b.length) return 0
   let dot = 0, na = 0, nb = 0
   for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i] }
   return dot / (Math.sqrt(na) * Math.sqrt(nb) || 1)
