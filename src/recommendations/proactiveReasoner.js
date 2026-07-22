@@ -199,6 +199,17 @@ function buildContext() {
       lines.push(`Watching ${wsFile.platform} for ${Math.round((Date.now() - new Date(wsFile.since).getTime()) / 60000)} min — immersed, stay quiet unless urgent`)
     }
   } catch {}
+  // DEEP WORK = actively at the keyboard in a long, low-switch focused coding/writing session
+  // (activitySynthesizer publishes focusQuality + sessionMinutes into activity.now). Protect the flow
+  // like we protect sleep/immersion — non-urgent proactive waits, urgent still interrupts, and a
+  // screen/error help offer about the very work he's in still gets through (handled at the gate).
+  let deepWork = false
+  const an = ws.activity?.now
+  if (activelyUsing && an && an.focusQuality === 'high' && (an.sessionMinutes || 0) >= 25 &&
+      (!an.classification || ['coding', 'terminal', 'debug', 'writing', 'design', 'work'].includes(an.classification))) {
+    deepWork = true
+    lines.push(`Deep work: ${an.sessionMinutes}min focused in ${an.appName || an.classification || 'his work'} (high focus, few switches) — PROTECT his flow, stay silent unless genuinely urgent`)
+  }
   if (idleMin != null) {
     lines.push(activelyUsing
       ? `At the keyboard: yes (active in the last ${idleSec < 60 ? '<1' : idleMin} min)`
@@ -341,7 +352,7 @@ function buildContext() {
     peekCandidates().map(c => c.subject || String(c.text).slice(0, 24)).join(','),
   ].join('|')
 
-  return { snapshot: lines.join('\n'), about: me.join('\n'), world: worldStr, worldKeys: world.map(w => w.key), worldItems: world, habits: habitStr, wellbeing: wellbeingStr, openLoops: openLoopStr, openLoopContacts, owedReplies, owedStr, owedSigs, wbSig, loopSigs, gateKey, asleep, canSpeak: ws.roomState?.canSpeak !== false }
+  return { snapshot: lines.join('\n'), about: me.join('\n'), world: worldStr, worldKeys: world.map(w => w.key), worldItems: world, habits: habitStr, wellbeing: wellbeingStr, openLoops: openLoopStr, openLoopContacts, owedReplies, owedStr, owedSigs, wbSig, loopSigs, gateKey, asleep, deepWork, canSpeak: ws.roomState?.canSpeak !== false }
 }
 
 // The core: let Junior decide freely whether to say something, and what.
@@ -364,6 +375,14 @@ export async function runProactiveReasoner({ force = false } = {}) {
   // AUTO-QUIET: if he's asleep, stay silent unless it's genuinely urgent. Sensor-based (night + away
   // from keyboard), so a late-night working session isn't silenced — only actual rest is protected.
   if (!bypass && ctx.asleep) return { spoke: false, reason: 'quiet — he is asleep' }
+
+  // FOCUS PROTECTION: mid deep-work flow → hold non-urgent proactive. Exception: a screen/error help
+  // offer about the very work he's in IS the work — let that through so Junior can still say "want the
+  // fix for that error?" without breaking a flow to chat about news.
+  if (!bypass && ctx.deepWork) {
+    const workHelp = peekCandidates().some(c => c.source === 'screenCopilot' && /error|stuck|debug|fix/i.test(c.subject || c.text || ''))
+    if (!workHelp) return { spoke: false, reason: 'quiet — protecting deep-work focus' }
+  }
 
   // Change-gate: with the more frequent (10-min) loop, only spend a gemma call when the present
   // moment ACTUALLY changed since the last reflection. Nothing new → nothing to think about → skip.
@@ -426,6 +445,23 @@ Rules:
 - If you'd act (research something, draft a reply, find something), offer it naturally ("want me to…?").
 - OWED REPLIES: if someone below messaged him and he hasn't replied, and it's genuinely worth a nudge now (matters to him, been a while, not something he's clearly ignoring on purpose), bring it up naturally AND offer to send a reply — set "offerDraftTo" to that person's exact name. I'll draft it in his voice and stage it so he can just say "send it". Only ONE, only if it's actually worth it — don't nudge on every ping.
 - If what you say draws on a world item below, list its key(s) in "usedWorld" so it isn't repeated later.`
+
+  // Knowledge-aware world: annotate each ranked world item with what Manvir has already studied, so a
+  // topic he's DEEP in surfaces only the NEW edge, never a basics re-explain. This shapes the INPUT (so
+  // a delta gets written) and complements the comprehension gate (which HOLDS a redundant final line).
+  try {
+    const { knowsTopic } = await import('../memory/knowledgeIndex.js')
+    const items = ctx.worldItems || []
+    if (items.length) {
+      const annotated = await Promise.all(items.map(async w => {
+        const k = await knowsTopic(w.summary || w.text || '')
+        if (k.studied && (k.depth === 'deep' || k.depth === 'studied'))
+          return `- [${w.cat}] ${w.summary}  «Manvir has ${k.depth === 'deep' ? 'DEEPLY studied' : 'studied'} "${k.topic}" — do NOT explain the basics; mention ONLY if this is a genuinely NEW development, as a one-line delta»`
+        return `- [${w.cat}${w.corroborated ? ', corroborated' : ''}] ${w.summary}${w.caution ? ' (caveat: ' + w.caution + ')' : ''}`
+      }))
+      if (annotated.length) ctx.world = annotated.join('\n')
+    }
+  } catch {}
 
   const user = `CURRENT MOMENT:
 ${ctx.snapshot}
