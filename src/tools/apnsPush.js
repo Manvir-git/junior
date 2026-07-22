@@ -59,7 +59,7 @@ function apnsJwt(cfg) {
   return _jwt.token
 }
 // POST one notification to one device on one env. Resolves { ok, status, reason } — never throws.
-function apnsSendOne(cfg, token, production, payloadStr) {
+function apnsSendOne(cfg, token, production, payloadStr, pushType = 'alert', priority = '10') {
   return new Promise((resolve) => {
     let done = false
     let client
@@ -70,7 +70,7 @@ function apnsSendOne(cfg, token, production, payloadStr) {
     const req = client.request({
       ':method': 'POST', ':path': `/3/device/${token}`,
       authorization: `bearer ${apnsJwt(cfg)}`,
-      'apns-topic': cfg.bundleId, 'apns-push-type': 'alert', 'apns-priority': '10',
+      'apns-topic': cfg.bundleId, 'apns-push-type': pushType, 'apns-priority': priority,
     })
     let status = 0, body = ''
     req.setTimeout(8000, () => finish({ ok: false, reason: 'timeout' }))
@@ -84,7 +84,7 @@ function apnsSendOne(cfg, token, production, payloadStr) {
 
 // Forward one signed push through the Cloudflare relay (see /apns in cloudflare/relay/relay.js). The .p8 key
 // never leaves the Mac — we sign the JWT here and the Worker just relays the HTTP request to APNs.
-async function sendViaRelay(cfg, token, production, payloadStr) {
+async function sendViaRelay(cfg, token, production, payloadStr, pushType = 'alert', priority = '10') {
   const base = process.env.RELAY_URL
   if (!base) return { ok: false, reason: 'no RELAY_URL' }
   const httpsBase = base.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:').replace(/\/+$/, '')
@@ -92,7 +92,8 @@ async function sendViaRelay(cfg, token, production, payloadStr) {
     const res = await fetch(`${httpsBase}/apns`, {
       method: 'POST',
       headers: { 'x-relay-secret': process.env.RELAY_SECRET || '', 'content-type': 'application/json' },
-      body: JSON.stringify({ token, production, topic: cfg.bundleId, jwt: apnsJwt(cfg), payload: payloadStr }),
+      // pushType/priority so the relay can forward a silent 'background' push (proactive) vs an 'alert'.
+      body: JSON.stringify({ token, production, topic: cfg.bundleId, jwt: apnsJwt(cfg), payload: payloadStr, pushType, priority }),
     })
     const j = await res.json().catch(() => ({}))
     return { ok: j.status === 200, status: j.status, reason: j.reason || ('status ' + res.status) }
@@ -136,13 +137,22 @@ export async function sendApnsPush({ title, body, data = {}, badge, sound = 'def
   try {
     // Build the aps payload. category → phone-side notification actions (Approve/Deny). wake → a background
     // content-available push so the phone can SPEAK the text without a 24/7 session; `speak` carries the words.
-    const aps = { alert: { title: title || 'Junior', body: body || '' }, sound }
+    // wake (proactive) → a SILENT background push: content-available only, NO alert/sound, so the LIVE
+    // ACTIVITY is the surface, not a banner per line (Manvir: "that single UI should change in real time,
+    // not notifications"). iOS wakes the app to speak + update the activity; the foreground path is handled
+    // by SSE. Trade-off (Manvir accepted): a background push isn't delivered to a fully-TERMINATED app, so
+    // a proactive line is missed only when the app is completely closed — there's no banner fallback there.
+    const aps = wake
+      ? { 'content-available': 1 }
+      : { alert: { title: title || 'Junior', body: body || '' }, sound }
     if (badge != null) aps.badge = badge
     if (category) { aps.category = category; aps['mutable-content'] = 1 }
-    if (wake) aps['content-available'] = 1
     const payloadObj = { aps, ...(data || {}) }
     if (wake) payloadObj.speak = String(body || '')
     const payloadStr = JSON.stringify(payloadObj)
+    // A content-available (no-alert) push MUST go as push-type 'background' at priority 5, or APNs rejects it.
+    const pushType = wake ? 'background' : 'alert'
+    const priority = wake ? '5' : '10'
 
     // The phone's env LABEL is unreliable (a sideloaded build can report "production" but hold a sandbox
     // token). Try the labelled env first; a token that comes back BadDeviceToken retries on the OPPOSITE
@@ -154,7 +164,7 @@ export async function sendApnsPush({ title, body, data = {}, badge, sound = 'def
     for (const prod of [firstEnv, !firstEnv]) {
       for (const t of tokens.map(x => x.token)) {
         if (delivered.has(t)) continue
-        const r = await apnsSendOne(cfg, t, prod, payloadStr)
+        const r = await apnsSendOne(cfg, t, prod, payloadStr, pushType, priority)
         if (r.ok) delivered.add(t)
         else if (r.reason) { lastErr = r.reason; if (/BadDeviceToken|Unregistered|DeviceTokenNotForTopic/i.test(r.reason)) deadReasons[t] = r.reason }
       }
@@ -167,7 +177,7 @@ export async function sendApnsPush({ title, body, data = {}, badge, sound = 'def
       for (const prod of [firstEnv, !firstEnv]) {
         for (const t of tokens.map(x => x.token)) {
           if (delivered.has(t)) continue
-          const r = await sendViaRelay(cfg, t, prod, payloadStr)
+          const r = await sendViaRelay(cfg, t, prod, payloadStr, pushType, priority)
           if (r.ok) delivered.add(t)
           else if (r.reason) { lastErr = 'relay: ' + r.reason; if (/BadDeviceToken|Unregistered|DeviceTokenNotForTopic/i.test(r.reason)) deadReasons[t] = r.reason }
         }
