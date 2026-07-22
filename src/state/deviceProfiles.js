@@ -14,7 +14,7 @@
 // "is the user home", which controls a device shows) derives from this — nothing is hardcoded.
 import fs from 'fs'
 import { JUNIOR_DIR, FILES } from '../constants.js'
-import { deviceLocationContext } from './currentState.js'
+import { deviceLocationContext, latestUserLocationContext } from './currentState.js'
 
 const FILE = `${JUNIOR_DIR}/device_profiles.json`
 
@@ -73,8 +73,13 @@ export function setPrimaryDeviceId(id) { const p = read(); p.primary = id; write
 // and any "is the user home?" logic should call. Returns 'home' | 'away' | 'unknown'.
 export function userLocationContext() {
   const primary = getPrimaryDeviceId()
-  if (!primary) return 'unknown'
-  return deviceLocationContext(primary)
+  if (primary) {
+    const ctx = deviceLocationContext(primary)
+    if (ctx !== 'unknown') return ctx
+  }
+  // The device map usually carries no location for the real phone (it lives in mobile_events), so the
+  // above is 'unknown' in practice — resolve from the latest genuine location ping instead of giving up.
+  return latestUserLocationContext()
 }
 
 // A device's OWN home/away — a stationary device is definitionally home; a portable one uses its coords.

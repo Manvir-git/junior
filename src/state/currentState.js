@@ -367,6 +367,32 @@ export function syncLocationFromDevices() {
   })
 }
 
+// The USER's home/away from the latest REAL location ping. The device MAP frequently lacks location
+// (it lives in mobile_events.jsonl), so deviceLocationContext returns 'unknown' for the real phone and
+// greeting/away logic never knew he was home. This reads the freshest GENUINE ping — dropping the
+// simulator's San-Francisco ghost pings (>3000km from home) — and resolves home/away against
+// home_coords (≤0.3km = home). Returns 'home' | 'away' | 'unknown'.
+export function latestUserLocationContext({ maxAgeMs = 6 * 60 * 60 * 1000 } = {}) {
+  let home
+  try { home = JSON.parse(fs.readFileSync(HOME_COORDS_FILE, 'utf8')) } catch { return 'unknown' }
+  if (home?.lat == null || home?.lon == null) return 'unknown'
+  try {
+    const lines = fs.readFileSync(`${JUNIOR_DIR}/mobile_events.jsonl`, 'utf8').trim().split('\n')
+    const now = Date.now()
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let o; try { o = JSON.parse(lines[i]) } catch { continue }
+      const loc = o.location
+      if (!loc || loc.lat == null || loc.lon == null) continue
+      const ts = new Date(o.ts || o.sampledAt).getTime()
+      if (!ts) continue
+      if (now - ts > maxAgeMs) return 'unknown'                              // freshest ping is stale
+      if (haversineKm(loc.lat, loc.lon, home.lat, home.lon) > 3000) continue // simulator/foreign ghost — skip
+      return locationContextFromCoords(loc.lat, loc.lon)
+    }
+  } catch {}
+  return 'unknown'
+}
+
 export function updateEmails(emailSummary) {
   if (!emailSummary) return
   updateState('emails', { ...emailSummary, updatedAt: new Date().toISOString() })
