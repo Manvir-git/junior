@@ -16,7 +16,10 @@ const TRIGGER_FILE = path.join(JUNIOR_DIR, 'chat_trigger.json')
 const STATE_FILE   = path.join(JUNIOR_DIR, 'chat_observer_state.json')
 const IMESSAGE_DB  = path.join(os.homedir(), 'Library/Messages/chat.db')
 const WHATSAPP_DB  = path.join(os.homedir(), 'Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite')
-const MEMORY_DIR   = path.resolve(process.cwd(), 'src/memory')
+// Write to the LIVE memory store, not the repo copy. This was path.resolve(process.cwd(),'src/memory'),
+// so chatObserver's inferred relation/topics landed in src/memory/people.json — which the runtime brain
+// NEVER reads (it reads ~/.junior/memory) — and showed up as spurious git churn. Now it reaches the brain.
+const MEMORY_DIR   = path.join(os.homedir(), '.junior', 'memory')
 
 const SKIP_NAMES = new Set(['you', 'me', 'manvir', 'manvir singh', 'yourself'])
 

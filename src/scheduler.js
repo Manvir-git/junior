@@ -755,6 +755,12 @@ schedule('40 21 * * *', async () => {   // 21:10 UTC ≈ 02:40 IST
     const { enrichAllPeople } = await import('./observer/personEnricher.js')
     const r = await enrichAllPeople({ limit: 80 })
     console.log(`[scheduler] enriched ${r.enriched} people profiles`)
+    // Reconcile split-brain keys right after enrichment folds the summary-derived key (karam_chd) into
+    // the curated one (karam), so Junior's knowledge of a person is never cut in half. Conservative
+    // (prefix + exact-phone only) so it never conflates two different people.
+    const { reconcilePeople } = await import('./memory/personResolver.js')
+    const rec = reconcilePeople()
+    if (rec.merged) console.log(`[scheduler] reconciled ${rec.merged} split-brain person keys`)
   } catch (e) {
     console.warn('[scheduler] personEnricher error:', e.message)
   }
