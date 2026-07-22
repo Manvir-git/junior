@@ -24,21 +24,34 @@ function saneEnd(start, end, minutes) {
   return end
 }
 
+// Clock-time is a stronger night/nap signal than duration alone: a real overnight sleep ENDS in the
+// morning (IST ~3am–12pm). A session ending at 4 PM is a nap no matter how long it ran.
+function istHour(iso) {
+  try { return parseInt(new Date(iso).toLocaleString('en-US', { timeZone: 'Asia/Kolkata', hour: 'numeric', hour12: false }), 10) } catch { return null }
+}
+function isNightSession(s) {
+  const h = istHour(s?.end)
+  return h != null && h >= 3 && h < 12
+}
+
 export function resolveSleep(sleepish) {
   if (!sleepish) return null
-  const sessions = sleepish.sessions || sleepish.sleepSessions || null
-  let start, end, minutes
-  let source = sleepish.source || sleepish.sleepSource || 'watch'
-  if (Array.isArray(sessions) && sessions.length) {
-    // main sleep = the LONGEST session; a nap is by definition shorter than the night
-    const main = sessions.slice().sort((a, b) => (b.minutes || 0) - (a.minutes || 0))[0]
-    start = main.start; end = main.end; minutes = main.minutes; source = main.source || source
-  } else {
-    start = sleepish.startTime || sleepish.sleepStart || null
-    end = sleepish.endTime || sleepish.sleepEnd || null
-    minutes = sleepish.asleepMinutes ?? sleepish.sleepMinutes ?? sleepish.minutes ?? null
+  let sessions = sleepish.sessions || sleepish.sleepSessions || null
+  if (!Array.isArray(sessions) || !sessions.length) {
+    const s0 = sleepish.startTime || sleepish.sleepStart || null
+    const e0 = sleepish.endTime || sleepish.sleepEnd || null
+    const m0 = sleepish.asleepMinutes ?? sleepish.sleepMinutes ?? sleepish.minutes ?? null
+    sessions = (s0 || e0) ? [{ start: s0, end: e0, minutes: m0, source: sleepish.sleepSource }] : []
   }
-  if (!start && minutes == null) return null
-  end = saneEnd(start, end, minutes)
-  return { start: start || null, end: end || null, minutes: minutes != null ? Math.round(minutes) : null, source }
+  if (!sessions.length) return null
+  // Prefer NIGHT sessions (end in the morning); pick the longest. Only if none end in the morning is it
+  // a nap-only day — pick the longest session but flag isNap so consumers can say "napped" not "slept".
+  const nights = sessions.filter(isNightSession)
+  const pool = nights.length ? nights : sessions
+  const main = pool.slice().sort((a, b) => (b.minutes || 0) - (a.minutes || 0))[0]
+  const isNap = nights.length === 0
+  const source = main.source || sleepish.source || sleepish.sleepSource || 'watch'
+  const minutes = main.minutes ?? sleepish.asleepMinutes ?? sleepish.sleepMinutes ?? null
+  if (!main.start && minutes == null) return null
+  return { start: main.start || null, end: saneEnd(main.start, main.end, minutes), minutes: minutes != null ? Math.round(minutes) : null, source, isNap }
 }

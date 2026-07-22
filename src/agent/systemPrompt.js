@@ -294,8 +294,9 @@ function freshSleepLine() {
       // Resolve the MAIN sleep (longest session) so a daytime nap can't masquerade as the night (the
       // "slept ~4:05 PM" bug). Falls back to raw fields when there are no sessions.
       const sl = resolveSleep(d)
-      const end = sl?.end
-      if (!end || seen.has(end)) continue   // same night often lands in 2 day-keys
+      if (!sl || sl.isNap) continue          // nap-only day → don't let it pollute the wake-time median
+      const end = sl.end
+      if (!end || seen.has(end)) continue    // same night often lands in 2 day-keys
       seen.add(end)
       if (new Date(d.updatedAt ?? end).getTime() < cutoff) continue
       wakes.push(new Date(end))
