@@ -386,7 +386,16 @@ app.post('/car/:action', auth, async (req, res) => {
     if (action === 'enter' || action === 'on') {
       const s = enterCarMode(req.body || {})
       console.log('[car] entered car mode (NFC/shortcut)')
-      return res.json({ ok: true, carMode: s, reply: 'Car mode on — hands-free. Say the word for music or directions.' })
+      // AUTO-MUSIC: start his personalized mix on the phone (which plays through the car once BT/CarPlay
+      // connects). Skip with {music:false}. Non-fatal — car mode still engages if music can't start.
+      let music = null
+      if (req.body?.music !== false) {
+        try {
+          const { playPersonalizedQueue } = await import('../features/media/musicTools.js')
+          music = await playPersonalizedQueue({ preferPhone: true })
+        } catch (e) { console.warn('[car] auto-music failed:', e.message) }
+      }
+      return res.json({ ok: true, carMode: s, music, reply: `Car mode on — hands-free.${music ? ' Starting your music.' : ''} Say the word for directions.` })
     }
     if (action === 'exit' || action === 'off') {
       const s = exitCarMode()
