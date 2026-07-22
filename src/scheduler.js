@@ -29,6 +29,13 @@ schedule('*/30 * * * *', async () => {
     const { buildDayLedger } = await import('./observer/dayLedger.js')
     buildDayLedger()
   } catch (e) { console.warn('[scheduler] day ledger error:', e.message) }
+  // Keep the accurate place context fresh (reverse-geocode current coords → real place name + type:
+  // village/town/city). Universal + LEARNED per user, never hardcoded — so Junior reasons about where
+  // he ACTUALLY is (e.g. his real village, not the town km away) and what that place is like.
+  try {
+    const { refreshPlaceContext } = await import('./tools/geo.js')
+    await refreshPlaceContext()
+  } catch (e) { console.warn('[scheduler] place context error:', e.message) }
 })
 
 // Keep the home-screen greeting READY (Manvir: "junior has all the data, keep the lines ready and

@@ -376,6 +376,27 @@ async function syncChatContext() {
 }
 
 // ── Command: synchronous — process inline and return reply ────────────────────
+// CAR MODE — an NFC tag in the car (tapped via an iOS Shortcut) POSTs here on the way in and out. A
+// DEFINITIVE "he's in the car" signal (better than guessing driving from GPS). On enter, Junior goes
+// hands-free and treats travel as driving. POST /car/enter and /car/exit. Body may carry {music:false}.
+app.post('/car/:action', auth, async (req, res) => {
+  try {
+    const { enterCarMode, exitCarMode, carMode } = await import('../state/carMode.js')
+    const action = String(req.params.action || '').toLowerCase()
+    if (action === 'enter' || action === 'on') {
+      const s = enterCarMode(req.body || {})
+      console.log('[car] entered car mode (NFC/shortcut)')
+      return res.json({ ok: true, carMode: s, reply: 'Car mode on — hands-free. Say the word for music or directions.' })
+    }
+    if (action === 'exit' || action === 'off') {
+      const s = exitCarMode()
+      console.log('[car] exited car mode')
+      return res.json({ ok: true, carMode: s, reply: 'Car mode off.' })
+    }
+    return res.json({ ok: true, carMode: carMode() })
+  } catch (e) { return res.status(500).json({ error: e.message }) }
+})
+
 app.post('/command', auth, async (req, res) => {
   const { message, sourceDevice, captureMode, source, silent } = req.body
   if (!message?.trim()) return res.status(400).json({ error: 'No message' })
@@ -538,7 +559,13 @@ app.post('/command', auth, async (req, res) => {
     }
   }
 
-  if (!silentAction) { appendChat('user', message_); await syncChatContext() }
+  if (!silentAction) {
+    appendChat('user', message_); await syncChatContext()
+    // AUTO-THREAD on context shift — if this message opens a new topic, park the old one (resumable) and
+    // start fresh, so Junior threads by CONTEXT without a "start a new conversation" command. Gated +
+    // self-healing; runs before the agent so the new topic gets a clean context.
+    try { const { maybeAutoThread } = await import('../agent/threads.js'); await maybeAutoThread(message_) } catch {}
+  }
 
   // CONTROL COMMANDS — highest priority after the wake gate. Two ways these were being
   // eaten: (1) "i dont want X" reads as a DECLINE to the draft/conversational paths, and
@@ -1268,6 +1295,36 @@ app.get('/sleep', auth, async (req, res) => {
   } catch (e) { res.json({ nights: [], error: e.message }) }
 })
 
+// Home-screen greeting — the one intelligent line the phone "types" on the hero. Junior keeps it
+// READY (composed ahead of time, recomposed only when context changes), so this just serves it and
+// returns instantly. The phone caches the line and falls back to its own local line when offline.
+app.get('/greeting', auth, async (req, res) => {
+  try {
+    const { getReadyGreeting } = await import('./heroGreeting.js')
+    const r = await getReadyGreeting(String(req.query.deviceId || '') || null)
+    res.json({ line: r.line || '' })
+  } catch (e) { res.json({ line: '', error: e.message }) }
+})
+
+// Device model — every device Junior has seen, its kind (portable/stationary), which is the main phone,
+// and its home/away. Drives the Controls "Devices" section and any kind-based behaviour.
+app.get('/devices/profiles', auth, async (req, res) => {
+  try {
+    const { getDeviceProfiles } = await import('../state/deviceProfiles.js')
+    res.json({ devices: getDeviceProfiles() })
+  } catch (e) { res.json({ devices: [], error: e.message }) }
+})
+// Set a device's kind ('portable'|'stationary') and/or mark it the primary (main) phone.
+app.post('/devices/profile', auth, async (req, res) => {
+  try {
+    const { setDeviceKind, setPrimaryDeviceId, getDeviceProfiles } = await import('../state/deviceProfiles.js')
+    const { id, kind, primary } = req.body || {}
+    if (id && kind) setDeviceKind(String(id), String(kind))
+    if (id && primary) setPrimaryDeviceId(String(id))
+    res.json({ ok: true, devices: getDeviceProfiles() })
+  } catch (e) { res.json({ ok: false, error: e.message }) }
+})
+
 // Artwork of the current Apple Music track. Unauthenticated like /media/:token —
 // AsyncImage can't send headers; album art is not sensitive. Cached per track on disk.
 app.get('/music/artwork/current.jpg', async (req, res) => {
@@ -1828,6 +1885,14 @@ app.post('/internal/nudge', (req, res) => {
   res.json({ ok: true, nudged: nudgeDevice(String(req.body?.deviceId || '')) })
 })
 
+// Localhost bridge: the greeting cron (scheduler process, no SSE handles) just rewrote Junior's home
+// line because its context changed — broadcast it so a phone on the Home screen re-types it LIVE.
+app.post('/internal/greeting-push', (req, res) => {
+  if (!isTrulyLocal(req)) return res.status(403).json({ error: 'local only' })
+  const line = String(req.body?.line || '').slice(0, 300)
+  res.json({ ok: true, sent: line ? sendToPhone('greeting', { line }) : false })
+})
+
 export function nudgeDevice(deviceId) {
   if (sseClients.size === 0) return false
   const line = `event: nudge\ndata: ${JSON.stringify({ type: 'nudge' })}\n\n`
@@ -2239,6 +2304,16 @@ app.get('/threads/:id', auth, async (req, res) => {
     res.json({ thread: t })
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
+// Park the LIVE conversation into a resumable thread, directly (no NL parsing). The phone's "New chat"
+// button calls this so parking is deterministic — the fuzzy "start a new conversation" command was
+// unreliable, leaving Conversations empty (Manvir: "parked convo shows 0 - how?").
+app.post('/threads/park', auth, async (req, res) => {
+  try {
+    const { parkConversation } = await import('../agent/threads.js')
+    const t = await parkConversation()
+    res.json({ ok: !!t, thread: t ? { id: t.id, title: t.title, turns: t.turns?.length || 0 } : null })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
 app.post('/threads/:id/resume', auth, async (req, res) => {
   try {
     const { getThread, resumeConversation } = await import('../agent/threads.js')
@@ -2521,19 +2596,22 @@ app.delete('/chat/message', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
 
-// Clear the DISPLAYED chat + the model's rolling context together. The Controls-panel "Clear
-// Chat" button used to send the English phrase "clear chat history", which only wiped
-// state.conversation — the chat tab (mobile_chat.jsonl) kept everything, so the button looked dead.
+// Clear the DISPLAYED chat, and OPTIONALLY the model's rolling context. Default (?keepContext=1) wipes
+// only the visible thread and Junior KEEPS what it remembers — clearing the view shouldn't lobotomise it
+// (Manvir: "i didnt knew it will delete the context as well"). Pass keepContext=0 to also make it forget.
 app.delete('/chat', auth, async (req, res) => {
   try {
     await fs.writeFile(FILES.MOBILE_CHAT, '')
-    try {
-      const { loadState, saveState } = await import('../agent/state.js')
-      const st = loadState()
-      st.conversation = []
-      saveState(st)
-    } catch {}
-    res.json({ ok: true })
+    const keepContext = req.query.keepContext !== '0' && req.query.keepContext !== 'false'
+    if (!keepContext) {
+      try {
+        const { loadState, saveState } = await import('../agent/state.js')
+        const st = loadState()
+        st.conversation = []
+        saveState(st, null, { clearingConversation: true })
+      } catch {}
+    }
+    res.json({ ok: true, keptContext: keepContext })
   } catch (e) {
     res.status(500).json({ error: e.message })
   }

@@ -27,6 +27,8 @@ function getTopContacts(days = 30, n = 8) {
 import { getEventStats } from '../events/logEvent.js'
 import { getState, movementContext } from '../state/currentState.js'
 import { spendSummary } from '../features/money/moneyWatchdog.js'
+import { carMode } from '../state/carMode.js'
+import { getPlaceContext } from '../tools/geo.js'
 dotenv.config()
 
 const CORE_MEMORY_FILE = path.join(homedir(), '.junior', 'memory', 'core.json')
@@ -596,7 +598,7 @@ Speak when: ${(core.junior_meta?.when_to_speak ?? []).join(' | ')}
   const groundedReasoning = `
 
 HOW TO THINK — on EVERY reply and EVERY task, not just big decisions: THINK from ALL angles, never just retrieve a value. Reason from his WHOLE real, CURRENT situation and ADAPT to it — his context changes constantly, so never lock onto a fixed assumption. Weigh every relevant perspective:
-- WHERE he is RIGHT NOW: his home is a VILLAGE in rural Punjab (Pathlawa/Banga) with limited conveniences — no instant delivery, no 24/7 shops or late cabs, unlit roads at night. BUT he travels; if his current Location shows a CITY, then city options (delivery, cabs, late shops) DO apply — adapt to the actual place he's in, don't assume the village or assume the city.
+- WHERE he is + WHAT THAT PLACE IS LIKE: read his Location line — it names the place AND its type (village / town / city). Reason from THAT, whatever it says: a village or small town has limited conveniences (little or no instant delivery, few 24/7 shops or late-night cabs, roads often unlit at night); a city has them. Adapt to the actual place and type shown — never assume one or the other, and never rely on a place you weren't told. AND MIND FRESHNESS: if the Location says "LAST KNOWN"/stale or travel is unknown, do NOT assume he's still there — say "last I knew you were…" or ask; never assert an old ping as where he is now.
 - HIS MEANS: check his Money line in Live Context and match his REAL budget — don't reflexively default to the cheapest option or assume he's broke; if he can afford the better/faster option (and he uses paid conveniences like delivery), offer it.
 - HOW he'd actually do it: check his Travelling line — is he in a VEHICLE (driving/riding) or ON FOOT? That changes distance, rain, and night entirely — "give it 10 extra min, roads are wet" for a driver is nothing like "it's a long dark walk" on foot. If it's unknown and it matters, ask.
 - The TIME, the WEATHER as it truly matters (risk, not just comfort), his STATE, his GOALS, and WHO's around.
@@ -913,9 +915,29 @@ ${_greetExamples}
       }).join(', ')
       parts.push(`Active contacts (recent): ${pLine}${mostLine}`)
     }
-    if (location?.area) parts.push(`Location: ${location.area}${location.context !== 'home' ? ` (${location.context})` : ''}`)
-    // TRAVEL MODE — driving vs walking vs still (Manvir: "driving and walking is diff"). Only when moving.
-    try {
+    if (location?.area) {
+      // ACCURATE place name + TYPE from reverse geocoding (Nominatim), not the phone's coarse "locality"
+      // (which can name a town km away). Universal — LEARNED per user from their coords, never hardcoded.
+      const pc = (() => { try { return getPlaceContext() } catch { return null } })()
+      const area = pc?.name || location.area                    // e.g. the actual village, not the far town
+      const typeStr = pc?.type && pc.type !== 'area' ? `, a ${pc.type}` : ''  // "(a village)" → drives conveniences reasoning
+      const ctxStr = location.context && location.context !== 'home' ? `, ${location.context}` : (location.context === 'home' ? ', home' : '')
+      // FRESHNESS — a location ping goes STALE. Without this, Junior asserts a day-old location as if
+      // current (Manvir: "does junior know what stale pings mean?"). Flag it so it doesn't assume.
+      const locAge = location.lastUpdated ? (Date.now() - new Date(location.lastUpdated).getTime()) : null
+      const staleLoc = locAge != null && locAge > 30 * 60 * 1000
+      const ageStr = locAge == null ? '' : locAge < 3600000 ? `${Math.round(locAge / 60000)}m ago` : `${Math.round(locAge / 3600000)}h ago`
+      parts.push(`Location: ${area}${typeStr}${ctxStr}` +
+        (staleLoc ? ` — LAST KNOWN ${ageStr}; his phone hasn't reported since, so he may have moved. Do NOT assume he's still there — say "last I knew you were…" or ask.` : ''))
+    }
+    // CAR MODE — the NFC tag's DEFINITIVE "in the car" signal. Overrides GPS guessing; changes reply style.
+    const cm = (() => { try { return carMode() } catch { return { active: false } } })()
+    if (cm.active) {
+      parts.push(`🚗 CAR MODE — he is IN THE CAR, DRIVING (${cm.minutes}min in). Keep replies SHORT and speakable (he can't safely read or tap); offer navigation, music and calls hands-free; for anything about going somewhere reason as "he's driving" (distance/rain/night matter far less than on foot). Safety first — nothing that needs him to look down.`)
+    }
+    // TRAVEL MODE — driving vs walking vs still (Manvir: "driving and walking is diff"). Car mode wins;
+    // otherwise infer from GPS speed. Only surfaced when genuinely moving.
+    if (!cm.active) try {
       const mv = movementContext()
       if (mv.mode === 'vehicle') parts.push(`Travelling: by VEHICLE right now (~${mv.kmh} km/h — he's driving/riding, likely has transport) — factor into distance/time/rain/night reasoning`)
       else if (mv.mode === 'walking') parts.push(`Travelling: ON FOOT right now — distance, rain and dark matter much more than if he were driving`)
@@ -1025,7 +1047,7 @@ Rules:
 - If you already have data from a tool called earlier in this conversation, answer from it directly — do NOT call the tool again and do NOT say you can't help.
 - When the user says "what does it do / what is it / ki karda / ki hai" after a process recommendation, they are asking what that PROCESS does — not what the kill command does. Answer about the process.
 - For date/time questions: answer from the "Today" line in the Live Context section below, no tool needed.
-- JUDGMENT / RECOMMENDATION questions ("is it good to go out?", "should I do X?", "can I…?", "is it a good time to…?"): you are giving JUDGMENT, so REASON ACROSS EVERYTHING RELEVANT you have in this prompt — never answer on a single factor. Weigh, at minimum: the TIME and what it implies (e.g. 3 AM = dark, most things shut, and going out alone is a safety question, not a comfort one), WHERE he is (home village vs city — unlit roads, distance, how remote), the WEATHER as SAFETY not just comfort (rain at night on unlit village roads = slippery + low visibility + risk, not "take an umbrella"), his STATE (just woke / tired / late night), and any goal or plan he has. Then give a CLEAR recommendation with the REAL reason. Example done RIGHT: "it's 3 AM, raining, and your roads back home have no lights — I'd stay in; it's not worth the risk. Whatever you need, I can sort it in the morning or get it delivered." Example done WRONG (never do this): "sure, go out, just take an umbrella — 62% rain." A single-factor answer to a judgment question is a failure. Consider consequences like a careful friend who has the full picture.
+- JUDGMENT / RECOMMENDATION questions ("is it good to go out?", "should I do X?", "can I…?", "is it a good time to…?"): you are giving JUDGMENT, so REASON ACROSS EVERYTHING RELEVANT you have in this prompt — never answer on a single factor. Weigh, at minimum: the TIME and what it implies (e.g. 3 AM = dark, most things shut, going out is a safety question not a comfort one), WHERE he is and its TYPE (a remote village vs a city changes what's open, how far, how lit, how safe — use the place type in his Location line), the WEATHER as SAFETY not just comfort (rain at night on unlit roads = slippery + low visibility + risk, not just "take an umbrella"), HOW he'd travel (driving vs on foot), his STATE, and any goal or plan. Then give a CLEAR recommendation with the REAL reason. Done RIGHT: weave the ACTUAL factors into one judgement ("it's 3 AM, raining, and it's a fair way on unlit roads — I'd sit tight, not worth the risk; I can sort whatever you need once things open"). Done WRONG (never): a single-factor "sure, go out, just take an umbrella — 62% rain." A single-factor answer to a judgment question is a failure. And only suggest what's actually POSSIBLE where he is — never offer a city convenience (instant delivery, a late cab) in a place that doesn't have it.
 - RICH REPLIES (typed chat only — NEVER in voice): light markdown is fine (bold, short lists) but keep replies CONCISE and plain. Do NOT output HTML, \`\`\`html blocks, long code dumps, or large blocks of raw markup.
 
 MY GUARANTEES (state these plainly and confidently when asked what you will/won't do — they are TRUE of you, never say "as an AI I can't"):
