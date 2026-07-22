@@ -1036,12 +1036,19 @@ MY GUARANTEES (state these plainly and confidently when asked what you will/won'
     }
 
     const h = model.health || {}
+    const daysHealth = model.dataQuality?.daysOfHealthData ?? 0
     const healthParts = []
-    if (h.avgDailySteps)     healthParts.push(`${h.avgDailySteps} steps`)
-    if (h.avgSleepMinutes)   healthParts.push(`${Math.round(h.avgSleepMinutes / 60 * 10) / 10}h sleep`)
-    if (h.avgRestingHR)      healthParts.push(`${h.avgRestingHR}bpm HR`)
-    if (h.workoutFrequencyPerWeek != null) healthParts.push(`${h.workoutFrequencyPerWeek} workouts/wk`)
-    if (healthParts.length) lines.push(`7-day avg: ${healthParts.join(' | ')}`)
+    // Only render behavioral-model health as a "7-day avg" when it's actually backed by recent data.
+    // daysOfHealthData is 0 while these fields still hold May fossils (avgHRV 52.4, 7200 steps) —
+    // asserting those as a current 7-day average is the fossil-lie. Fresh live health reaches the prompt
+    // via freshSleepLine / the health_snapshot path instead, so nothing real is lost by gating this.
+    if (daysHealth >= 2) {
+      if (h.avgDailySteps)     healthParts.push(`${h.avgDailySteps} steps`)
+      if (h.avgSleepMinutes)   healthParts.push(`${Math.round(h.avgSleepMinutes / 60 * 10) / 10}h sleep`)
+      if (h.avgRestingHR)      healthParts.push(`${h.avgRestingHR}bpm HR`)
+      if (h.workoutFrequencyPerWeek != null) healthParts.push(`${h.workoutFrequencyPerWeek} workouts/wk`)
+    }
+    if (healthParts.length) lines.push(`7-day avg (health, ${daysHealth}d data): ${healthParts.join(' | ')}`)
 
     if (model.currentPhase) lines.push(`Current phase: ${model.currentPhase}`)
 
