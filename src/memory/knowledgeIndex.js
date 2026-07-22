@@ -42,18 +42,23 @@ export function saveKnowledge(idx) {
 }
 
 // ── Depth tier ───────────────────────────────────────────────────────────────
-// opened  = a title flew by once or twice, no real reading
-// skimmed = seen several times (revisited) but still shallow
-// studied = read real prose / discussed it / returned to it many times
-// deep    = authored about it, or read a LOT of real body text  → he is effectively expert-adjacent
+// opened  = a title flew by / he scrolled past — NOT knowledge
+// skimmed = spent a little time or returned a few times, still shallow
+// studied = spent real time, read prose, or discussed it — he knows this
+// deep    = authored it, or spent a LOT of time / read a lot of body → expert-adjacent
+//
+// TIME SPENT is the strongest signal (Manvir: "if i just scrolled i don't know it — see where i'm
+// spending time, that means i'm reading it"). totalMinutes (real dwell from activity sessions) leads;
+// exposure count / body / chat reinforce. A page merely captured but never dwelt on stays 'opened'.
 export function deriveTier(e) {
   const body = e.sourceTypes?.body || 0
   const chat = e.sourceTypes?.chat || 0
   const authored = e.sourceTypes?.authored || 0
   const total = e.exposureCount || 0
-  if (authored >= 1 || body >= 5) return 'deep'
-  if (body >= 1 || chat >= 2 || total >= 6) return 'studied'
-  if (total >= 3) return 'skimmed'
+  const mins = e.totalMinutes || 0
+  if (authored >= 1 || mins >= 60 || body >= 6) return 'deep'
+  if (mins >= 15 || body >= 1 || chat >= 2 || total >= 6) return 'studied'
+  if (mins >= 4 || total >= 3) return 'skimmed'
   return 'opened'
 }
 const TIER_RANK = { opened: 0, skimmed: 1, studied: 2, deep: 3 }
@@ -69,9 +74,10 @@ export function upsertExposure(idx, exposure) {
   let e = idx[key]
   if (!e) {
     e = { key, topic: exposure.topic, firstSeen: ts, lastSeen: ts, exposureCount: 0,
-          sourceTypes: {}, depthTier: 'opened', vec: null, evidence: [] }
+          totalMinutes: 0, sourceTypes: {}, depthTier: 'opened', vec: null, evidence: [] }
     idx[key] = e
   }
+  if (e.totalMinutes == null) e.totalMinutes = 0   // migrate older entries
   e.exposureCount++
   e.lastSeen = ts > e.lastSeen ? ts : e.lastSeen
   if (ts < e.firstSeen) e.firstSeen = ts
@@ -86,6 +92,16 @@ export function upsertExposure(idx, exposure) {
   }
   e.depthTier = deriveTier(e)
   return e
+}
+
+// Add real dwell time (minutes) to a topic — the strongest "did he actually absorb it" signal.
+// Recomputes the depth tier so time spent can promote opened→skimmed→studied→deep.
+export function accrueDwell(idx, topic, minutes) {
+  const key = topicKey(topic)
+  const e = idx[key]
+  if (!e || !(minutes > 0)) return
+  e.totalMinutes = (e.totalMinutes || 0) + Math.round(minutes)
+  e.depthTier = deriveTier(e)
 }
 
 // Prune to MAX_TOPICS by stalest lastSeen (called after a synthesis pass).
@@ -135,6 +151,7 @@ export async function knowsTopic(query, { semBar = 0.60, lexBar = 0.6 } = {}) {
     sim: Math.round(Math.max(bestSem, bestLex) * 100) / 100,
     topic: best.topic,
     exposures: best.exposureCount,
+    minutes: best.totalMinutes || 0,
     lastSeen: best.lastSeen,
     firstSeen: best.firstSeen,
     evidence: best.evidence?.slice(0, 3) || [],

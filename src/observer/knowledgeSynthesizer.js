@@ -14,9 +14,10 @@ import fs from 'fs'
 import path from 'path'
 import { homedir } from 'os'
 import { embed } from '../memory/semanticMemory.js'
-import { loadKnowledge, saveKnowledge, upsertExposure, pruneKnowledge, topicKey } from '../memory/knowledgeIndex.js'
+import { loadKnowledge, saveKnowledge, upsertExposure, accrueDwell, pruneKnowledge, topicKey } from '../memory/knowledgeIndex.js'
 
 const SCREEN_FILE = path.join(homedir(), '.junior', 'screen_memory.jsonl')
+const ACTIVITY_FILE = path.join(homedir(), '.junior', 'mac_activity.json')
 const META_FILE   = path.join(homedir(), '.junior', 'memory', 'topic_knowledge.meta.json')
 const MAX_EMBEDS_PER_RUN = 300     // bound the nightly embedding cost
 const FIRST_RUN_DAYS     = 14      // on a cold start, look back this far (not the whole 30d store)
@@ -92,6 +93,26 @@ export async function runKnowledgeSynthesis({ sinceTs = null } = {}) {
   for (const [, g] of groups) {
     for (const ex of g.exposures) upsertExposure(idx, { topic: g.label, source: ex.source, ts: ex.ts, snippet: ex.snippet })
   }
+
+  // DWELL — the strongest depth signal (Manvir: "see where i'm spending time, that means i'm reading
+  // it"). mac_activity.json holds real per-window sessions {start, title, duration_sec}. Attribute each
+  // session's time to its topic so a page he actually SAT on for 20 min becomes 'studied', while a title
+  // he scrolled past (seconds) stays 'opened' even if it was captured. Only sessions since the cutoff, so
+  // the incremental pass never double-counts.
+  try {
+    const sessions = JSON.parse(fs.readFileSync(ACTIVITY_FILE, 'utf8'))
+    const dwell = new Map()   // topicKey → minutes
+    for (const s of sessions) {
+      const ts = new Date(s.start).getTime()
+      if (!ts || ts <= cutoffTs) continue
+      const label = cleanTitle(s.title)
+      if (label.length < 4 || NOISE_TITLE.test(label) || NOT_A_TOPIC.test(s.title || '')) continue
+      const key = topicKey(label)
+      if (!key || !idx[key]) continue      // only credit time to topics we actually indexed
+      dwell.set(key, (dwell.get(key) || 0) + (Number(s.duration_sec) || 0) / 60)
+    }
+    for (const [key, mins] of dwell) accrueDwell(idx, idx[key].topic, mins)
+  } catch {}
 
   // Backfill centroids for the most-exposed topics that still lack one (covers new topics AND older
   // topics a capped earlier run skipped). Runs every pass, budget-bounded, prioritized by exposure so
