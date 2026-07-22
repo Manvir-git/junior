@@ -47,14 +47,35 @@ When unsure, answer SPEAK.
 Reply with STRICT JSON only, nothing else: {"verdict":"SPEAK"|"HOLD","why":"<max 6 words>"}`
 
 // Returns { suppress: boolean, reason: string }. suppress=true ONLY on a confident HOLD verdict.
-export async function comprehensionCheck(text, { topic = 'general' } = {}) {
+// provenance: where this idea came from. 'own-activity' / 'screen' / 'his-tab' = something HE is doing
+// right now → never news to him → hard HOLD before any gemma call is even spent.
+export async function comprehensionCheck(text, { topic = 'general', provenance = null } = {}) {
   const clean = String(text || '').trim()
   if (!clean) return { suppress: false, reason: 'empty' }
 
+  // Provenance short-circuit: an idea sourced from Manvir's OWN screen/tab/activity is him doing the
+  // thing — speaking it back is the exact "Junior echoed my own work at me" failure. Hold immediately.
+  if (provenance && /own[-_ ]?activity|self[-_ ]?origin|his[-_ ]?(tab|screen)|screen[-_ ]?title/i.test(String(provenance))) {
+    return { suppress: true, reason: `his own activity (${provenance})` }
+  }
+
   const convo = recentContext()
+
+  // Knowledge-aware: does the DURABLE model (what he's studied over time, not just this chat) say he
+  // already knows what this message is about? Strong HOLD evidence for an explainer — though genuinely
+  // NEW developments on a known topic may still be worth it, so gemma makes the final call.
+  let knowLine = ''
+  try {
+    const { knowsTopic } = await import('../memory/knowledgeIndex.js')
+    const k = await knowsTopic(clean)
+    if (k.studied) {
+      knowLine = `\nKNOWLEDGE MODEL: Manvir has already ${k.depth === 'deep' ? 'DEEPLY studied' : 'studied'} this topic ("${k.topic}", ${k.exposures} exposures${k.minutes ? `, ${k.minutes}min` : ''}). If the message merely explains what he already knows, HOLD; SPEAK only if it is genuinely NEW/advanced beyond that.\n`
+    }
+  } catch {}
+
   const user = `RECENT CONVERSATION (most recent last):
 ${convo || '(none)'}
-
+${knowLine}
 JUNIOR WANTS TO SAY (topic=${topic}):
 "${clean}"
 

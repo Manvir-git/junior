@@ -50,7 +50,7 @@ async function notifyApp(text, topic, title) {
   } catch {}  // dashboard may not be running — silent
 }
 
-export async function deliver(text, { topic = 'general', title = 'Junior', transactional = false, blocks = null, card = null, category = null } = {}) {
+export async function deliver(text, { topic = 'general', title = 'Junior', transactional = false, blocks = null, card = null, category = null, provenance = null } = {}) {
   const clean = text.replace(/[*_`#~]/g, '').trim()
   if (!clean) return 'empty'
 
@@ -153,7 +153,7 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
   if (!isTxn && !isValidatedLane) {
     try {
       const { comprehensionCheck } = await import('../recommendations/comprehensionGate.js')
-      const c = await comprehensionCheck(clean, { topic })
+      const c = await comprehensionCheck(clean, { topic, provenance })
       if (c.suppress) { console.log(`[deliver] comprehension HOLD (${c.reason}): "${clean.slice(0, 55)}…"`); logOutcome('held', topic, clean, `comprehension: ${c.reason}`); return 'held-comprehension' }
     } catch {}
   }
