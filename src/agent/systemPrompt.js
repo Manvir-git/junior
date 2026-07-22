@@ -7,6 +7,7 @@ import { FILES, JUNIOR_DIR, MEMORY_FILES, PRODUCT } from '../constants.js'
 import { getControl } from '../config/controls.js'
 import { getProfile, ownerName } from '../profile.js'
 import { fmtDuration } from '../utils/duration.js'
+import { resolveSleep } from '../utils/sleepResolver.js'
 import { getActivePersona, renderPersonaBlock, personaVoiceLine } from '../config/personas.js'
 import { getTopContacts as _getTopContactsUncached } from '../observer/contactRecency.js'
 import { kinshipGlossaryLine } from '../family/kinship.js'
@@ -262,11 +263,15 @@ function freshSleepLine() {
     const seen = new Set()
     const wakes = [], sleeps = []
     for (const d of Object.values(hist)) {
-      if (!d?.sleepEnd || seen.has(d.sleepEnd)) continue   // same night often lands in 2 day-keys
-      seen.add(d.sleepEnd)
-      if (new Date(d.updatedAt ?? d.sleepEnd).getTime() < cutoff) continue
-      wakes.push(new Date(d.sleepEnd))
-      if (d.sleepStart) sleeps.push(new Date(d.sleepStart))
+      // Resolve the MAIN sleep (longest session) so a daytime nap can't masquerade as the night (the
+      // "slept ~4:05 PM" bug). Falls back to raw fields when there are no sessions.
+      const sl = resolveSleep(d)
+      const end = sl?.end
+      if (!end || seen.has(end)) continue   // same night often lands in 2 day-keys
+      seen.add(end)
+      if (new Date(d.updatedAt ?? end).getTime() < cutoff) continue
+      wakes.push(new Date(end))
+      if (sl?.start) sleeps.push(new Date(sl.start))
     }
     if (!wakes.length) return ''
     const ist = dt => dt.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit', hour12: true })
