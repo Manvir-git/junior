@@ -652,8 +652,17 @@ Speak when: ${(core.junior_meta?.when_to_speak ?? []).join(' | ')}
     // Leisure: what he's into (shows/films/manga from the entertainment knowledge model) + the LIVE
     // show he's mid-watch, so Junior can say "want to pick Asur back up?" and never pull him out of it.
     try {
-      const ent = knowledgeSummary({ kind: 'entertainment', floor: 'skimmed', max: 6 })
-      if (ent.length) lines.push(`Into lately (shows/films/manga he follows): ${ent.map(e => e.topic).join(', ')}`)
+      const cleanShow = t => String(t)
+        .replace(/^watch\s+/i, '')
+        .replace(/\s+on (jiohotstar|netflix|hotstar|prime video|youtube|disney\+?).*$/i, '')
+        .replace(/\s*[-—|]\s*(google chrome|audio playing|googl).*$/i, '')
+        .replace(/\s+/g, ' ').trim()
+      const shows = [...new Set(
+        knowledgeSummary({ kind: 'entertainment', floor: 'skimmed', max: 10 })
+          .map(e => cleanShow(e.topic))
+          .filter(t => t.length > 3 && !/^(jiohotstar|watch tv shows|netflix|prime video|hotstar)$/i.test(t) && !/watch tv shows, movies/i.test(t))
+      )].slice(0, 5)
+      if (shows.length) lines.push(`Into lately (shows/films/manga he follows): ${shows.join(', ')}`)
     } catch {}
     try {
       const ws = JSON.parse(readFileSync(path.join(JUNIOR_DIR, 'watch_state.json'), 'utf8'))
