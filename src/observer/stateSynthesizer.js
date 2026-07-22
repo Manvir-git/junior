@@ -213,9 +213,18 @@ export async function synthesizeWorldState({ force = false } = {}) {
   const hrvFresh   = fieldFresh('hrv')
   healthSnap.watchActive = stepsKnown ? (hrFresh || hrvFresh ? true : false) : null
 
-  // Baselines always available (from health_summary.json — updated by HealthReader)
-  healthSnap.baseline  = { avgHRV: health.allTimeAvgHRV ?? null, avgRestingHR: health.allTimeAvgRestingHR ?? null }
-  healthSnap.last7     = health.last7 ?? null
+  // Baselines from health_summary.json — but ONLY when that summary is actually current. HealthReader
+  // froze it at 2026-05-11 and these were emitted UNCONDITIONALLY, so proactiveReasoner asserted a
+  // "Health (7d avg): HRV …" context line AND computed "HRV below baseline" wellbeing diagnoses off
+  // 70+-day-old numbers, comparing them against today's fresh live HRV (the HRV-lie Manvir caught).
+  // Gate on the same rule systemPrompt already uses (dateRange.to within 30d); when stale, emit null
+  // so every downstream `if (ws.health.last7)` / `hrvBase != null` guard shows nothing instead of a
+  // fossil. The FRESH live reading still flows via health_snapshot.json (hs.hrv), so Junior stays
+  // health-aware — it just stops asserting and comparing against stale summary numbers.
+  const summaryFresh = health.dateRange?.to && (Date.now() - new Date(health.dateRange.to).getTime()) < 30 * 86400000
+  healthSnap.baseline  = summaryFresh ? { avgHRV: health.allTimeAvgHRV ?? null, avgRestingHR: health.allTimeAvgRestingHR ?? null } : null
+  healthSnap.last7     = summaryFresh ? (health.last7 ?? null) : null
+  healthSnap.summaryStale = !summaryFresh
   healthSnap.writtenAt = liveHealth?.writtenAt ?? null
 
   const worldState = {

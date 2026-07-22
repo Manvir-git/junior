@@ -73,6 +73,10 @@ function trend(values) {
 }
 
 function trendLabel(slope, metric) {
+  // trend() returns null when there are <3 real samples. Callers used `trend ?? 0`, which turned
+  // "no data" into slope 0 → "stable" — so Junior asserted "HRV/steps stable" and "walk to hit 8k"
+  // off ZERO data. Surface the absence honestly instead of inventing a flat trend.
+  if (slope == null) return 'insufficient_data'
   const thresholds = {
     steps:   100,
     hrv:     2,
@@ -155,14 +159,19 @@ export async function runHabitAnalysis() {
 
   const habits = extractDailyHabits(days)
 
-  // Merge HRV from health_history into habits
+  // Merge HRV/steps/HR AND SLEEP from health_history into habits. Sleep was omitted here, so
+  // metrics.sleep.* stayed null even though health_history carries sleepMinutes (e.g. 502) — which
+  // made the "No sleep data — connect HealthKit" nag fire forever and the LLM insight catastrophize
+  // "flying blind" while the Watch was in fact recording a full night. daily-synth's own
+  // sleep.durationMinutes is unpopulated, so health_history is the real source.
   const healthByDate = Object.fromEntries(health.map(h => [h.date, h]))
   for (const h of habits) {
     const hh = healthByDate[h.date]
     if (hh) {
-      h.hrv   = hh.hrv   ?? null
-      h.steps = h.steps  ?? hh.steps ?? null
-      h.hr    = hh.avgHR ?? null
+      h.hrv          = hh.hrv   ?? null
+      h.steps        = h.steps  ?? hh.steps ?? null
+      h.hr           = hh.avgHR ?? null
+      h.sleepDurMins = h.sleepDurMins ?? hh.sleepMinutes ?? null
     }
   }
 
@@ -210,11 +219,11 @@ export async function runHabitAnalysis() {
 
   // ── Trend directions ───────────────────────────────────────────────────────
   const directions = {
-    focus: trendLabel(metrics.focus.trend ?? 0, 'focus'),
-    hrv:   trendLabel(metrics.hrv.trend   ?? 0, 'hrv'),
-    steps: trendLabel(metrics.steps.trend ?? 0, 'steps'),
-    sleep: trendLabel(metrics.sleep.trend ?? 0, 'sleep'),
-    hr:    trendLabel(-(metrics.hr.trend  ?? 0), 'hr'), // lower HR = improving
+    focus: trendLabel(metrics.focus.trend, 'focus'),
+    hrv:   trendLabel(metrics.hrv.trend,   'hrv'),
+    steps: trendLabel(metrics.steps.trend, 'steps'),
+    sleep: trendLabel(metrics.sleep.trend, 'sleep'),
+    hr:    trendLabel(metrics.hr.trend == null ? null : -metrics.hr.trend, 'hr'), // lower HR = improving
   }
 
   // ── VS baseline ───────────────────────────────────────────────────────────
@@ -235,8 +244,9 @@ export async function runHabitAnalysis() {
     whyChanging.push({ signal: 'hrv_declining_late_work', text: 'HRV falling — late-night coding (after midnight) is accumulating sleep debt' })
   }
 
-  // Steps declining → less movement
-  if (directions.steps === 'declining' && (metrics.steps.avg7 ?? 0) < 5000) {
+  // Steps declining → less movement. Require a REAL avg (was `?? 0`, which read no-data as 0 < 5000
+  // and fired "steps dropping below 5k" from zero data).
+  if (directions.steps === 'declining' && metrics.steps.avg7 != null && metrics.steps.avg7 < 5000) {
     whyChanging.push({ signal: 'low_steps', text: 'Step count dropping below 5k — likely more sedentary work sessions' })
   }
 
@@ -255,8 +265,9 @@ export async function runHabitAnalysis() {
     whyChanging.push({ signal: 'focus_improving', text: `Focus up ${vsPrev.focus}min vs previous week — momentum building` })
   }
 
-  // Sleep data missing → flag it
-  if (!metrics.sleep.avg7) {
+  // Sleep data GENUINELY missing → flag it (only when truly null; sleep is now merged from
+  // health_history above, so this no longer fires while a real night is on record).
+  if (metrics.sleep.avg7 == null) {
     whyChanging.push({ signal: 'sleep_no_data', text: 'No sleep data from iPhone — connect Health kit sync for better sleep tracking' })
   }
 
@@ -266,10 +277,10 @@ export async function runHabitAnalysis() {
   if (directions.hrv === 'declining') {
     recommendations.push({ priority: 'high', area: 'recovery', action: 'Stop work by midnight for 7 days, check HRV recovery' })
   }
-  if ((metrics.steps.avg7 ?? 0) < 5000) {
+  if (metrics.steps.avg7 != null && metrics.steps.avg7 < 5000) {
     recommendations.push({ priority: 'medium', area: 'movement', action: '10-min walk after lunch or dinner — targets 8k steps with minimal time cost' })
   }
-  if ((metrics.focus.avg7 ?? 0) < 180) {
+  if (metrics.focus.avg7 != null && metrics.focus.avg7 < 180) {
     recommendations.push({ priority: 'high', area: 'work', action: 'Block 9am–12pm as distraction-free zone — 3h deep work before decision fatigue sets in' })
   }
   if (directions.focus === 'improving') {
@@ -297,8 +308,12 @@ export async function runHabitAnalysis() {
         {
           role: 'system',
           content: `You are Junior analyzing Manvir's habits. He is 22, a developer building an AI OS, based in Punjab.
-Be blunt, specific, and actionable. Max 3 sentences. No fluff. Reference actual numbers.
-Focus on the most important insight about what is changing and why.`,
+Be specific and actionable. Max 3 sentences. No fluff. Reference actual numbers.
+Focus on the most important insight about what is changing and why.
+TONE: honest and measured — never catastrophize. Do NOT say "critical", "failure", "flying blind",
+"running on fumes", "recovery debt" or similar. "N/A" or "insufficient_data" means a sensor simply
+wasn't recording — treat it as a data gap to note in passing, NEVER as a health problem or crisis, and
+never build the insight around missing data. If the only real signal is one metric, talk about that one.`,
         },
         {
           role: 'user',
