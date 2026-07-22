@@ -78,7 +78,14 @@ return out`
       const st = JSON.parse(fss.readFileSync(path.join(HOME, '.junior', 'current_state.json'), 'utf8'))
       const l = st.location
       if (!l?.area && !l?.district) return ''
-      return `Location: ${l.area || l.district}.`
+      // Rich, same as the main prompt: accurate place NAME + TYPE (village/town/city) from geocoding, and
+      // FRESHNESS — so a command like "should I go out" reasons about the real place, not a coarse label.
+      let area = l.area || l.district, type = ''
+      try { const { getPlaceContext } = await import('../tools/geo.js'); const pc = getPlaceContext(); if (pc?.name) area = pc.name; if (pc?.type && pc.type !== 'area') type = `, a ${pc.type}` } catch {}
+      const age = l.lastUpdated ? Date.now() - new Date(l.lastUpdated).getTime() : null
+      const stale = age != null && age > 30 * 60 * 1000
+        ? ` (last known ${age < 3600000 ? Math.round(age / 60000) + 'm' : Math.round(age / 3600000) + 'h'} ago — he may have moved, don't assume)` : ''
+      return `Location: ${area}${type}${stale}.`
     } catch { return '' }
   },
   async music() {
@@ -167,7 +174,10 @@ return out`
 }
 
 // ── Profiles — each command TYPE: what matches it, which slices it needs, its prompt ──
-// Keep `slices` MINIMAL — only what the answer genuinely uses. That is the whole point.
+// Give each command type ALL the context genuinely relevant to answering it well (Manvir: "on a specific
+// command, provide all relevant context to the LLM — simple"). Time is included wherever timing matters;
+// location wherever place/surroundings matter (a food idea in a village ≠ in a city). Better a slightly
+// fuller prompt that reasons right than a minimal one that answers shallow.
 const PROFILES = [
   {
     name: 'going_out',
@@ -177,14 +187,14 @@ const PROFILES = [
     // else "should I walk at 3am in the rain" wrongly returns "drizzle, bring an umbrella".
     match: (m) => /\b(am i (good|ready|ok|okay) to (go|head|step)|going out|head(ing)? out|leav(e|ing) (the )?(house|home)|before i (leave|go|head out)|step(ping)? out|going somewhere|ready to (leave|go out)|about to (leave|go out)|heading somewhere|do i need (an )?(umbrella|jacket|sweater)|should i (carry|take|bring) (an )?umbrella|what should i wear|will it rain)\b/i.test(m)
       && !/\b(should i (go|head|step|walk|run|leave)|is it (a )?(good|safe|bad|wise|nice|ok|okay)( time| idea)?|good time to (go|leave|head|walk)|worth (going|it)|do you think i should|is it worth)\b/i.test(m),
-    slices: ['weather', 'schedule', 'time'],
+    slices: ['weather', 'schedule', 'time', 'location'],
     prompt: `The user is asking whether they're good to go out. Using ONLY the context below, answer with a clear VERDICT first (e.g. "You're good to go" or "Hold on"), then the one or two things that actually matter when leaving the house: rain → umbrella, heat → water, cold → jacket, an upcoming calendar event. Weather is for their CURRENT location. Do NOT mention the Mac's battery — it stays home. 1-3 sentences, decisive, no filler, no web links.`,
   },
   {
     name: 'exercise_advice',
     match: (m) => /\b(should i (work ?out|exercise|run|go for a run|train|hit the gym|lift)|good (day|time) (to|for) (a )?(run|workout|exercise|gym)|feel like exercising|up for a workout|can i (run|work ?out|train) today|am i (recovered|rested) (enough )?(to|for)|ok to (train|run|work ?out))\b/i.test(m),
-    slices: ['health', 'sleep', 'weather', 'time'],
-    prompt: `The user is asking whether to exercise. Using ONLY the context below, give a short recommendation grounded in their recovery (HRV, resting HR, last night's sleep) and the weather. 2-3 sentences. Be honest — if recovery looks poor or it's very hot, say so.`,
+    slices: ['health', 'sleep', 'weather', 'time', 'location', 'activity'],
+    prompt: `The user is asking whether to exercise. Using ONLY the context below, give a short recommendation grounded in their recovery (HRV, resting HR, last night's sleep), the time, the weather AND where they are (a run outdoors depends on the place — village roads/lighting/heat). 2-3 sentences. Be honest — if recovery looks poor, it's very hot, or it's dark/unsafe out, say so.`,
   },
   {
     name: 'day_ahead',
@@ -207,8 +217,8 @@ const PROFILES = [
   {
     name: 'food',
     match: (m) => /\b(what should i eat|should i eat|what('?s| is) (for|a good) (meal|lunch|dinner|breakfast|snack)|food (suggestion|idea|recommendation)|am i hungry|meal (idea|suggestion)|what to (eat|cook|order))\b/i.test(m),
-    slices: ['time', 'health', 'activity'],
-    prompt: `The user is asking about food. Using ONLY the context below (time of day, activity/calories burned), give a brief, practical suggestion. 2-3 sentences. If you don't have their food preferences, keep it general but sensible for the time and their activity.`,
+    slices: ['time', 'health', 'activity', 'location'],
+    prompt: `The user is asking about food. Using ONLY the context below (time of day, activity, AND where they are), give a brief, practical suggestion GROUNDED in what's actually available where they are — a village at 2am has no delivery or open shops (suggest something from home), a city does. 2-3 sentences, realistic to their place and the hour.`,
   },
   {
     name: 'recommend_all',
