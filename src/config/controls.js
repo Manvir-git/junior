@@ -45,6 +45,13 @@ export const REGISTRY = [
     aliases: ['get ready reminders', 'getting ready reminders', 'leave time reminders'] },
   { key: 'proactive.momentumAlert', desc: 'Alert when a momentum fund beats the Nifty by the set threshold', default: true,
     aliases: ['momentum alerts', 'stock momentum alerts', 'midcap alerts', 'nifty edge alerts', 'market momentum alerts'] },
+  // COACH MODE — OFF by default (Manvir: "it should be if the user wants it, not by default"). When ON,
+  // Junior becomes an accountability coach: it may observe the day-shape (watched a lot / worked little),
+  // suggest good-habit actions (workout, sleep, deep-work blocks), and — with consent — SET IT UP
+  // (reminders/alarms, focus blocks) and hold him to habits he agreed to. Still grounded + capped, never
+  // naggy. Off = the restrained butler that only acts/informs.
+  { key: 'proactive.coach', desc: 'Coach mode — proactive accountability: day-shape callouts, good-habit suggestions, and setting up reminders/alarms to hold you to them', default: false,
+    aliases: ['coach mode', 'be my coach', 'accountability mode', 'trainer mode', 'push me', 'hold me accountable', 'coach me'] },
   // Capture pipelines
   { key: 'capture.chats',        desc: 'Reading/learning from chats (WhatsApp, iMessage)', default: true,
     aliases: ['chat reading', 'reading my chats', 'chat learning', 'message reading'] },

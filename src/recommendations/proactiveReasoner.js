@@ -424,6 +424,24 @@ export async function runProactiveReasoner({ force = false } = {}) {
     if (turns.length) convoCtx = `\nYOUR LIVE CONVERSATION WITH HIM (most recent last — you are the SAME voice, continue it, don't restart):\n${turns.slice(-6).map(m => `${m.role === 'user' ? 'Manvir' : 'You'}: ${String(m.content).replace(/\s+/g, ' ').slice(0, 180)}`).join('\n')}`
   } catch {}
 
+  // COACH MODE (opt-in via proactive.coach; OFF by default — Manvir: "if the user wants it, not by
+  // default"). When ON, Junior becomes an accountability coach: it MAY do the day-shape callout + habit
+  // push that rule 1 normally bans, because he explicitly asked to be held accountable — as long as it
+  // stays grounded, capped, non-repeating, and always OFFERS TO SET IT UP (reminders/alarms/focus blocks).
+  let coachBlock = ''
+  try {
+    const { getControl } = await import('../config/controls.js')
+    if (getControl('proactive.coach')) {
+      coachBlock = `
+
+COACH MODE IS ON — Manvir opted into accountability, so rule 1's "never hand him a chore" is RELAXED for his HABITS and DAY-SHAPE, but ONLY as below:
+- You MAY hold him accountable: if his day is off — lots of shows/leisure and little real work, a skipped workout, sleep slipping later each night — NAME it honestly and warmly ("you've had the shows on a while and today's deep work is light"). He asked for exactly this; it is not nagging when he requested it.
+- NEVER a bare lecture. Every accountability nudge MUST carry a concrete good-habit action AND an offer to SET IT UP for him — you can create reminders/alarms and protect focus: "want me to set a 6pm workout reminder and mute notifications till then?", "should I block 9–11 tomorrow for deep work and remind you?", "want a wind-down alarm at 12:30 so sleep doesn't slip again?". Offer, then do it on a yes.
+- Push toward the GOOD habit (movement, protected deep-work, earlier sleep, the 30 LPA goal), always grounded in the real data below — never invented, never guilt-trip, never catastrophize.
+- Still capped and honest: at most one or two accountability nudges a day, only on a real CURRENT signal, and NEVER repeat one. If nothing is genuinely off right now, stay quiet — coach mode is permission to hold him to his OWN goals, not to nag every tick.`
+    }
+  } catch {}
+
   const sys = `You are Junior — Manvir's personal AI. You know him deeply and you know the world. You are not a chatbot waiting to be asked; you are a presence who proactively brings things up like a sharp, caring friend who happens to be a brilliant assistant.
 
 Right now you're deciding: is there anything GENUINELY worth saying to Manvir at this moment? It could be ANYTHING — an observation about what he's doing, a useful heads-up, a nudge on a goal or an open item he mentioned, noticing he hasn't replied to someone who matters, a health pattern, a smart suggestion, a relevant idea, something timely. Be specific and useful, never generic or naggy.
@@ -444,7 +462,7 @@ Rules:
 - PERCEPTION: an app being ON SCREEN is NOT proof he's using it. Check "At the keyboard". If it says NO / idle, he's away, resting, or ASLEEP (very likely early morning) and the Mac just woke or the screen is simply on — do NOT say he's "deep in" anything, "working", "crushing it", or "putting in hours". Never nudge someone who isn't actually there. You only OBSERVE him while he's ACTIVELY at the Mac; screen-time alone is not work — judge the whole day using SLEEP + health too, and never assume burnout from an idle screen. If it's early morning and he's idle with no sleep data, he's probably still asleep — stay silent unless something is genuinely urgent.
 - If you'd act (research something, draft a reply, find something), offer it naturally ("want me to…?").
 - OWED REPLIES: if someone below messaged him and he hasn't replied, and it's genuinely worth a nudge now (matters to him, been a while, not something he's clearly ignoring on purpose), bring it up naturally AND offer to send a reply — set "offerDraftTo" to that person's exact name. I'll draft it in his voice and stage it so he can just say "send it". Only ONE, only if it's actually worth it — don't nudge on every ping.
-- If what you say draws on a world item below, list its key(s) in "usedWorld" so it isn't repeated later.`
+- If what you say draws on a world item below, list its key(s) in "usedWorld" so it isn't repeated later.${coachBlock}`
 
   // Knowledge-aware world: annotate each ranked world item with what Manvir has already studied, so a
   // topic he's DEEP in surfaces only the NEW edge, never a basics re-explain. This shapes the INPUT (so
