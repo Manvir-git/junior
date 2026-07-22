@@ -255,7 +255,14 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
     if (isApnsConfigured()) { const r = await sendApnsPush({ title, body: clean, wake: true }); pushed = !!r.ok }
   } catch {}
 
-  if (target === 'mac') {
+  // AWAY GUARD: never TTS into an empty room. If Manvir is OUT, the Mac speaking aloud reaches no one —
+  // and the APNs push above already went to his pocket, so nothing is dropped, it just doesn't announce
+  // itself to an empty desk. Only for proactive/non-transactional: a txn alert he's waiting on still speaks.
+  let userAway = false
+  if (!isTxn) {
+    try { const { userLocationContext } = await import('../state/deviceProfiles.js'); userAway = userLocationContext() === 'away' } catch {}
+  }
+  if (target === 'mac' && !userAway) {
     try {
       const { getState } = await import('../state/currentState.js')
       if (getState().roomState?.speakViaVoice) {

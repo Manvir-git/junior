@@ -411,8 +411,8 @@ async function smartTransport(op, value, userMessage, sourceDevice) {
     let includeMac = true, away = false
     if (isPushDevice(sourceDevice) && !explicitAll) {
       try {
-        const { deviceLocationContext } = await import('../state/currentState.js')
-        if (deviceLocationContext(sourceDevice) === 'away') { includeMac = false; away = true }
+        const { userLocationContext } = await import('../state/deviceProfiles.js')
+        if (userLocationContext() === 'away') { includeMac = false; away = true }
       } catch {}
     }
     const macApps = includeMac ? [...new Set(macPlaying.filter(macMusicApp).map(s => s.app || 'Music'))] : []
