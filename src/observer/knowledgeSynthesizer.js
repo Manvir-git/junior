@@ -30,6 +30,20 @@ const NOISE_TITLE = /^(new tab|new chat|untitled|blank|home|google|google search
 // doesn't re-research or echo them — not at ingestion). We only skip surfaces with no learnable topic.
 const NOT_A_TOPIC = /localhost|127\.0\.0\.1/i
 
+// Content KIND — so Junior uses each topic correctly (Manvir: "analyse my behaviour and do things
+// accordingly"). Watching a film ≠ studying a subject: entertainment feeds the leisure/taste area,
+// learning feeds "he's informed / don't re-explain", own_work is his projects, social/shopping their own.
+function classifyKind(label, app = '') {
+  const s = `${label} ${app}`.toLowerCase()
+  if (/jiohotstar|netflix|hotstar|prime video|youtube|spotify|crunchyroll|twitch|\bwatch\b|\bepisode\b|\bseason\b|\bs\d+e\d+\b|\bmovie\b|\bfilm\b|imdb|one piece|luffy|elbaph/.test(s)) return 'entertainment'
+  if (/junior|localhost|127\.0\.0\.1|implement |design brief|xcode|sage|tradebot|\.(swift|py|js|json|png|md)\b|[-—]\s*-?zsh|terminal|problem report/.test(s)) return 'own_work'
+  if (/instagram|whatsapp|twitter|x\.com|\breddit\b|facebook|telegram|messenger/.test(s)) return 'social'
+  if (/amazon|flipkart|myntra|\bcart\b|checkout|\bbuy\b|\bprice\b|add to bag/.test(s)) return 'shopping'
+  // System / utility / navigation surfaces — time here is NOT "learning a subject".
+  if (/change your password|^devices$|icloud|settings|sign in|log ?in|dashboard|start page|new tab|request a ride|plan your .*journey|\buber\b|search for shows|^music$|notes$|account/.test(s)) return 'other'
+  return 'learning'
+}
+
 function cleanTitle(t) {
   return String(t || '')
     .replace(/\s*[-—|]\s*(google chrome|safari|arc|firefox|brave|microsoft edge|chromium|claude|chatgpt|youtube|and \d+ more pages?)\s*$/i, '')
@@ -90,8 +104,9 @@ export async function runKnowledgeSynthesis({ sinceTs = null } = {}) {
   }
 
   const idx = loadKnowledge()
-  for (const [, g] of groups) {
+  for (const [key, g] of groups) {
     for (const ex of g.exposures) upsertExposure(idx, { topic: g.label, source: ex.source, ts: ex.ts, snippet: ex.snippet })
+    if (idx[key]) idx[key].kind = classifyKind(g.label)   // learning | entertainment | own_work | social | shopping
   }
 
   // DWELL — the strongest depth signal (Manvir: "see where i'm spending time, that means i'm reading

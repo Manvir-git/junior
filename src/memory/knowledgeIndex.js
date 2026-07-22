@@ -113,6 +113,23 @@ export function pruneKnowledge(idx) {
   return idx
 }
 
+// Compact summary of what Manvir has STUDIED — rendered into the system prompt so Junior treats him as
+// informed on these in EVERY interaction (don't re-explain the basics), not only in research. Sync +
+// deterministic (stable sort) so it stays cache-friendly in the prompt. Skips messy file-ish labels.
+const MESSY_LABEL = /\.(png|jpg|jpeg|js|ts|py|json|swift|md|html|css)\b|^https?:|localhost/i
+export function knowledgeSummary({ max = 14, kind = 'learning' } = {}) {
+  let idx; try { idx = loadKnowledge() } catch { return [] }
+  const studied = Object.values(idx)
+    .filter(e => tierAtLeast(e.depthTier, 'studied') && e.topic && !MESSY_LABEL.test(e.topic)
+      && (kind == null || (e.kind || 'learning') === kind))
+  studied.sort((a, b) =>
+    ((TIER_RANK[b.depthTier] ?? 0) - (TIER_RANK[a.depthTier] ?? 0)) ||
+    ((b.totalMinutes || 0) - (a.totalMinutes || 0)) ||
+    ((b.exposureCount || 0) - (a.exposureCount || 0)) ||
+    a.key.localeCompare(b.key))
+  return studied.slice(0, max).map(e => ({ topic: e.topic.slice(0, 60), depth: e.depthTier, minutes: e.totalMinutes || 0, kind: e.kind || 'learning' }))
+}
+
 // ── Query: does he know this topic, and how deeply? ────────────────────────────
 // Synonym-aware: embeds the query and matches against stored topic centroids by cosine, so
 // "attention mechanism" resolves to a stored "transformers" topic. Falls back to key overlap when a
