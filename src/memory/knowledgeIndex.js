@@ -117,10 +117,10 @@ export function pruneKnowledge(idx) {
 // informed on these in EVERY interaction (don't re-explain the basics), not only in research. Sync +
 // deterministic (stable sort) so it stays cache-friendly in the prompt. Skips messy file-ish labels.
 const MESSY_LABEL = /\.(png|jpg|jpeg|js|ts|py|json|swift|md|html|css)\b|^https?:|localhost/i
-export function knowledgeSummary({ max = 14, kind = 'learning' } = {}) {
+export function knowledgeSummary({ max = 14, kind = 'learning', floor = 'studied' } = {}) {
   let idx; try { idx = loadKnowledge() } catch { return [] }
   const studied = Object.values(idx)
-    .filter(e => tierAtLeast(e.depthTier, 'studied') && e.topic && !MESSY_LABEL.test(e.topic)
+    .filter(e => tierAtLeast(e.depthTier, floor) && e.topic && !MESSY_LABEL.test(e.topic)
       && (kind == null || (e.kind || 'learning') === kind))
   studied.sort((a, b) =>
     ((TIER_RANK[b.depthTier] ?? 0) - (TIER_RANK[a.depthTier] ?? 0)) ||

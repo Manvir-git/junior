@@ -8,6 +8,7 @@ import { getControl } from '../config/controls.js'
 import { getProfile, ownerName } from '../profile.js'
 import { fmtDuration } from '../utils/duration.js'
 import { resolveSleep } from '../utils/sleepResolver.js'
+import { knowledgeSummary } from '../memory/knowledgeIndex.js'
 import { getActivePersona, renderPersonaBlock, personaVoiceLine } from '../config/personas.js'
 import { getTopContacts as _getTopContactsUncached } from '../observer/contactRecency.js'
 import { kinshipGlossaryLine } from '../family/kinship.js'
@@ -647,6 +648,16 @@ Speak when: ${(core.junior_meta?.when_to_speak ?? []).join(' | ')}
       const prof = JSON.parse(readFileSync(path.join(JUNIOR_DIR, 'music_profile.json'), 'utf8'))
       const tops = (prof.topSongs || []).slice(0, 3).map(t => `${t.title} — ${t.artist}`)
       if (tops.length) lines.push(`Favourite songs right now (observed plays): ${tops.join('; ')}`)
+    } catch {}
+    // Leisure: what he's into (shows/films/manga from the entertainment knowledge model) + the LIVE
+    // show he's mid-watch, so Junior can say "want to pick Asur back up?" and never pull him out of it.
+    try {
+      const ent = knowledgeSummary({ kind: 'entertainment', floor: 'skimmed', max: 6 })
+      if (ent.length) lines.push(`Into lately (shows/films/manga he follows): ${ent.map(e => e.topic).join(', ')}`)
+    } catch {}
+    try {
+      const ws = JSON.parse(readFileSync(path.join(JUNIOR_DIR, 'watch_state.json'), 'utf8'))
+      if (ws.active) lines.push(`RIGHT NOW he's ${Math.round((Date.now() - new Date(ws.since).getTime()) / 60000)}+ min into ${ws.platform}${ws.title ? ` — "${ws.title}"` : ''}. Don't pull him out of it.`)
     } catch {}
     const pat = m.patterns ?? {}
     const rhythm = []

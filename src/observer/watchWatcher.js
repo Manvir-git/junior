@@ -113,7 +113,7 @@ async function probeTitleWithVision() {
 function publishWatchState() {
   try {
     fs.writeFileSync(path.join(JUNIOR_DIR, 'watch_state.json'), JSON.stringify(
-      current ? { active: true, platform: current.platform, since: current.startedAt } : { active: false }
+      current ? { active: true, platform: current.platform, title: current.title || null, since: current.startedAt } : { active: false }
     ))
   } catch {}
 }
