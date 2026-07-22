@@ -5,6 +5,7 @@ import '../utils/processGuard.js'
 
 import fs from 'fs'
 import path from 'path'
+import { fileURLToPath } from 'url'
 import { spawn, execSync } from 'child_process'
 import dotenv from 'dotenv'
 dotenv.config()
@@ -51,12 +52,23 @@ function markProcessed(ts) {
 }
 
 // ── Bootstrap ─────────────────────────────────────────────────────────────────
-import('./proactive.js').catch(() => {}) // morning briefing only
-startSystemObserver().catch(() => {})
-startStateSynthesizer()
-startMemorySynthesizer()
-startFocusDecay()
-watchScreenContext()  // brain: understand full screen context (chat, code, browser, anything)
+// DOUBLE-OBSERVER GUARD. junior-api and junior-dashboard `import('../observer/events.js')` only to
+// reach two exported helpers (logPlayEvent, handleJuniorHelp). Importing the module used to run the
+// ENTIRE observer bootstrap below a SECOND time inside those processes — two stateSynthesizers racing
+// on world_state.json, two memorySynthesizers, double music logging, duplicate proactive timers.
+// processGuard.js only catches errors; it does nothing about this. Fix: boot the observer stack ONLY
+// when events.js is the process ENTRY point (the dedicated junior-events pm2 app), never when imported.
+const IS_ENTRY = (process.env.name === 'junior-events') ||
+  (!!process.argv[1] && process.argv[1] === fileURLToPath(import.meta.url))
+
+if (IS_ENTRY) {
+  import('./proactive.js').catch(() => {}) // morning briefing only
+  startSystemObserver().catch(() => {})
+  startStateSynthesizer()
+  startMemorySynthesizer()
+  startFocusDecay()
+  watchScreenContext()  // brain: understand full screen context (chat, code, browser, anything)
+}
 // Note: voice commands are handled by observer/index.js → agentLoop directly.
 // Root index.js is NOT imported here — it loads the full agent/tool stack which
 // bloats this process past its memory limit.
@@ -259,13 +271,15 @@ if (!fs.existsSync(FOCUS_FILE)) {
 
 // ── Start watchers ────────────────────────────────────────────────────────────
 
-startShellWatcher()
-startAllGitWatchers()
-startICloudWatcher()
+if (IS_ENTRY) {
+  startShellWatcher()
+  startAllGitWatchers()
+  startICloudWatcher()
 
-// Mac-side phone channels: notifications DB + Continuity call log
-import('./phoneChannels.js').then(m => m.startPhoneChannels()).catch(e =>
-  console.warn('[events] phoneChannels failed:', e.message))
+  // Mac-side phone channels: notifications DB + Continuity call log
+  import('./phoneChannels.js').then(m => m.startPhoneChannels()).catch(e =>
+    console.warn('[events] phoneChannels failed:', e.message))
+}
 
 // ── Idle detection ─────────────────────────────────────────────────────────────
 // ax_helper only fires on CHANGES — leave Chrome open and walk away for 2h and that
@@ -273,7 +287,7 @@ import('./phoneChannels.js').then(m => m.startPhoneChannels()).catch(e =>
 // 5 min, finalise the open session (its true active duration ends here). The
 // resulting activity gap then reads as "away" in the day ledger.
 let _idleFinalized = false
-setInterval(() => {
+if (IS_ENTRY) setInterval(() => {
   try {
     const out = execSync("ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print $NF; exit}'",
       { encoding: 'utf8', timeout: 5000, stdio: 'pipe' })
@@ -458,7 +472,7 @@ function startAxHelper() {
   console.log('[events] ax_helper started as child process')
 }
 
-startAxHelper()
+if (IS_ENTRY) startAxHelper()
 
 // ── Now Playing — event-driven via junior-nowplaying process ─────────────────
 // nowplaying_watcher (standalone pm2 process) writes a JSON line to
@@ -470,7 +484,7 @@ if (!fs.existsSync(NP_EVENTS_FILE)) fs.writeFileSync(NP_EVENTS_FILE, '')
 
 let _npOffset = fs.statSync(NP_EVENTS_FILE).size  // skip existing lines on startup
 
-fs.watch(NP_EVENTS_FILE, () => {
+if (IS_ENTRY) fs.watch(NP_EVENTS_FILE, () => {
   try {
     const stat = fs.statSync(NP_EVENTS_FILE)
     if (stat.size <= _npOffset) return  // truncation — reset
@@ -545,7 +559,7 @@ fs.watch(NP_EVENTS_FILE, () => {
   } catch {}
 })
 
-console.log('[events] nowplaying watcher started — watching nowplaying_events.jsonl')
+if (IS_ENTRY) console.log('[events] nowplaying watcher started — watching nowplaying_events.jsonl')
 
 // ── focus_events.jsonl watcher ────────────────────────────────────────────────
 // junior-ax (standalone PM2) writes app_switch / focus_change events here.
@@ -557,7 +571,7 @@ let _focusWatchOffset = fs.existsSync(FOCUS_FILE)
   : 0
 let _focusWatchOff = _focusWatchOffset  // mutable ref via closure
 
-fs.watch(FOCUS_FILE, () => {
+if (IS_ENTRY) fs.watch(FOCUS_FILE, () => {
   try {
     const stat = fs.statSync(FOCUS_FILE)
     if (stat.size <= _focusWatchOff) return
@@ -663,7 +677,7 @@ fs.watch(FOCUS_FILE, () => {
   } catch {}
 })
 
-console.log('[events] focus_events watcher started')
+if (IS_ENTRY) console.log('[events] focus_events watcher started')
 
 // Calendar auto-polling removed — was triggering macOS "access data from other apps" popup
 // on every pm2 restart. Calendar tools still work on-demand when user asks Junior directly.
@@ -675,7 +689,7 @@ import { getTodayEvents } from '../events/logEvent.js'
 import { MODELS } from '../constants.js'
 
 let _lastKnownCommitCount = 0
-setInterval(() => {
+if (IS_ENTRY) setInterval(() => {
   try {
     const workEvents = getTodayEvents('work')
     const commits = workEvents.filter(e => e.event === 'shell_command' &&
@@ -690,7 +704,7 @@ setInterval(() => {
 // ── Long-idle check ───────────────────────────────────────────────────────────
 // Every 30 min: if state hasn't updated in 2h, trigger proactive
 
-setInterval(() => {
+if (IS_ENTRY) setInterval(() => {
   try {
     const state = getState()
     const lastUpdate = new Date(state.updatedAt || 0)
@@ -711,7 +725,7 @@ function isWakingHours() {
   return hr >= 7 && hr < 25  // 7am to 1am
 }
 
-setInterval(() => {
+if (IS_ENTRY) setInterval(() => {
   if (!isWakingHours()) return
   triggerProactive(TRIGGERS.AMBIENT).catch(() => {})
 }, TIMING.AMBIENT_INTERVAL_MS)
@@ -719,25 +733,25 @@ setInterval(() => {
 // ── Recommendation checks — every 15 min ─────────────────────────────────────
 // Hydration, focus, workout, music mood etc. — all gated by their own cooldowns.
 
-setInterval(() => {
+if (IS_ENTRY) setInterval(() => {
   if (!isWakingHours()) return
   runRecommendationChecks().catch(() => {})
 }, TIMING.RECS_INTERVAL_MS)
 
 // ── Open loop check — once per hour during waking hours ───────────────────────
-setInterval(() => {
+if (IS_ENTRY) setInterval(() => {
   if (!isWakingHours()) return
   checkOpenLoops().catch(() => {})
 }, 60 * 60 * 1000)
 
 // ── Initial synthesis on startup ──────────────────────────────────────────────
 
-setTimeout(() => {
+if (IS_ENTRY) setTimeout(() => {
   synthesizeActivity(TRIGGERS.STARTUP).catch(() => {})
 }, 3000)
 
 // First ambient check 5 min after startup (not immediately)
-setTimeout(() => {
+if (IS_ENTRY) setTimeout(() => {
   if (isWakingHours()) triggerProactive(TRIGGERS.AMBIENT).catch(() => {})
 }, TIMING.CALENDAR_CACHE_MS)
 
@@ -747,7 +761,7 @@ let _lastEmailCheck = 0
 let _lastEmailTs    = ''
 let _lastJobCount   = 0
 
-setInterval(async () => {
+if (IS_ENTRY) setInterval(async () => {
   if (!isWakingHours()) return
   const now = Date.now()
   if (now - _lastEmailCheck < 10 * 60 * 1000) return  // check every 10 min
@@ -1173,9 +1187,11 @@ Current time: ${timeStr} IST, ${dateStr}.`
   console.log('[junior] ✅ help complete:', fullResponse.slice(0, 100))
 }
 
-console.log('[junior-events] started')
-console.log('[junior-events] ax_helper:          event-driven (AXObserver)')
-console.log('[junior-events] nowplaying_watcher: event-driven (MRMediaRemote)')
-console.log('[junior-events] shell:              watching ~/.zsh_history')
-console.log('[junior-events] git:                watching .git folders')
-console.log('[junior-events] iCloud:             watching Scriptable folder')
+if (IS_ENTRY) {
+  console.log('[junior-events] started')
+  console.log('[junior-events] ax_helper:          event-driven (AXObserver)')
+  console.log('[junior-events] nowplaying_watcher: event-driven (MRMediaRemote)')
+  console.log('[junior-events] shell:              watching ~/.zsh_history')
+  console.log('[junior-events] git:                watching .git folders')
+  console.log('[junior-events] iCloud:             watching Scriptable folder')
+}
