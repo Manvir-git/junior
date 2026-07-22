@@ -143,6 +143,21 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
     } catch {}
   }
 
+  // COMPREHENSION GATE (Manvir: "Junior doesn't understand things, he just does them"). Every gate
+  // above is MECHANICAL — dedup/fatigue/value-bar ask "have I said this / is this shaped like a nag",
+  // none ask whether saying THIS, right now, is thoughtful given what Manvir is actually doing. One
+  // gemma judgment does: fed the recent conversation, it HOLDS only a confident "he already knows this
+  // / it's his own work echoed back" — the Fable-5 incident class (Junior speaking my own AI research
+  // back at me). Freeform proactive only (txn asks + validated lanes he subscribed to skip it), and
+  // only after the cheap gates already passed, so it runs on the minority. Fail-safe: errors pass.
+  if (!isTxn && !isValidatedLane) {
+    try {
+      const { comprehensionCheck } = await import('../recommendations/comprehensionGate.js')
+      const c = await comprehensionCheck(clean, { topic })
+      if (c.suppress) { console.log(`[deliver] comprehension HOLD (${c.reason}): "${clean.slice(0, 55)}…"`); logOutcome('held', topic, clean, `comprehension: ${c.reason}`); return 'held-comprehension' }
+    } catch {}
+  }
+
   // (AUDIT FIX: the outcome is logged at the END of this function with the route that ACTUALLY
   // landed — logging "sent" here, before any channel was tried, marked lost messages as sent.)
 
