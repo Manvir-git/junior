@@ -84,6 +84,20 @@ function auth(req, res, next) {
   }
 }
 
+// Flexible auth for physical-world triggers (an NFC-tag Shortcut, a home button): accept a JWT OR the
+// static API_TOKEN directly, so a Shortcut doesn't need the /auth/login dance — it just sends the token
+// the app already has. Constant-time compare so timing can't leak it. Used only for low-risk toggles.
+function authTokenOrJwt(req, res, next) {
+  const token = req.headers.authorization?.replace('Bearer ', '')
+  if (!token) return res.status(401).json({ error: 'No token' })
+  try { jwt.verify(token, JWT_SECRET); return next() } catch {}
+  try {
+    const a = Buffer.from(token), b = Buffer.from(API_TOKEN)
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) return next()
+  } catch {}
+  return res.status(401).json({ error: 'Invalid token' })
+}
+
 // ── Landing page ──────────────────────────────────────────────────────────────
 // juniordesign.uk is BOTH the public face and the phone's production API base (cloudflared
 // tunnel → this server). GET / used to answer "Cannot GET /", which looks dead to anyone
@@ -379,7 +393,7 @@ async function syncChatContext() {
 // CAR MODE — an NFC tag in the car (tapped via an iOS Shortcut) POSTs here on the way in and out. A
 // DEFINITIVE "he's in the car" signal (better than guessing driving from GPS). On enter, Junior goes
 // hands-free and treats travel as driving. POST /car/enter and /car/exit. Body may carry {music:false}.
-app.post('/car/:action', auth, async (req, res) => {
+app.post('/car/:action', authTokenOrJwt, async (req, res) => {
   try {
     const { enterCarMode, exitCarMode, carMode } = await import('../state/carMode.js')
     const action = String(req.params.action || '').toLowerCase()
