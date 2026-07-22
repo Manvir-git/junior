@@ -171,7 +171,12 @@ return out`
 const PROFILES = [
   {
     name: 'going_out',
-    match: (m) => /\b(am i (good|ready|ok|okay) to (go|head|step)|go(ing)? out|head(ing)? out|leav(e|ing) (the )?(house|home)|before i (leave|go|head out)|step(ping)? out|going somewhere|ready to (leave|go out)|about to (leave|go out)|heading somewhere|do i need (an )?(umbrella|jacket|sweater)|should i (carry|take|bring) (an )?umbrella|what should i wear|will it rain)\b/i.test(m),
+    // Practical "I'm leaving NOW, what do I need" prep — NOT judgment. A JUDGMENT question ("should I go
+    // out?", "is it good/safe/a good time to go?", "should I go for a walk?") must fall through to the
+    // full reasoning path (time + place + safety + how he travels), NOT this weather-only checklist —
+    // else "should I walk at 3am in the rain" wrongly returns "drizzle, bring an umbrella".
+    match: (m) => /\b(am i (good|ready|ok|okay) to (go|head|step)|going out|head(ing)? out|leav(e|ing) (the )?(house|home)|before i (leave|go|head out)|step(ping)? out|going somewhere|ready to (leave|go out)|about to (leave|go out)|heading somewhere|do i need (an )?(umbrella|jacket|sweater)|should i (carry|take|bring) (an )?umbrella|what should i wear|will it rain)\b/i.test(m)
+      && !/\b(should i (go|head|step|walk|run|leave)|is it (a )?(good|safe|bad|wise|nice|ok|okay)( time| idea)?|good time to (go|leave|head|walk)|worth (going|it)|do you think i should|is it worth)\b/i.test(m),
     slices: ['weather', 'schedule', 'time'],
     prompt: `The user is asking whether they're good to go out. Using ONLY the context below, answer with a clear VERDICT first (e.g. "You're good to go" or "Hold on"), then the one or two things that actually matter when leaving the house: rain → umbrella, heat → water, cold → jacket, an upcoming calendar event. Weather is for their CURRENT location. Do NOT mention the Mac's battery — it stays home. 1-3 sentences, decisive, no filler, no web links.`,
   },

@@ -445,7 +445,7 @@ export const tools = [
     type: 'function',
     function: {
       name: 'goingOutCheck',
-      description: "Run Junior's going-out checklist (weather, reminders, battery). Use ONLY when user is leaving RIGHT NOW: 'I'm heading out', 'leaving now', 'going out'. Do NOT use if user says 'I'll leave later' or 'I'm going out tomorrow' — those are future plans, not triggers.",
+      description: "Run Junior's going-out checklist (weather, reminders, battery) — ONLY when he is physically LEAVING RIGHT NOW and wants prep: 'I'm heading out', 'leaving now', 'about to step out'. DO NOT call this for a JUDGMENT question — 'should I go out?', 'is it good/safe to go out?', 'good time for a walk?', 'should I go for a walk?'. Those are NOT checklist triggers: you must REASON yourself across time, his place + its type, weather-as-safety, how he'd travel and his state (per the JUDGMENT rule) and give a real recommendation — never dump the weather checklist for a should-I question. Also skip for future plans ('I'll leave later', 'going out tomorrow').",
       parameters: { type: 'object', properties: {}, required: [] },
     },
   },
