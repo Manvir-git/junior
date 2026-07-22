@@ -9,6 +9,7 @@ import { getProfile, ownerName } from '../profile.js'
 import { fmtDuration } from '../utils/duration.js'
 import { resolveSleep } from '../utils/sleepResolver.js'
 import { knowledgeSummary } from '../memory/knowledgeIndex.js'
+import { getActiveHabitGoals, renderHabitGoals } from '../memory/habitGoals.js'
 import { getActivePersona, renderPersonaBlock, personaVoiceLine } from '../config/personas.js'
 import { getTopContacts as _getTopContactsUncached } from '../observer/contactRecency.js'
 import { kinshipGlossaryLine } from '../family/kinship.js'
@@ -668,6 +669,11 @@ Speak when: ${(core.junior_meta?.when_to_speak ?? []).join(' | ')}
     try {
       const ws = JSON.parse(readFileSync(path.join(JUNIOR_DIR, 'watch_state.json'), 'utf8'))
       if (ws.active) lines.push(`RIGHT NOW he's ${Math.round((Date.now() - new Date(ws.since).getTime()) / 60000)}+ min into ${ws.platform}${ws.title ? ` — "${ws.title}"` : ''}. Don't pull him out of it.`)
+    } catch {}
+    // Habits he TOLD you he's working on — help him toward them, align your advice, never undermine them.
+    try {
+      const goals = getActiveHabitGoals()
+      if (goals.length) lines.push(`He is actively working on (he asked you to help — support these, remind/adjust, never undercut): ${renderHabitGoals(goals).join(' · ')}`)
     } catch {}
     const pat = m.patterns ?? {}
     const rhythm = []

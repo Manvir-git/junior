@@ -269,6 +269,26 @@ async function dispatchTool(name, args, userId) {
       return result.text || 'No emails to summarize.'
     }
 
+    case 'trackHabitGoal': {
+      const { addHabitGoal } = await import('../memory/habitGoals.js')
+      const g = addHabitGoal(args)
+      return g ? { ok: true, tracked: g.goal, domain: g.domain, target: g.target || null,
+        note: 'Remembered as a habit Manvir is working on — help him toward it going forward (remind, adjust, check in), and never undermine it.' }
+        : { ok: false, error: 'no goal text' }
+    }
+    case 'listHabitGoals': {
+      const { getActiveHabitGoals, renderHabitGoals } = await import('../memory/habitGoals.js')
+      return { active: renderHabitGoals(getActiveHabitGoals()) }
+    }
+    case 'updateHabitGoal': {
+      const { completeHabitGoal, dropHabitGoal, noteHabitProgress } = await import('../memory/habitGoals.js')
+      const which = args.goal || args.domain || args.id
+      if (args.status === 'done') return { ok: !!completeHabitGoal(which) }
+      if (args.status === 'dropped') return { ok: !!dropHabitGoal(which) }
+      if (args.note) return { ok: !!noteHabitProgress(which, args.note) }
+      return { ok: false, error: 'nothing to update' }
+    }
+
     case 'createReminder':
       return createReminder(args)
 

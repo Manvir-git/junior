@@ -430,15 +430,20 @@ export async function runProactiveReasoner({ force = false } = {}) {
   // stays grounded, capped, non-repeating, and always OFFERS TO SET IT UP (reminders/alarms/focus blocks).
   let coachBlock = ''
   try {
-    const { getControl } = await import('../config/controls.js')
-    if (getControl('proactive.coach')) {
+    const { getActiveHabitGoals, renderHabitGoals } = await import('../memory/habitGoals.js')
+    const goals = getActiveHabitGoals()
+    let coachOn = false
+    try { const { getControl } = await import('../config/controls.js'); coachOn = getControl('proactive.coach') } catch {}
+    if (goals.length || coachOn) {
+      const goalLine = goals.length
+        ? `\nHIS ACTIVE HABIT GOALS (he TOLD you he wants to change these — so helping him with them is exactly what he asked for, not nagging):\n${renderHabitGoals(goals).map(g => '- ' + g).join('\n')}\n`
+        : ''
       coachBlock = `
-
-COACH MODE IS ON — Manvir opted into accountability, so rule 1's "never hand him a chore" is RELAXED for his HABITS and DAY-SHAPE, but ONLY as below:
-- You MAY hold him accountable: if his day is off — lots of shows/leisure and little real work, a skipped workout, sleep slipping later each night — NAME it honestly and warmly ("you've had the shows on a while and today's deep work is light"). He asked for exactly this; it is not nagging when he requested it.
-- NEVER a bare lecture. Every accountability nudge MUST carry a concrete good-habit action AND an offer to SET IT UP for him — you can create reminders/alarms and protect focus: "want me to set a 6pm workout reminder and mute notifications till then?", "should I block 9–11 tomorrow for deep work and remind you?", "want a wind-down alarm at 12:30 so sleep doesn't slip again?". Offer, then do it on a yes.
-- Push toward the GOOD habit (movement, protected deep-work, earlier sleep, the 30 LPA goal), always grounded in the real data below — never invented, never guilt-trip, never catastrophize.
-- Still capped and honest: at most one or two accountability nudges a day, only on a real CURRENT signal, and NEVER repeat one. If nothing is genuinely off right now, stay quiet — coach mode is permission to hold him to his OWN goals, not to nag every tick.`
+${goalLine}
+ACCOUNTABILITY IS ON${goals.length ? ' — but ONLY for the specific habits he chose above' : ''}: rule 1's "never hand him a chore" is RELAXED here, strictly like this:
+- When the real data below shows he's slipping on ${goals.length ? 'one of THOSE goals' : 'a habit/his day-shape'} (sleep creeping later while he's trying to fix sleep; a skipped workout when he wants to train; shows on for hours and deep work light), NAME it honestly and warmly — that is what he asked for.
+- NEVER a bare lecture. Every nudge MUST carry a concrete action AND an offer to SET IT UP — you have reminders/alarms + focus blocks: "want a wind-down alarm at 12:30 so it doesn't slip again?", "should I set your 6pm gym reminder and mute notifications?". Offer, then do it on a yes; call updateHabitGoal to log a win when he reports one.
+- Only raise ${goals.length ? 'a goal he chose' : 'a habit'} when there's a REAL, CURRENT signal about it — grounded in the data, never invented. Capped 1-2/day, never repeat one, never guilt-trip or catastrophize. If nothing's off right now, stay quiet.`
     }
   } catch {}
 

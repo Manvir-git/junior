@@ -128,6 +128,47 @@ export const tools = [
   {
     type: 'function',
     function: {
+      name: 'trackHabitGoal',
+      description: 'Call this the MOMENT Manvir says he wants to CHANGE or BUILD a habit / improve some part of his life — e.g. "I wanna fix my sleep schedule", "I want to eat healthier / change my food habits", "I need to keep my room clean", "wake up earlier", "go to the gym daily", "cut my screen time", "study more". This remembers it as something he is working on so Junior ADAPTS from now on — references it, reminds/checks in, adjusts, and never undermines it. After tracking, help him set it up (offer a reminder/alarm/plan). domain = sleep|food|fitness|room|study|screen|money|social|other.',
+      parameters: {
+        type: 'object',
+        properties: {
+          goal:   { type: 'string', description: 'The habit in his words, e.g. "fix my sleep schedule", "eat healthier", "keep room clean"' },
+          domain: { type: 'string', enum: ['sleep', 'food', 'fitness', 'room', 'study', 'screen', 'money', 'social', 'other'], description: 'Which area of life' },
+          target: { type: 'string', description: 'Optional concrete target if he gave one, e.g. "in bed by 12:30", "gym 5x/week", "no phone after 11pm"' },
+        },
+        required: ['goal', 'domain'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'listHabitGoals',
+      description: 'List the habits Manvir is currently working on. Use when he asks "what am I working on", "what habits am I trying to build", or before advising so you align with his goals.',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'updateHabitGoal',
+      description: 'Update a habit Manvir is working on: mark it done (status:"done") when he\'s got it, drop it (status:"dropped") if he abandons it, or log progress (note). Match by goal text or domain.',
+      parameters: {
+        type: 'object',
+        properties: {
+          goal:   { type: 'string', description: 'Which goal (text or domain, e.g. "sleep")' },
+          domain: { type: 'string', description: 'Or match by domain' },
+          status: { type: 'string', enum: ['done', 'dropped'], description: 'Mark done or dropped' },
+          note:   { type: 'string', description: 'A progress note (e.g. "slept by 12:15 tonight")' },
+        },
+        required: ['goal'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'createReminder',
       description: 'Create a reminder/alarm/to-do in Apple Reminders for a specific time or date. Use when the user says "remind me to X", "set a reminder", "don\'t let me forget", "yaad dilana", "ping me at 5pm", "todo: X". For calendar meetings/events use createCalendarEvent instead.',
       parameters: {
