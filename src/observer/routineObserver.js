@@ -209,12 +209,31 @@ export function learnRoutine() {
 // ── Place patterns from pings ─────────────────────────────────────────────────
 // Location from phone: reliable. Activity inference from location: not attempted.
 
+function haversineKm(lat1, lon1, lat2, lon2) {
+  const R = 6371, dLat = (lat2 - lat1) * Math.PI / 180, dLon = (lon2 - lon1) * Math.PI / 180
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.sin(dLon / 2) ** 2
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+}
+function loadHomeAnchor() {
+  try {
+    const h = JSON.parse(fs.readFileSync(path.join(JUNIOR_DIR, 'home_coords.json'), 'utf8'))
+    return (Number.isFinite(h?.lat) && Number.isFinite(h?.lon)) ? { lat: h.lat, lon: h.lon } : null
+  } catch { return null }
+}
+
 function buildPlacePatterns(pings) {
   if (!pings.length) return {}
 
+  // Drop foreign/simulator ghost pings. iphone_sim13 defaults to San Francisco (Union Square) and
+  // flooded night pings, so the old "most night pings = home" vote crowned California as Manvir's home.
+  // When the real home anchor is known, ignore any ping absurdly far from it: >3000km keeps ALL of
+  // India (max span ~2800km from Punjab) while excluding the 12,000km sim. Never labels a real place.
+  const HOME = loadHomeAnchor()
+  const usable = HOME ? pings.filter(p => p.lat && p.lng && haversineKm(HOME.lat, HOME.lon, p.lat, p.lng) <= 3000) : pings
+
   // Group by coordinate key (111m grid)
   const clusters = {}
-  for (const p of pings) {
+  for (const p of usable) {
     if (!p.lat || !p.lng) continue
     const key = `${p.lat.toFixed(3)}_${p.lng.toFixed(3)}`
     if (!clusters[key]) clusters[key] = { name: p.place, pings: [], nightPings: 0 }
@@ -229,6 +248,13 @@ function buildPlacePatterns(pings) {
   let maxNight = 0
   for (const [key, c] of Object.entries(clusters)) {
     if (c.nightPings > maxNight && c.nightPings >= 5) { maxNight = c.nightPings; homeKey = key }
+  }
+
+  // Anchor cross-check: 'home' must actually sit AT the real home coordinate (within ~1km). Without this
+  // any night-heavy cluster (a hotel, an all-nighter at a friend's, a leftover ghost) could claim 'home'.
+  if (homeKey && HOME) {
+    const [hlat, hlng] = homeKey.split('_').map(Number)
+    if (haversineKm(HOME.lat, HOME.lon, hlat, hlng) > 1) homeKey = null
   }
 
   for (const [key, c] of Object.entries(clusters)) {
