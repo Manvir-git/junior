@@ -84,7 +84,11 @@ export function dropHabitGoal(idOrDomain) {
   g.status = 'dropped'; g.droppedAt = new Date().toISOString(); save(d); return g
 }
 
-// One-line rendering for prompts: "fix sleep schedule (sleep, target: in bed by 12:30)".
+// One-line rendering for prompts. Includes the latest adherence note (from real data) so Junior can
+// reference how he's ACTUALLY doing — "fix sleep (target: by 12:30) — latest: in bed ~1:10, 40min late".
 export function renderHabitGoals(goals = getActiveHabitGoals()) {
-  return goals.map(g => `${g.goal}${g.target ? ` (target: ${g.target})` : ''} [${g.domain}]`)
+  return goals.map(g => {
+    const last = g.progress?.[g.progress.length - 1]?.note
+    return `${g.goal}${g.target ? ` (target: ${g.target})` : ''}${last ? ` — latest: ${last}` : ''} [${g.domain}]`
+  })
 }

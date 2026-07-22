@@ -57,6 +57,16 @@ schedule('10 3 * * *', async () => {
   } catch (e) { console.warn('[scheduler] ledger finalise error:', e.message) }
 })
 
+// ── NIGHTLY HABIT ADHERENCE (3:25am) — check the habits Manvir declared (habitGoals) against his REAL
+// data (sleep vs his target, steps, etc.) and log a progress note, so coaching is grounded in truth.
+schedule('25 3 * * *', async () => {
+  try {
+    const { runHabitAdherence } = await import('./recommendations/habitAdherence.js')
+    const r = await runHabitAdherence()
+    console.log(`[scheduler] habit adherence: ${JSON.stringify(r)}`)
+  } catch (e) { console.warn('[scheduler] habit adherence error:', e.message) }
+})
+
 // ── NIGHTLY KNOWLEDGE SYNTHESIS (3:30am) — distill what Manvir READ today into the durable per-topic
 // knowledge index (topic_knowledge.json), BEFORE the size-triggered screen_memory rotation can drop old
 // raw captures. This is what lets Junior know what he's already studied so it stops re-researching his
