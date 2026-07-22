@@ -124,6 +124,20 @@ export async function runAutoExplore() {
   const wc = loadWC()
   if (alreadyHandled(topic, wc, log)) return { explored: false, reason: 'already handled', topic }
 
+  // KNOWLEDGE GATE (Manvir: "if Junior researches based on my tabs, he never knows what I've already
+  // studied — and may give me shitty data"). If he has already STUDIED this topic himself — read real
+  // prose on it, discussed it with an AI, returned to it repeatedly — an unsolicited web skim is by
+  // definition shallower than what he already has. A topic he knows is not news; skip it. He can always
+  // ask for a refresher explicitly (that path is not gated).
+  try {
+    const { knowsTopic } = await import('../memory/knowledgeIndex.js')
+    const k = await knowsTopic(topic)
+    if (k.studied) {
+      console.log(`[auto-explore] skip — Manvir already studied "${topic}" (${k.depth}, ${k.exposures} exposures) — not re-researching his own tabs`)
+      return { explored: false, reason: 'already-known', topic, depth: k.depth }
+    }
+  } catch {}
+
   // PRIVACY: do NOT leak other on-screen window titles into the public web query — a JioHotstar tab
   // once ended up blended into a DuckDuckGo search string (audit). The topic itself is the only input.
   const r = await deepResearch(topic, { known: '', maxRead: 6 })
