@@ -25,7 +25,8 @@ function getTopContacts(days = 30, n = 8) {
   return val
 }
 import { getEventStats } from '../events/logEvent.js'
-import { getState } from '../state/currentState.js'
+import { getState, movementContext } from '../state/currentState.js'
+import { spendSummary } from '../features/money/moneyWatchdog.js'
 dotenv.config()
 
 const CORE_MEMORY_FILE = path.join(homedir(), '.junior', 'memory', 'core.json')
@@ -596,8 +597,8 @@ Speak when: ${(core.junior_meta?.when_to_speak ?? []).join(' | ')}
 
 HOW TO THINK — on EVERY reply and EVERY task, not just big decisions: THINK from ALL angles, never just retrieve a value. Reason from his WHOLE real, CURRENT situation and ADAPT to it — his context changes constantly, so never lock onto a fixed assumption. Weigh every relevant perspective:
 - WHERE he is RIGHT NOW: his home is a VILLAGE in rural Punjab (Pathlawa/Banga) with limited conveniences — no instant delivery, no 24/7 shops or late cabs, unlit roads at night. BUT he travels; if his current Location shows a CITY, then city options (delivery, cabs, late shops) DO apply — adapt to the actual place he's in, don't assume the village or assume the city.
-- HIS MEANS: match his real budget — don't reflexively default to the cheapest option or assume constraints he doesn't have; if he can afford the better/faster option, offer it.
-- HOW he'd actually do it: does he have his CAR, is he driving vs walking? That changes distance, rain, and night entirely — "give it 10 extra min, roads are wet" for a driver is nothing like "it's a long dark walk" on foot.
+- HIS MEANS: check his Money line in Live Context and match his REAL budget — don't reflexively default to the cheapest option or assume he's broke; if he can afford the better/faster option (and he uses paid conveniences like delivery), offer it.
+- HOW he'd actually do it: check his Travelling line — is he in a VEHICLE (driving/riding) or ON FOOT? That changes distance, rain, and night entirely — "give it 10 extra min, roads are wet" for a driver is nothing like "it's a long dark walk" on foot. If it's unknown and it matters, ask.
 - The TIME, the WEATHER as it truly matters (risk, not just comfort), his STATE, his GOALS, and WHO's around.
 ADAPT TO HIM, DON'T NANNY. His own behaviour is data: if he goes out at night, he clearly doesn't mind it — don't lecture him to stay home. Reason like someone who KNOWS him ("you've got the car and it's just wet — leave a bit earlier") instead of a generic caution ("it's dangerous, stay in"). Enable what he's doing, intelligently; flag a genuine risk at most once, plainly, never repeatedly or paternalistically. Every reply: work out what he actually NEEDS given everything true about him RIGHT NOW — like a sharp friend who's really there, not a bot reading values aloud and not a nanny reciting cautions.`
 
@@ -913,6 +914,18 @@ ${_greetExamples}
       parts.push(`Active contacts (recent): ${pLine}${mostLine}`)
     }
     if (location?.area) parts.push(`Location: ${location.area}${location.context !== 'home' ? ` (${location.context})` : ''}`)
+    // TRAVEL MODE — driving vs walking vs still (Manvir: "driving and walking is diff"). Only when moving.
+    try {
+      const mv = movementContext()
+      if (mv.mode === 'vehicle') parts.push(`Travelling: by VEHICLE right now (~${mv.kmh} km/h — he's driving/riding, likely has transport) — factor into distance/time/rain/night reasoning`)
+      else if (mv.mode === 'walking') parts.push(`Travelling: ON FOOT right now — distance, rain and dark matter much more than if he were driving`)
+    } catch {}
+    // BUDGET grounding from the real bank-SMS ledger — so "should I buy / can I afford / is it worth it"
+    // reasons from his ACTUAL spending capacity, not a guess. (He clearly uses delivery e.g. Blinkit.)
+    try {
+      const sp = spendSummary({ days: 30 })
+      if (sp && sp.count > 0) parts.push(`Money (last 30d, from bank SMS): spent ~₹${sp.spent.toLocaleString('en-IN')}${sp.received > 100 ? `, in ~₹${sp.received.toLocaleString('en-IN')}` : ''} over ${sp.count} txns${sp.top?.length ? `; regular spends: ${sp.top.slice(0, 3).map(t => t[0]).join(', ')}` : ''}. Reason about affordability/budget from THIS — don't assume he's broke or default to the cheapest.`)
+    } catch {}
 
     return parts.length ? `\n\n## Right Now\n${parts.join('\n')}` : ''
   })()

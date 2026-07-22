@@ -393,6 +393,35 @@ export function latestUserLocationContext({ maxAgeMs = 6 * 60 * 60 * 1000 } = {}
   return 'unknown'
 }
 
+// Recent TRAVEL MODE from real location pings — "is he moving by vehicle vs on foot vs still?" (Manvir:
+// driving vs walking changes the whole calculus). Drops the simulator's foreign ghost pings, needs two
+// real pings inside a recent window. Returns {mode:'stationary'|'walking'|'vehicle'|'unknown', kmh, area}.
+export function movementContext({ windowMs = 12 * 60 * 1000 } = {}) {
+  let home = null
+  try { home = JSON.parse(fs.readFileSync(HOME_COORDS_FILE, 'utf8')) } catch {}
+  try {
+    const lines = fs.readFileSync(`${JUNIOR_DIR}/mobile_events.jsonl`, 'utf8').trim().split('\n')
+    const now = Date.now()
+    const pts = []
+    for (let i = lines.length - 1; i >= 0 && pts.length < 6; i--) {
+      let o; try { o = JSON.parse(lines[i]) } catch { continue }
+      const loc = o.location
+      if (!loc || loc.lat == null || loc.lon == null) continue
+      const ts = new Date(o.ts || o.sampledAt).getTime()
+      if (!ts || now - ts > windowMs) break
+      if (home && home.lat != null && haversineKm(loc.lat, loc.lon, home.lat, home.lon) > 3000) continue  // sim/foreign ghost
+      pts.push({ lat: loc.lat, lon: loc.lon, ts, area: loc.area })
+    }
+    if (pts.length < 2) return { mode: 'unknown', kmh: null, area: pts[0]?.area || null }
+    const a = pts[0], b = pts[pts.length - 1]
+    const km = haversineKm(a.lat, a.lon, b.lat, b.lon)
+    const hrs = Math.abs(a.ts - b.ts) / 3600000
+    const kmh = hrs > 0 ? km / hrs : 0
+    const mode = kmh < 2 ? 'stationary' : kmh < 10 ? 'walking' : 'vehicle'  // <2 absorbs GPS jitter
+    return { mode, kmh: Math.round(kmh), area: a.area || null }
+  } catch { return { mode: 'unknown', kmh: null, area: null } }
+}
+
 export function updateEmails(emailSummary) {
   if (!emailSummary) return
   updateState('emails', { ...emailSummary, updatedAt: new Date().toISOString() })
