@@ -166,7 +166,7 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
     const q = (blk || []).find(b => b && b.type === 'question' && Array.isArray(b.options))
     if (q) {
       const { recordDecision } = await import('./decisions.js')
-      recordDecision({ question: q.question || clean, text: clean, topic, title: opts.title || 'Junior', options: q.options })
+      recordDecision({ question: q.question || clean, text: clean, topic, title: title || 'Junior', options: q.options })
     }
   } catch {}
 
