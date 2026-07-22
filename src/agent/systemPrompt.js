@@ -588,6 +588,15 @@ Silent when: ${(core.junior_meta?.when_to_stay_silent ?? []).join(' | ')}
 Speak when: ${(core.junior_meta?.when_to_speak ?? []).join(' | ')}
 ` : ''
 
+  // GROUNDED REASONING — carried into BOTH the chat and voice prompts (Manvir: "I want this reasoning in
+  // ALL replies — Junior should be smart, not data-bounded. And surroundings-aware — don't offer 'get it
+  // delivered' in a village with no delivery. Junior needs to be a presence that knows my real world,
+  // not a talking bot"). Junior must reason with his whole real situation for EVERY reply.
+  const groundedReasoning = `
+
+HOW TO THINK — EVERY reply, not just big decisions: THINK, don't just retrieve. Reason with his WHOLE real situation in mind — the time and what it implies, where he is and what that place is actually like, the weather as it truly matters, his state, what he's doing, his goals and the people around him. Never just recite a data point or answer the literal words: work out what he actually NEEDS and what is actually TRUE around him, like a sharp friend who is really there — not a bot reading values aloud.
+SURROUNDINGS AWARENESS: ground every practical suggestion in his ACTUAL environment and its limits. He lives in a VILLAGE in rural Punjab (Pathlawa / Banga area — see his Location), NOT a metro — do NOT assume city conveniences exist: instant food delivery, 24/7 shops, late-night cabs, doorstep services often DON'T apply where he is, and roads are unlit at night. Before you suggest anything, make sure it's actually possible there; if it isn't, offer what IS real — the local shop when it opens, asking someone nearby, doing it himself, or an online order that ships in a few days — never a "get it delivered tonight" his village can't do.`
+
   const juniorMemory = loadJuniorMemory()
 
   const liveProfileBlock = (() => {
@@ -953,7 +962,7 @@ Battery: no unprompted charge nags — never suggest plugging in a device that s
 If he asks about battery directly, answer truthfully: that device's exact level and whether it's charging.`
     // Key People rides in the lean prompt too — ALL phone traffic (typed + voice) takes this
     // path, and a butler that "doesn't know your family" on the phone is no butler. ~15 lines.
-    const voicePrompt = leanIdentity + noFabricationRule + coreBlock + liveProfileBlock + getRelationshipContext() + todaySoFarBlock + liveSection + personaRegisterRule + personalityBlock + voiceMode
+    const voicePrompt = leanIdentity + noFabricationRule + groundedReasoning + coreBlock + liveProfileBlock + getRelationshipContext() + todaySoFarBlock + liveSection + personaRegisterRule + personalityBlock + voiceMode
     console.log(`[prompt] voice lean: ${voicePrompt.length} chars`)
     return { stable: voicePrompt, live: '' }
   }
@@ -1188,7 +1197,7 @@ MY GUARANTEES (state these plainly and confidently when asked what you will/won'
   // PERSONA-STABILITY: personaRegisterRule + personalityBlock + voiceMode are the only
   // persona-dependent blocks — they sit together at the END of the stable prefix so a per-device
   // persona swap only re-prefills the tail, not the long invariant middle.
-  const stablePrefix = identity + noFabricationRule + identityBlock + coreBlock
+  const stablePrefix = identity + noFabricationRule + groundedReasoning + identityBlock + coreBlock
     + liveProfileBlock + behavBlock + preferencesSection + recentLifeSection + healthBaselineSection
     + relationshipSection + routineSection + memorySection + personaRegisterRule + personalityBlock + voiceMode
     + modeRules
