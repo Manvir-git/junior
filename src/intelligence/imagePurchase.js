@@ -95,6 +95,32 @@ export async function startImagePurchase({ goal, product }) {
 export async function maybeBindAnswer(msg) {
   const p = getPending()
   if (!p || !looksLikeAnswer(msg)) return null
+  // ARBITER (fixes the hijack: a stale purchase-clarify swallowing an unrelated command — "ignore Amrit's
+  // chat on WhatsApp" got bound to a Baby-G research). The brittle NEW_COMMAND_RE misses most phrasings, so
+  // ask the semantic router: if this is a DISTINCT actionable command (a different capability, confidently),
+  // RELEASE the pending and let it route normally. A genuine clarification (a fragment / vague) stays bound.
+  try {
+    const words = msg.trim().split(/\s+/).length
+    // Cheap fallback (used when the router is unavailable/times out): a real clarification is a SHORT spec/
+    // budget fragment ("for gaming", "under 5000"). An obvious instruction/command — strong markers, or a
+    // long sentence — is NOT a purchase answer.
+    const CHEAP_UNRELATED = /\b(whatsapp|instagram|won'?t look|don'?t look|do not look|stop looking|ignore .*\bchat\b|from now on|no longer|remind me|show me|pull up|open \w|turn (on|off)|call \w|text \w|message \w|play \w)\b/i.test(msg) || words > 8
+    let r = null
+    try { const { classifyIntent } = await import('../agent/intentRouter.js'); r = await classifyIntent(msg) } catch {}
+    let release = false
+    if (r && r.capability && r.capability !== 'error') {
+      const DISTINCT = new Set(['ott_play', 'music_play', 'media_control', 'in_page_action', 'screen_read', 'screen_control', 'device_control', 'device_query', 'reminder_set', 'calendar_query', 'email', 'message_send', 'web_display', 'web_action', 'people_query', 'memory_recall', 'health_query', 'money_query', 'habit_capture', 'news', 'reasoning_advice'])
+      const longInstruction = r.capability === 'general_chat' && CHEAP_UNRELATED
+      release = (r.confidence ?? 0) >= 0.6 && (DISTINCT.has(r.capability) || longInstruction)
+    } else {
+      release = CHEAP_UNRELATED   // router down → obvious-instruction heuristic
+    }
+    if (release) {
+      clearPending()
+      console.log(`[imagePurchase] released pending — "${msg.slice(0, 40)}" is a distinct command (${r?.capability || 'heuristic'}), not a purchase answer`)
+      return null
+    }
+  } catch {}
   clearPending()
   const { runTask } = await import('../agent/taskRunner.js')
   const { deliver } = await import('../utils/deliver.js')

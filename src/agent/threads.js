@@ -305,6 +305,86 @@ export async function restoreThreadById(id) {
   return await switchTo(id)
 }
 
+// ── AUTO-THREADING on CONTEXT SHIFT ──────────────────────────────────────────────────────────────
+// Junior threads by CONTEXT, not on a command. Before answering, decide whether the new message opens a
+// NEW topic vs continues the live one; on NEW, park the old topic (resumable) and start fresh. The
+// DECISION is the local model's — words can't tell context ("carry an umbrella" ⊃ "weather") — and it's
+// ALWAYS fed Junior's own last message so "yes"/"her"/"it" resolve. A wrong call self-heals: the old
+// topic is parked (never lost) and matchParkedTopic() restores it the instant it's referenced again.
+
+// A bare answer to Junior's question is ALWAYS a continuation — never park, and skip the model.
+function isShortAnswer(msg) {
+  const m = String(msg || '').toLowerCase().replace(/[.!?,]+/g, '').trim()
+  if (!m || m.split(/\s+/).length > 3) return false
+  return /^(yes|yeah|yep|yup|ya|sure|ok|okay|okey|k|fine|alright|alrighty|right|correct|of course|no|nope|nah|na|not really|idk|i dont know|dunno|maybe|perhaps|possibly|whatever|whatever you think|either|both|neither|first|second|third|the (first|second|third|last) one|that one|this one|do it|go ahead|please do|yes please|cancel|stop|nvm|never mind|thanks|thank you|cool|great|nice|perfect|sounds good)$/.test(m)
+}
+
+// Cheap CONTINUE signals that let us SKIP the ~500ms model call (a false "continue" is cheap + self-heals):
+// a short answer, a deictic/follow-up opener, or ANY distinctive-word overlap with the recent turns. This
+// is NOT word-matching to DETECT a shift (which fails on no-overlap follow-ups) — it only fast-paths the
+// obvious-continue case; genuinely NO-overlap messages still go to the model, which is where the semantic
+// judgment actually matters (both real shifts and word-free follow-ups land there).
+function likelyContinuation(msg, priorTurns) {
+  if (isShortAnswer(msg)) return true
+  if (/^(?:and|also|but|so|then|what about|how about|why|how|more|another|the same|same|instead|actually|it|that|this|they|them|those|these|wait|continue|go on|explain|plus|too|again|he|she|her|him|his|its|their)\b/i.test(String(msg).trim())) return true
+  const rWords = new Set(tokens(priorTurns.slice(-4).map(m => m.content).join(' ')).filter(w => w.length > 3 && !STOP.has(w)))
+  const mWords = tokens(msg).filter(w => w.length > 3 && !STOP.has(w))
+  return mWords.some(w => rWords.has(w))
+}
+
+// The model judge: CONTINUE vs NEW. Semantic; think:false (E4B silently burns its token cap otherwise).
+// Defaults to 'continue' on any doubt/error — better to miss a split than wrongly break a live topic.
+export async function classifyContextShift(message, priorTurns) {
+  if (isShortAnswer(message)) return 'continue'
+  const ctx = validTurns(priorTurns || []).slice(-6)
+    .map(m => `${m.role === 'user' ? 'User' : 'Junior'}: ${String(m.content).replace(/\s+/g, ' ').slice(0, 200)}`).join('\n')
+  if (!ctx) return 'continue'
+  const prompt = `Recent conversation:\n${ctx}\n\nNew message from User: "${String(message).trim()}"\n\n` +
+    `Is the new message a CONTINUATION of the recent conversation (a follow-up, clarification, an answer to ` +
+    `Junior's question, or a related request — even if it uses different words or pronouns like he/she/it/they), ` +
+    `or a NEW, unrelated topic or task?\nReply with exactly one word: CONTINUE or NEW.`
+  try {
+    const { MODELS, OLLAMA_URL } = await import('../constants.js')
+    const r = await fetch(OLLAMA_URL + '/api/generate', {
+      method: 'POST',
+      body: JSON.stringify({ model: MODELS.GEMMA, prompt, stream: false, think: false, keep_alive: '10m',
+        options: { temperature: 0, num_predict: 10 } }),
+      signal: AbortSignal.timeout(4000),
+    })
+    const raw = ((await r.json())?.response ?? '').trim()
+    return (/\bnew\b/i.test(raw) && !/\bcontinu/i.test(raw)) ? 'new' : 'continue'
+  } catch { return 'continue' }
+}
+
+// Called AFTER the user message is in state.conversation but BEFORE the agent answers. On a topic shift,
+// parks the PRIOR turns as a thread and resets the slate to just this message (so the new topic gets a
+// clean context). Returns { shifted, title }. Gated so most turns pay nothing.
+export async function maybeAutoThread(message) {
+  try {
+    const { loadState, saveState } = await import('./state.js')
+    const st = loadState()
+    const conv = validTurns(st.conversation || [])
+    const last = conv[conv.length - 1]
+    const currentIsLast = last && last.role === 'user' && String(last.content).trim() === String(message || '').trim()
+    const prior = currentIsLast ? conv.slice(0, -1) : conv
+    if (prior.filter(m => String(m.content || '').trim().length > 3).length < 2) return { shifted: false }  // nothing to park
+    if (likelyContinuation(message, prior)) return { shifted: false }                                        // cheap continue → no model
+    if ((await classifyContextShift(message, prior)) !== 'new') return { shifted: false }
+    // Park the prior topic; keep the current message as the new slate's opener.
+    const store = read()
+    const parkTurns = validTurns(prior.slice(-40))
+    const t = { id: uid(), createdAt: iso(), accessCount: 1, title: titleFrom(parkTurns), summary: summaryFrom(parkTurns), turns: parkTurns, lastActive: iso() }
+    store.threads[t.id] = t; store.activeId = null; decay(store); write(store)
+    // EMPTY the slate — saveState only honors the intentional clear on an empty write (a non-empty write
+    // gets union-merged with disk and resurrects the parked turns). The current message is passed to the
+    // agent as its argument, and the next syncChatContext re-adds it to the fresh thread from the chat log.
+    st.conversation = []
+    saveState(st, null, { clearingConversation: true })
+    console.log(`[threads] auto-park on context shift → "${t.title}"; fresh slate for "${String(message).slice(0, 40)}"`)
+    return { shifted: true, title: t.title }
+  } catch (e) { console.warn('[threads] maybeAutoThread failed:', e.message); return { shifted: false } }
+}
+
 export function listThreads() {
   const store = read()
   return Object.values(store.threads)

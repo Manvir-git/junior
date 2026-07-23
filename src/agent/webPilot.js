@@ -721,16 +721,43 @@ export async function runWebTask(goal, { startUrl = null, onLog = () => {} } = {
   // these fresh; only INFO lookups (marks, weather) get the replay fast-path.
   const isActionGoal = /\b(play|watch|stream|buy|order|purchase|add to (?:cart|bag)|book|checkout|sign ?in|log ?in|press play|resume|download)\b/i.test(goal)
 
-  let ctx, page
+  let ctx, page, usingReal = false
   try {
-    fs.mkdirSync(PROFILE_DIR, { recursive: true })
-    ctx = await pw.chromium.launchPersistentContext(PROFILE_DIR, {
-      channel: 'chrome',   // Manvir's real Chrome (the app), not bundled chromium
-      headless: false, viewport: { width: 1280, height: 900 },
-      args: ['--disable-blink-features=AutomationControlled'],
-    })
+    // PREFER Manvir's REAL, signed-in Chrome (his session, his tabs, VISIBLE) over the isolated
+    // automation profile — his rule: "use real chrome, visible". Attach over CDP into a NEW tab so
+    // his other tabs are untouched. relaunch:false = NEVER surprise-quit his Chrome mid-task; we only
+    // attach if the debug port is already up (established once, deliberately). Port down → fall through
+    // to the automation profile exactly as before (no regression). The proxy ctx below only ever closes
+    // the TASK TAB, never his browser (realChrome.js: "Caller must NOT close the browser — it's his").
+    try {
+      const { ensureDebugChrome, getRealChromePage } = await import('../tools/realChrome.js')
+      const dbg = await ensureDebugChrome({ relaunch: false })
+      if (dbg.ok) {
+        const rc = await getRealChromePage()
+        const taskPage = await rc.ctx.newPage()
+        page = taskPage
+        ctx = {
+          _real: true,
+          pages: () => { try { return taskPage.isClosed() ? [] : [taskPage] } catch { return [] } },
+          newPage: () => rc.ctx.newPage(),
+          addCookies: (...a) => rc.ctx.addCookies(...a),
+          close: async () => { try { if (!taskPage.isClosed()) await taskPage.close() } catch {} },
+        }
+        usingReal = true
+        log('driving your real Chrome — signed-in profile, visible (new tab)')
+      }
+    } catch (e) { log(`real-chrome attach unavailable → automation profile (${e?.message || e})`) }
+
+    if (!usingReal) {
+      fs.mkdirSync(PROFILE_DIR, { recursive: true })
+      ctx = await pw.chromium.launchPersistentContext(PROFILE_DIR, {
+        channel: 'chrome',   // Manvir's real Chrome (the app), not bundled chromium
+        headless: false, viewport: { width: 1280, height: 900 },
+        args: ['--disable-blink-features=AutomationControlled'],
+      })
+      page = ctx.pages()[0] || await ctx.newPage()
+    }
     _activeCtx = ctx
-    page = ctx.pages()[0] || await ctx.newPage()
     // Capture file downloads (Overleaf LaTeX, PDFs, CSVs…) → ~/Downloads, remembered so a
     // download-goal can report the real saved path as its success condition.
     page.on('download', async (dl) => {
@@ -748,7 +775,7 @@ export async function runWebTask(goal, { startUrl = null, onLog = () => {} } = {
     // REUSE the user's OWN logged-in Chrome session for this site (injected before any navigation): no login
     // form, no OTP, and the real cookies walk past anti-bot that blocks a fresh browser. Silent no-op if the
     // one-time access grant isn't set or they're not signed in there → the flow just falls back to maybeLogin.
-    try { const { injectChromeSession } = await import('../tools/chromePasswords.js'); await injectChromeSession(ctx, entryUrl, log) } catch {}
+    if (!usingReal) try { const { injectChromeSession } = await import('../tools/chromePasswords.js'); await injectChromeSession(ctx, entryUrl, log) } catch {}
 
     // ── FAST PATH: replay a known playbook (INFO goals; TAUGHT routes always — he showed us
     // the exact hands, so the replay IS the task, action or not) ──
@@ -781,6 +808,24 @@ export async function runWebTask(goal, { startUrl = null, onLog = () => {} } = {
     log(`exploring: "${goal}"`)
     const recorded = [{ action: 'goto', value: entryUrl }]
     await page.goto(entryUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }); await page.waitForTimeout(1500)
+
+    // PER-STATE ESCALATION (reliability is per-step, not per-site): if the page Junior actually landed on
+    // is an anti-bot / stripped / challenge STATE that the headless browser can't get past, escalate THIS
+    // task to the real screen (anti-bot-proof, real session). Decided fresh from the current state every
+    // run — no whole-site pin, because most of a site works headless and only some states don't.
+    if (!usingReal) try {
+      const probe = await page.evaluate(() => ({ els: document.querySelectorAll('a,button,input,select,textarea,[role=button]').length, txt: (document.body?.innerText || '').slice(0, 800) })).catch(() => null)
+      if (probe) {
+        const { isBlockedOrStripped } = await import('../tools/screen/executionRouter.js')
+        if (isBlockedOrStripped(probe.txt, probe.els)) {
+          log(`${domainOf(entryUrl)} served a blocked/stripped page to the headless browser — escalating to your real Chrome`)
+          try { await reclaimProfile() } catch {}
+          const { runWebTask: screenWebTask } = await import('../tools/screen/computerUse.js')
+          const sr = await screenWebTask(goal, { startUrl: entryUrl, onLog: log })
+          return { ok: !!sr?.ok, status: sr?.ok ? 'done' : (sr?.status || 'stuck'), message: sr?.message || sr?.answer || `Ran "${goal}" on your real Chrome (the headless one was blocked).`, answer: sr?.answer, keepOpen: true, escalated: 'screen' }
+        }
+      }
+    } catch (e) { log('block-probe skipped: ' + (e?.message || e)) }
 
     const loginState = await maybeLogin(page, log)
     if (loginState === 'no_creds') {

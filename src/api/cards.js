@@ -222,6 +222,12 @@ export function sleepAnswer() {
   // and the phone-signal fallback is an estimate too. Never call an estimate "measured sleep".
   const measured = last.measured !== false && last.source !== 'schedule' && last.source !== 'phone-estimate'
   const verb = measured ? 'slept' : 'were in bed for'
+  // Don't call a DAYTIME sleep "last night". If they woke in the morning (4–11:59 AM) it was an
+  // overnight sleep; otherwise it's their most-recent sleep, labelled honestly by its real timing.
+  const istHour = (iso) => { try { return parseInt(new Date(iso).toLocaleString('en-US', { hour: 'numeric', hour12: false, timeZone: 'Asia/Kolkata' }), 10) } catch { return null } }
+  const wh = istHour(last.end)
+  const nightly = wh != null && wh >= 4 && wh < 12
+  const s = _clock(last.start), e = _clock(last.end)
   let line
   if (sessions && sessions.length > 1) {
     // More than one sleep logged — spell out each session (fragmented sleep is the point).
@@ -229,16 +235,19 @@ export function sleepAnswer() {
       const a = _clock(x.start), b = _clock(x.end)
       return a && b ? `${a}–${b} (${_hm(x.minutes)})` : _hm(x.minutes)
     })
-    line = `You ${verb} ${_hm(last.minutes)} total across ${sessions.length} sessions last night: ${parts.join(', ')}`
+    line = `You ${verb} ${_hm(last.minutes)} total across ${sessions.length} sessions${nightly ? ' last night' : ' in your last sleep'}: ${parts.join(', ')}`
     const woke = sessions.length - 1
     line += woke >= 2
       ? `. Waking ${woke} times and re-sleeping fragments your rest — that hurts sleep quality even when the hours add up.`
-      : `. You woke once and slept again — one broken night, worth keeping an eye on.`
-  } else {
+      : `. You woke once and slept again — one broken stretch, worth keeping an eye on.`
+  } else if (nightly) {
     line = `You ${verb} ${_hm(last.minutes)} last night`
-    const s = _clock(last.start), e = _clock(last.end)
     if (s && e) line += ` — ${s} to ${e}`
     line += '.'
+  } else {
+    line = `Your last sleep was ${_hm(last.minutes)}`
+    if (s && e) line += ` — ${s} to ${e}`
+    line += measured ? ' — a daytime sleep, not overnight.' : '.'
   }
   if (!measured) {
     line += last.source === 'schedule'

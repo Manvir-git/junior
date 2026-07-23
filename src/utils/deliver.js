@@ -100,6 +100,24 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
   // subject (person/story) per day, and per-category daily caps so a single theme can't own the
   // day whatever topic label the LLM invented. Transactional asks skip all of it — asking for
   // the same login twice is legitimate, not a nag.
+
+  // DOUBLE-SPEAK GUARD (Manvir: "Junior speaks 2 times"): if this exact text was JUST returned as the
+  // current /command's own reply, the phone already spoke it — pushing it through deliver() too speaks it
+  // twice (logs it as both 'proactive' and 'assistant'). Suppress. Runs even for transactional deliveries
+  // (the shop/product/image handlers deliver their result AND it echoes as the command reply). Narrow
+  // window + exact match, so a genuinely-repeated later proactive message still goes through.
+  try {
+    const lc = global._lastCommandReply
+    if (lc && lc.text && lc.text === clean && (Date.now() - lc.at) < 12000) {
+      console.log(`[deliver] suppressed double (already the command reply): "${clean.slice(0, 50)}…"`)
+      return 'double-command-reply'
+    }
+    // Record what we're about to speak so the /command reply path can BLANK an identical reply (the other
+    // timing: a handler deliver()s DURING processing, then returns the same text → the phone would speak it
+    // again). server.js checks global._lastDelivered before returning the reply.
+    global._lastDelivered = { text: clean, at: Date.now() }
+  } catch {}
+
   if (!isTxn) {
     try {
       const { isDuplicateDelivery, deliveryFatigue, alreadyToldInChat, recordDelivery } = await import('../recommendations/proactiveDedup.js')

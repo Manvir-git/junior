@@ -469,6 +469,27 @@ app.post('/command', auth, async (req, res) => {
         }) + '\n')
       } catch {}
       if (ms > 4000) console.log(`[latency] slow /command ${ms}ms: "${message.slice(0, 40)}"`)
+      // DOUBLE-SPEAK FIX: if a handler already deliver()'d this exact text during processing (deliver()
+      // speaks + shows it), BLANK the command reply so the phone doesn't speak it a second time. Otherwise
+      // mark it as the command's own so deliver() suppresses a later duplicate (the other timing).
+      const spokenReply = (body && typeof body.reply === 'string') ? body.reply : ''   // real reply, for the metric
+      try {
+        const ld = global._lastDelivered
+        if (spokenReply.trim() && ld && ld.text === spokenReply && (Date.now() - ld.at) < 12000) {
+          console.log(`[command] reply already delivered — blanking to avoid double-speak: "${spokenReply.slice(0, 40)}…"`)
+          body = { ...body, reply: '', alreadyDelivered: true }
+        } else if (spokenReply.trim()) {
+          global._lastCommandReply = { text: spokenReply, at: Date.now() }
+        }
+      } catch {}
+      // RELIABILITY METRIC — classify this command (semantic router, accuracy signal) + record whether the
+      // reply looks like success/failure (reliability signal) + latency. Uses the REAL reply (even if
+      // blanked for the phone). Fire-and-forget, never blocks. Off with JUNIOR_INTENT_SHADOW=0.
+      if (process.env.JUNIOR_INTENT_SHADOW !== '0' && body && !body.ignored && spokenReply) {
+        import('../agent/reliabilityMetric.js')
+          .then(m => m.recordCommandOutcome({ cmd: message.trim(), reply: spokenReply, ms, errored: !!body.error }))
+          .catch(() => {})
+      }
       return _json(body)
     }
   }

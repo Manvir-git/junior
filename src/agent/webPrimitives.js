@@ -29,13 +29,21 @@ export async function searchOnSite(page, { searchUrl = null, searchSel = null, q
       return true
     } catch (e) { log(`search URL failed (${e.message}) — trying the box`) }
   }
-  const sel = searchSel || 'input[type=search], input[placeholder*="Search" i], [role=searchbox]'
+  const sel = searchSel || 'input[type=search], input[placeholder*="Search" i], input[name*="search" i], input[id*="search" i], [role=searchbox], [contenteditable=true][aria-label*="search" i]'
   let box = page.locator(sel).first()
   if (!(await box.isVisible({ timeout: 2500 }).catch(() => false))) {
-    // search may hide behind an icon/trigger
-    for (const t of ['[aria-label*="search" i]', 'a[href*="search" i]', 'button:has([class*="search" i])']) {
+    // Search often hides behind a nav item/icon that either reveals a box OR navigates to a search page
+    // (e.g. a "Search" left-nav link). Click each candidate, WAIT for navigation/render, then re-scan —
+    // the earlier 900ms-no-wait missed sites that route search to its own page. Universal, no hardcoding.
+    const triggers = ['[aria-label*="search" i]', 'a[href*="search" i]', 'button[class*="search" i]',
+      'button:has([class*="search" i])', 'a:has-text("Search")', 'button:has-text("Search")', 'nav >> text=/^\\s*search\\s*$/i']
+    for (const t of triggers) {
       const el = page.locator(t).first()
-      if (await el.isVisible({ timeout: 600 }).catch(() => false)) { await el.click({ force: true }).catch(() => {}); await page.waitForTimeout(900); break }
+      if (!(await el.isVisible({ timeout: 500 }).catch(() => false))) continue
+      await el.click({ force: true }).catch(() => {})
+      await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {})
+      await page.waitForTimeout(1300)
+      if (await page.locator(sel).first().isVisible({ timeout: 2000 }).catch(() => false)) break
     }
     box = page.locator(sel).first()
     if (!(await box.isVisible({ timeout: 1500 }).catch(() => false))) { log('no search box found'); return false }

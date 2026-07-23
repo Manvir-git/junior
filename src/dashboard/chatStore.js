@@ -33,7 +33,16 @@ export function loadNotifications(limit = 50) {
   } catch { return [] }
 }
 
+let _lastAppend = { content: '', at: 0 }
 export function appendMessage(role, content, meta = {}) {
+  // FEED DEDUP (Manvir: "Junior speaks 2 times"): the same reply can arrive twice back-to-back — a handler
+  // deliver()s it (→ 'proactive') and the command path also logs it (→ 'assistant') — showing two identical
+  // bubbles. Drop the second (never a real 'user' repeat; tight window; exact match).
+  const now = Date.now()
+  if (content && role !== 'user' && content === _lastAppend.content && (now - _lastAppend.at) < 15000) {
+    return { role, content, ts: new Date().toISOString(), deduped: true }
+  }
+  _lastAppend = { content, at: now }
   const entry = {
     role,
     content,

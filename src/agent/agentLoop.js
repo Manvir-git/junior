@@ -1150,6 +1150,29 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
         return `I don't have a commitment matching that on my list — nothing to drop.`
       }
     }
+    // ── CONVERSATION RECALL — "what did we talk about / discuss recently?", "what were we discussing?"
+    // → answer from OUR recent chat, NOT web/news. (The fact-check "did …" pattern below used to grab
+    // "did WE talk about" and web-search "we talk about recently" — random news. This intercepts first.)
+    if (/\bwhat\s+(?:did|were|have|was|are|'?ve)\s+we\s+(?:been\s+)?(?:talk|talking|discuss|discussing|chat|chatting|say|saying|cover|covering|go(?:ing)?\s+over|on\s+about)\b/i.test(nMsg)
+        || /\b(?:remind\s+me\s+)?what\s+we\s+(?:talk|discuss|chat)\w*\s+about\b/i.test(nMsg)
+        || /\bwhat\s+(?:was|were)\s+(?:we|our)\s+(?:last\s+)?(?:conversation|chat|discussion|talk)\b/i.test(nMsg)) {
+      try {
+        const fsm = await import('fs'); const os = await import('os'); const pth = await import('path')
+        const file = pth.join(os.homedir(), '.junior', 'mobile_chat.jsonl')
+        const lines = fsm.readFileSync(file, 'utf8').trim().split('\n').slice(-80).reverse()
+        const seen = new Set(); const topics = []
+        for (const l of lines) {
+          try {
+            const o = JSON.parse(l)
+            const t = (o.topic || '').trim()
+            if (t && t.length > 2 && !seen.has(t.toLowerCase()) && !/^(chat|general|misc|conversation|smalltalk)$/i.test(t)) { seen.add(t.toLowerCase()); topics.push(t) }
+          } catch {}
+          if (topics.length >= 6) break
+        }
+        if (topics.length) return `Recently we've talked about:\n${topics.map(t => `• ${t}`).join('\n')}\n\nWant to pick any of those back up?`
+        return `Nothing much has stuck from our recent chats that I've kept a clear thread on — what's on your mind?`
+      } catch (e) { console.error('[agent] recall gate:', e.message) }
+    }
     // ── NEWS — deterministic Google News fetch, BROAD: bare headlines, topic news
     // ("news on/about/regarding X", "fetch news on this", "any updates on X"), and
     // fact-check phrasings ("find out if X is true", "is it true that X"). The model
@@ -1162,7 +1185,7 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
       let topic = null, factCheck = null
       // FACT-CHECK — every phrasing: "find out if X", "is it true that X", "is X true/real/legit",
       // "check/confirm if X", "did X happen", "any truth to X", "verify/fact-check X", "true or not".
-      const fc = msg.match(/\b(?:find\s+out\s+(?:if|whether)|is\s+it\s+true\s+(?:that\s+)?|is\s+(?:it|this|that)\s+(?:true|real|correct|legit|accurate|fake|false)\s*(?:that\s+)?|fact[\s-]?check|verify\s+(?:that\s+|if\s+|whether\s+)?|confirm\s+(?:that\s+|if\s+|whether\s+)?|check\s+(?:if|whether)|any\s+truth\s+(?:to|in)|did\s+(?!i\b|you\b)|is\s+there\s+any\s+truth\s+(?:to|in))(.{2,90}?)(?:\s+(?:is|are|was|were)\s+(?:true|real|correct|legit|happening|happened))?[\s,]*(?:true\s+or\s+not|real\s+or\s+not)?\s*\??\s*$/i)
+      const fc = msg.match(/\b(?:find\s+out\s+(?:if|whether)|is\s+it\s+true\s+(?:that\s+)?|is\s+(?:it|this|that)\s+(?:true|real|correct|legit|accurate|fake|false)\s*(?:that\s+)?|fact[\s-]?check|verify\s+(?:that\s+|if\s+|whether\s+)?|confirm\s+(?:that\s+|if\s+|whether\s+)?|check\s+(?:if|whether)|any\s+truth\s+(?:to|in)|did\s+(?!i\b|you\b|we\b)|is\s+there\s+any\s+truth\s+(?:to|in))(.{2,90}?)(?:\s+(?:is|are|was|were)\s+(?:true|real|correct|legit|happening|happened))?[\s,]*(?:true\s+or\s+not|real\s+or\s+not)?\s*\??\s*$/i)
       if (fc && fc[1] && fc[1].trim().length > 2) factCheck = fc[1].trim().replace(/^(?:that|the|if|whether)\s+/i, '')
       // TOPIC NEWS — "news on/about/regarding/around X", "fetch/get/show latest news on X",
       // "what's happening/going on/new with X", "any updates/developments on X", "latest on X".
@@ -1213,6 +1236,56 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
         return `Here's the gist:\n${rows.slice(0, 3).map(r => `• ${r.title}`).join('\n')}`
       }
       return `I couldn't pull fresh headlines just now — I'll have them next time you ask, or in your next brief.`
+    }
+    // ── HABIT-GOAL CAPTURE (opt-in coach, in HIS words) — "I want to fix my sleep / change my food
+    // habits / keep my room clean / work on fitness". Capture the goal + adapt and hold him to it (with
+    // his OK) — NOT a data dump. Must precede the sleep/health info gates (which would otherwise grab
+    // "fix my SLEEP" and just report numbers). Scoped: needs an intent phrase AND a real habit DOMAIN,
+    // so "fix this bug" / "change the theme" / "sleep timer" fall through untouched.
+    {
+      const wantsChange = /\b(?:i\s+(?:want|wanna|need|gotta|would\s+like|have)\s*(?:to)?|i'?m\s+(?:trying|going)\s+to|help\s+me|let'?s|i\s+should)\b/i.test(nMsg)
+        && /\b(fix|change|improve|work\s+on|build\s+(?:a|the|better)|start|stop|quit|cut\s+(?:down|back)|reduce|sort\s+out|get\s+better|be\s+better|keep|maintain|develop|adopt)\b/i.test(nMsg)
+      const notHabit = /\b(bug|code|error|theme|timer|app|setting|volume|password|file|display|issue)\b/i.test(nMsg)
+      const DOMAINS = [
+        [/\b(sleep|bed\s?time|wake\s?up|neend|sleeping\s+schedule|sleep\s+schedule)\b/i, 'sleep', 'sleep', 'in bed by 12, up by 8'],
+        [/\b(food|eat|eating|diet|junk|meal|nutrition|water\s+intake)\b/i, 'food', 'eating', 'home-cooked, no late-night junk'],
+        [/\b(fitness|gym|workout|work\s?out|exercise|running?|steps|weight|get\s+fit|be\s+active)\b/i, 'fitness', 'fitness', '8k steps or a workout a day'],
+        [/\b(room|tidy|desk|my\s+space|the\s+mess|keep\s+.*clean)\b/i, 'room', 'keeping your space clean', 'tidy the desk daily'],
+        [/\b(study|studies|read(?:ing)?|learn(?:ing)?|course|revise|revision|dsa|leetcode)\b/i, 'study', 'studying', '2 focused hours a day'],
+        [/\b(screen\s?time|phone\s+use|scroll(?:ing)?|instagram|reels|doomscroll|social\s?media)\b/i, 'screen', 'screen time', 'under 2h of scrolling'],
+        [/\b(spend(?:ing)?|money|save|saving|budget)\b/i, 'money', 'spending', 'a monthly budget'],
+      ]
+      const hit = (wantsChange && !notHabit) ? DOMAINS.find(([re]) => re.test(nMsg)) : null
+      if (hit) {
+        const [, domain, label, example] = hit
+        try {
+          const { addHabitGoal } = await import('../memory/habitGoals.js')
+          addHabitGoal({ goal: userMessage.trim().slice(0, 160), domain })
+          console.log(`[agent] habit-capture → ${domain}`)
+        } catch (e) { console.error('[agent] habit-capture error:', e.message) }
+        return `Got it — I'll help you with your ${label}, and hold you to it (with your OK). What's the target you want to hit — e.g. ${example}? Tell me and I'll track it, nudge you when it's time, and flag honestly when you're slipping.`
+      }
+    }
+    // ── KNOWLEDGE MODEL — "what have I been studying / reading / learning lately?" → answer from the
+    // LEARNED topic-knowledge (built from screen dwell), NOT web search or raw notes. This is the whole
+    // point of the model: know what he's already gone deep on. Dwell filter (≥3 min) drops page-title noise.
+    if (/\bwhat\s+(?:have|did|was|'?ve)\s+i\s+(?:been\s+)?(?:study|studie?d|studying|read|reading|learn|learning|research\w*|working\s+on|into|looking\s+(?:at|into))\b/i.test(nMsg)
+        || /\bwhat\s+(?:am|was|have)\s+i\s+(?:been\s+)?into\b/i.test(nMsg)) {
+      try {
+        const { knowledgeSummary } = await import('../memory/knowledgeIndex.js')
+        const items = (knowledgeSummary({ max: 40, kind: 'learning', floor: 'skimmed' }) || [])
+          .filter(t => (t.minutes || 0) >= 3)
+          // strip browser/app tab-title noise ("… - Claude - Google Chrome", "… | YouTube") to the real topic
+          .map(t => ({ ...t, label: String(t.topic).replace(/\s*[-–—|]\s*(?:claude|chatgpt|gemini|new chat|google chrome|chrome|safari|youtube|google search|google)\b.*$/gi, '').trim() }))
+          .filter(t => t.label.length > 2 && !/^(new chat|untitled|google|home|dashboard)$/i.test(t.label))
+          .sort((a, b) => (b.minutes || 0) - (a.minutes || 0))
+          .slice(0, 6)
+        if (items.length) {
+          const lines = items.map(t => `• ${t.label} — ${t.minutes}m${t.depth ? `, ${t.depth}` : ''}`)
+          return `From the time you've actually spent on things, lately you've been into:\n${lines.join('\n')}\n\nWant me to pull what's new on any of these since you last looked?`
+        }
+        return `I haven't clocked clear deep-reading time on a specific topic recently — mostly building. If you tell me what you're digging into, I'll start tracking it.`
+      } catch (e) { console.error('[agent] knowledge gate:', e.message) }
     }
     // ── SLEEP — answer from the SAME health_history the chart shows, BROAD. COMPARE
     // phrasings get a real week-vs-week comparison, not the same last-night line.
@@ -2476,6 +2549,13 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   // (weak) tool-calling — this is the step-decomposition approach: code does the hard part,
   // the model just writes the answer over real data. Fixes "I don't have a tool for that".
   const RESEARCH_RE = /\b(research|look up|find out|search (for|the web|online)|google it|check (for|the latest|online)|how much (does|do|is|are|did|has|have|would)|what'?s the (price|cost|latest)|latest (news|price|prices|trend|trends|on)|hiring trends?|job (listing|trend|market|opening)|trends? (in|for|of)|compare prices|news (on|about)|going rate|current price)\b/i
+  // SIMPLE single-value / current-events questions: a QUICK one-search answer, NOT the 5-aspect deep
+  // pipeline (a "how much does X cost" took 156s through the aspect fan-out). Also catches the
+  // current-events asks RESEARCH_RE missed (sports scores, "who won", release dates) so they actually
+  // hit a web search instead of the model shrugging "I don't have live scores".
+  const SIMPLE_FACT_RE = /\b(how much (?:does|do|is|are|much)|what'?s the (?:price|cost|rating|imdb)|price of|cost of|rating of|imdb (?:rating|score)|who (?:won|scored|is winning)|score of|result of|did .* (?:win|lose|beat)|when (?:is|was|does|did|will).*(?:release|come out|out)|release date of|box office)\b/i
+  // Signals a genuinely multi-faceted ask → keep the full deep pipeline even if a simple phrase matched.
+  const DEEP_SIGNAL_RE = /\b(compare|versus|\bvs\b|best|top \d|options for|pros and cons|which (?:is|one)|thoroughly|deep ?dive|everything about|full (?:picture|breakdown))\b/i
 
   // ── Job-search gate: LIVE listings with application links (deterministic, code does the work) ──
   // "Find job roles for me, cities - i prefer banglore, pune, hydrabad" went to a tool-less general
@@ -2524,17 +2604,20 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
     } catch (e) { console.error('[agent] research→action error:', e.message) }
   }
 
-  if (!hasActiveSession && !hasPendingEmail && !hasPendingFileList && RESEARCH_RE.test(effectiveMessage)) {
+  const isSimpleFact = SIMPLE_FACT_RE.test(effectiveMessage) && !DEEP_SIGNAL_RE.test(effectiveMessage)
+  if (!hasActiveSession && !hasPendingEmail && !hasPendingFileList && (RESEARCH_RE.test(effectiveMessage) || isSimpleFact)) {
     // "Know the space first": decompose into aspects → search each angle → synthesize with
     // verified/not-verified labels. This is what makes EVERY info ask behave like the
     // restaurant example (names + dishes + reviews + timings), not just recommend-shaped ones.
+    // BUT a simple single-value/current-events question gets ONE aspect (fast ~one search), not five —
+    // "how much does X cost" doesn't need Retailer/Discounts/Refurb/Regional angles taking 156s.
     try {
       const { aspectResearch } = await import('./aspectResearch.js')
       // Live "working" steps stream to the app while the research runs (Claude-style visibility).
       const onStep = async (s) => {
         try { const { broadcastSSE } = await import('../api/server.js'); broadcastSSE({ type: 'work_step', text: s }) } catch {}
       }
-      const r = await aspectResearch(effectiveMessage, { onStep })
+      const r = await aspectResearch(effectiveMessage, { maxAspects: isSimpleFact ? 1 : 5, onStep })
       if (r.reply) {
         console.log(`[agent] research gate → aspect pipeline (${r.aspects?.join(', ')})`)
         if (rich) rich.blocks.push({
@@ -4486,6 +4569,29 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
       }
     } catch (e) { console.log('[wc] in-page action gate:', e?.message) }
 
+    // ── DISPLAY INTENT — "show me / pull up / bring up X [on my screen]" → OPEN the live page in his REAL
+    // Chrome so he SEES it (must run BEFORE the learned-task gate, which otherwise parses "...on screen" as
+    // "open X on site=screen" → a random screen.co.jp). Even a fact like a score goes here — the live
+    // scorecard beats a static number (updates, tappable). A bare "what's the score" (no show-me) stays a
+    // fast spoken answer via the earlier gates. Named site → its URL; else a Google search (renders live
+    // scores/weather/stocks inline). Earlier gates already own news/weather/files/emails/etc.
+    try {
+      const disp = m.match(/^\s*(?:show me|pull up|bring up|open up|let me see|lemme see|put up|display)\s+(?:the\s+|my\s+|a\s+|some\s+|today'?s\s+|live\s+|latest\s+|current\s+)*(.+?)\s*(?:on\s+(?:my\s+|the\s+)?screen)?\s*$/i)
+      const what = disp?.[1]?.trim().replace(/[?.!]+$/, '').replace(/\s+on\s+(?:my\s+|the\s+)?screen$/i, '').trim()
+      const onScreen = /\bon\s+(?:my\s+|the\s+)?screen\b/i.test(m)
+      const LIVE_INFO = /\b(scores?|scorecard|match(?:es)?|innings|wickets?|standings?|results?|leaderboard|fixtures?|weather|forecast|prices?|stocks?|shares?|rankings?|schedule|lineup|odds|table)\b/i
+      const NOT_DISPLAY = /^(?:screen|mac|desktop|emails?|inbox|mail|calendar|events?|files?|folders?|photos?|pictures?|screenshots?|messages?|dms?|reminders?|notes?|music|songs?|playlist|video|movie|trailer|episode|battery|wifi|steps|sleep|it|this|that|him|her|them)\b/i
+      if (what && what.length >= 2 && what.length <= 60 && !NOT_DISPLAY.test(what) && (onScreen || LIVE_INFO.test(what))) {
+        const { resolveSiteUrl, isKnownSite } = await import('../tools/resolveSite.js')
+        const siteWord = what.replace(/^the\s+/i, '').trim()
+        const url = isKnownSite(siteWord) ? await resolveSiteUrl(siteWord) : `https://www.google.com/search?q=${encodeURIComponent(what)}`
+        try { const cp = await import('child_process'); cp.execFile('open', ['-a', 'Google Chrome', url], () => {}) } catch {}
+        setFocus(wc, `show ${what}`); saveWC(wc)
+        console.log(`[wc] display-intent: "${what}" → ${url}`)
+        return `Pulling up ${what} on your screen.`
+      }
+    } catch (e) { console.log('[wc] display-intent gate:', e?.message) }
+
     // ── LEARNED web task (learn-by-watching): consult the recorded lessons FIRST. A command Junior was
     // shown once → REPLAY that route (deterministic, drives the real Chrome, RE-GROUNDS every button via
     // the AX helper so it survives moved/renamed UI), parameterized to the values in the words — never
@@ -4555,7 +4661,7 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
     // PRIMARY: a known streaming site is named → this is a movie/show request. Pull the title by
     // removing the verbs/site/connector words. Handles "play X on zee5", "on zee5 play X", "watch X zee5".
     const siteHit = m.match(STREAM_SITE_RE)
-    if (siteHit && /\b(play|watch|stream|open|dekh|laga|chala)\w*/i.test(m)) {
+    if (siteHit && /\b(?:play|watch|stream|open|start|resume|put\s?on|dekh|laga|chala)\w*/i.test(m)) {
       const siteWord = siteHit[1].replace(/\s+/g, '')
       const title = m
         .replace(STREAM_SITE_RE, ' ')
@@ -4563,13 +4669,24 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
         .replace(/\b(on|in|at|using|the|a|an|my|movie|film|show|episode|series|use|please|pls|for me|hun|na)\b/gi, ' ')
         .replace(/[,.!?"']/g, ' ').replace(/\s+/g, ' ').trim()
       if (title.length >= 2) {
-        const startUrl = await resolveSiteUrl(siteWord, { streaming: true })
-        const dom = (() => { try { return new URL(startUrl).hostname.replace(/^www\./, '') } catch { return siteWord } })()
-        const { startWebTask } = await import('./webPilot.js')
-        await startWebTask(`On ${dom}, find the movie "${title}" and play it — search for it, open the title, and press play. If a login is needed, ask for it.`, { startUrl })
+        const home = await resolveSiteUrl(siteWord, { streaming: true })
+        const dom = (() => { try { return new URL(home).hostname.replace(/^www\./, '') } catch { return siteWord } })()
+        // HAND-OFF rail (NO HARDCODE): DRM players refuse to play in the automation browser, so playOnOtt
+        // resolves the title's watch URL by READING the live page (universal searchOnSite + openBestResult —
+        // no baked-in URLs/selectors), then opens it in his REAL Chrome, which plays. Survives UI change.
+        ;(async () => {
+          try {
+            const { playOnOtt } = await import('./ottPlay.js')
+            const r = await playOnOtt(title, siteWord, { onLog: s => console.log(`[ott] ${title}: ${s}`) })
+            const { deliver } = await import('../utils/deliver.js')
+            await deliver(r.message, { topic: 'web task', title: '🎬 Junior' })
+          } catch (e) {
+            try { const { deliver } = await import('../utils/deliver.js'); await deliver(`Couldn't put on "${title}" — ${String(e?.message).slice(0, 80)}.`, { topic: 'web task', title: '🎬 Junior' }) } catch {}
+          }
+        })()
         setFocus(wc, `play ${title}`); saveWC(wc)
-        console.log(`[wc] streaming gate: "${title}" on ${dom} (${startUrl})`)
-        return `On it — opening ${dom} and getting "${title}" playing. First time takes a moment while I find the way around the site; I'll ask for your login if it's needed (and read the OTP from your Messages), and tell you the moment it's on.`
+        console.log(`[wc] streaming gate (hand-off): "${title}" on ${dom}`)
+        return `On it — finding "${title}" on ${dom} by reading the site, then opening it in your Chrome ready to play. One sec; I'll confirm the moment it's up (or tell you honestly if I can't).`
       }
     }
 

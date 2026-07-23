@@ -202,7 +202,7 @@ const SIG_LINE = /(Error|Exception|ECONN|ETIMEDOUT|ENOENT|EPIPE|Unhandled|Cannot
 // MediaRemote framework nowplaying-cli needs, so its poll ETIMEDOUTs permanently — a code fix
 // can't un-restrict it either, and each escalation just re-runs a repair that cannot succeed.
 // Detect → warn, never critical.
-const NOISY_LOGS = new Set(['junior-tunnel-error.log', 'junior-ollama-error.log', 'junior-nowplaying-error.log'])
+const NOISY_LOGS = new Set(['junior-tunnel-error.log', 'ollama-error.log', 'junior-nowplaying-error.log'])
 // BENIGN lines — not even worth counting. "context canceled" / proxy-drop is a CLIENT hanging
 // up mid-request (phone backgrounded, network switch): routine with mobile clients, not a fault.
 // These were the "same error every day" alerts Manvir kept receiving — noise, never actionable.
