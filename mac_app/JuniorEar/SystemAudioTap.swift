@@ -178,7 +178,7 @@ final class SystemAudioTap {
         watchdog = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
             guard let self, self.running else { return }
             // If an output device is active but we've had only zeros for >6s, the 26.x regression hit.
-            if Date().timeIntervalSince(self.lastNonZeroAt) > 6 { self.rebuild("zero-run watchdog") }
+            if Date().timeIntervalSince(self.lastNonZeroAt) > 12 { self.rebuild("zero-run watchdog") }
         }
     }
 

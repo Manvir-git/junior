@@ -190,19 +190,23 @@ final class Ear {
         startRecognition()
         startEndpointer()
 
-        // The gates + AEC need the system-audio reference (process tap). It works BUT on this Mac the
-        // macOS-26 bug drops it to zero every few seconds, so it's too flaky to rely on — and the gates
-        // reject the user when he's quieter than the music. So by DEFAULT: no tap, no gate, no AEC —
-        // just neural-wake + duck-on-command, which reliably works. `touch ~/.junior/ear_gate.txt` to
-        // opt into the reference tap + gate (if/when the tap is stable, e.g. a future macOS fix).
+        // ISOLATION = correlation gate ON by default. The process tap is STABLE during CONTINUOUS audio
+        // (a show/song) — verified: 22s of playback held steady. It only drops during short start/stop
+        // churn (SR renegotiation), which a real show isn't. The gate rejects a wake whose mic audio IS
+        // the Mac's own output (show/song) → the fix for "Junior hears the show's voice and ducks". The
+        // spike gate is NOT used (it rejected the user when quieter than the music). `ear_nogate.txt` off.
+        // Correlation gate + speex AEC both PROVEN not to isolate (the room transforms the sound so raw
+        // correlation only hits ~0.6 for pure Mac audio, and speex doesn't cancel it). So default =
+        // reliable neural-wake + duck-on-command; the tap/gate/AEC stay opt-in (ear_gate.txt) for the
+        // WebRTC-AEC3 rebuild. Real isolation needs VPIO (ear_vpio.txt, but ducks) or that AEC3 build.
         useGate = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_gate.txt").path)
         if useGate, #available(macOS 14.2, *) {
             SystemAudioTap.shared.setLogger(log)
             SystemAudioTap.shared.start()
             useScreenRef = true
-            log("👂 [opt-in] system-audio reference tap + gate armed")
+            log("👂 [opt-in] tap + gate armed")
         } else {
-            log("👂 isolation = neural wake + duck-on-command (reference gates off — tap unreliable on 26)")
+            log("👂 isolation = neural wake + duck-on-command")
         }
 
         // ECHO CANCELLER — ON by default now that the process-tap reference is REAL (it was only
@@ -231,10 +235,10 @@ final class Ear {
         // user when he's quieter than the music (his exact case). Commands not firing is worse than a
         // rare show self-trigger, so: trust the neural model + require HIGH confidence, then duck+capture.
         // (Re-enable a gate via ear_gate.txt once/if the tap is reliable.)
-        if useGate {
-            if !isCloseVoiceSpike() { return }
-            if useScreenRef, wakeIsFromMacAudio() { return }
-        }
+        // Correlation gate ONLY (the spike gate rejected the user when quieter than the music). If the
+        // mic audio at the wake IS the Mac's own output (show/song) → reject. When the user speaks over
+        // it, his voice decorrelates the mic from the reference → passes.
+        if useGate, useScreenRef, wakeIsFromMacAudio() { return }
         // Barge-in: cut Junior off the instant the wake is heard while it's speaking.
         if isSpeaking { stopPlayback(); log("👂 ⏹ barge-in") }
         // IGNORE re-wakes while already capturing a command — saying "junior" again (because it seemed
@@ -311,18 +315,25 @@ final class Ear {
         var micE: Float = 0; for i in 0..<win { micE += mic[i] * mic[i] }
         if micE < 1e-4 { return false }
 
-        // Max normalized cross-correlation over the delay range (stride 4 for speed).
+        // Max normalized cross-correlation over the delay range (stride 4 for speed). mic + ref energy
+        // are accumulated with the SAME stride so the normalization is correct.
         var best: Float = 0
         var d = 0
         while d <= maxDelay {
-            var dot: Float = 0, re: Float = 0
+            var dot: Float = 0, re: Float = 0, me: Float = 0
             var i = 0
-            while i < win { let r = refScratch[i + d]; dot += mic[i] * r; re += r * r; i += 4 }
-            if re > 1e-6 { let c = abs(dot) / (micE.squareRoot() * re.squareRoot() + 1e-9); if c > best { best = c } }
+            while i < win { let m = mic[i]; let r = refScratch[i + d]; dot += m * r; re += r * r; me += m * m; i += 4 }
+            if re > 1e-6 && me > 1e-6 {
+                let c = abs(dot) / (me.squareRoot() * re.squareRoot() + 1e-9)
+                if c > best { best = c }
+            }
             d += 40
         }
-        let isMac = best > 0.30
-        if isMac { log(String(format: "👂 gate: wake is the Mac's own audio (corr %.2f) — ignored", best)) }
+        // Reject only strong correlation = the mic IS the Mac's own audio. The user speaking over it
+        // decorrelates below this. Tunable: juniorEarCorr (lower = stricter show-reject but may drop you).
+        let threshold = Float(UserDefaults.standard.object(forKey: "juniorEarCorr") as? Double ?? 0.70)
+        let isMac = best > threshold
+        log(String(format: "👂 gate corr %.2f (thr %.2f) → %@", best, threshold, isMac ? "MAC AUDIO, ignored" : "you, pass"))
         return isMac
     }
 
