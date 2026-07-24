@@ -71,6 +71,11 @@ final class Ear {
     private var lastFiredAt = Date.distantPast
     private var busy = false
     private var endTimer: Timer?
+    // CLEAN-TAKE mode: wake heard over loud audio → duck → RESET the recognizer → the next fresh
+    // transcript IS the command (no wake needed in the retake). Fixes the field bug where
+    // "junior skip 30 seconds" over music transcribed as "21" and fired as a garbage command.
+    private var awaitingCommand = false
+    private var awaitUntil = Date.distantPast
 
     func setLogger(_ f: @escaping (String) -> Void) { log = f }
 
@@ -193,16 +198,24 @@ final class Ear {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             if let cur = self.readOutputVolume() { self.preDuckVolume = cur }
-            self.setOutputVolume(max(15, Int(Double(self.preDuckVolume < 0 ? 60 : self.preDuckVolume) * 0.4)))
+            let target = max(15, Int(Double(self.preDuckVolume < 0 ? 60 : self.preDuckVolume) * 0.4))
+            self.setOutputVolume(target)
+            self.log("👂 🔉 ducked \(self.preDuckVolume)% → \(target)% while you speak")
         }
         rearmDuckReset()
     }
     private func unduck() {
         duckResetTimer?.invalidate(); duckResetTimer = nil
+        awaitingCommand = false           // the command window is over either way
         guard ducked else { return }
         ducked = false
         let restore = preDuckVolume
-        if restore >= 0 { DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.setOutputVolume(restore) } }
+        if restore >= 0 {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.setOutputVolume(restore)
+                self?.log("👂 🔊 volume restored to \(restore)%")
+            }
+        }
     }
     private func rearmDuckReset() {
         duckResetTimer?.invalidate()
@@ -282,6 +295,12 @@ final class Ear {
         }.resume()
     }
 
+    // A real command has at least one 3+-letter word — "21" / "with 21" style music-mangled
+    // fragments (the field bug) must never fire at the backend.
+    static func isRealCommand(_ cmd: String) -> Bool {
+        cmd.lowercased().range(of: "[a-z]{3,}", options: .regularExpression) != nil
+    }
+
     private func commandAfterWake(_ transcript: String) -> String? {
         // Slice from the lowercased copy (indices from one string must not index another; commands
         // are case-insensitive anyway).
@@ -298,6 +317,10 @@ final class Ear {
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         if recognizer.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+        // Bias the recognizer toward the wake word + command vocabulary — measurably better wake
+        // recall when music is playing (Siri does the same with contact/media names).
+        req.contextualStrings = [wake, "hey \(wake)", "skip", "play", "pause", "next", "previous",
+                                 "seconds", "volume", "music", "song", "stop", "resume"]
         request = req
         bargedThisUtterance = false
         task = recognizer.recognitionTask(with: req) { [weak self] result, err in
@@ -313,9 +336,32 @@ final class Ear {
                 }
                 // Without AEC the mic hears Junior's own replies — ignore input while speaking.
                 if hasWake, !self.isSpeaking, self.gateAllowsCommand() {
-                    self.duckIfPlaying()   // you're talking to Junior over music → dip so it hears the rest
-                    if let cmd = self.commandAfterWake(t) {
+                    self.duckIfPlaying()
+                    let playingLoud: Bool = {
+                        if #available(macOS 14.4, *) { return SystemAudioTap.shared.isPlayingAudio }
+                        return false
+                    }()
+                    if playingLoud && !self.awaitingCommand {
+                        // The words that RODE ALONG with the wake were transcribed against loud music —
+                        // they're unreliable (field bug: "skip 30 seconds" → "21"). We've just ducked:
+                        // throw the polluted take away, reset the recognizer, and capture the command
+                        // CLEAN. The user simply keeps talking (or repeats) into the ducked quiet.
+                        self.awaitingCommand = true
+                        self.awaitUntil = Date().addingTimeInterval(7)
+                        self.pendingCmd = nil
+                        self.log("👂 wake heard over audio — ducked, taking the command clean…")
+                        self.task?.cancel()   // handler tail restarts recognition fresh
+                    } else if let cmd = self.commandAfterWake(t), Self.isRealCommand(cmd) {
                         if cmd != self.lastFired || Date().timeIntervalSince(self.lastFiredAt) > 6 { self.pendingCmd = cmd }
+                    }
+                }
+                // Clean-take mode: wake already landed; this fresh transcript IS the command.
+                if self.awaitingCommand, !self.isSpeaking, !hasWake, !t.isEmpty {
+                    if Date() < self.awaitUntil {
+                        let cand = t.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+                        if Self.isRealCommand(cand) { self.pendingCmd = cand }
+                    } else {
+                        self.awaitingCommand = false
                     }
                 }
             }
