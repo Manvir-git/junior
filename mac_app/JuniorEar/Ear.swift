@@ -69,13 +69,12 @@ final class Ear {
     private var aec: SpeexAEC?
     private var aecAccum: [Float] = []
 
-    // Raw-mic ring for the CORRELATION GATE (the robust show-rejection that doesn't need the AEC to
-    // work): on a wake we compare the mic to what the Mac is playing — if the mic IS the Mac's audio
-    // (a show/song, high correlation), the wake came from the speakers, not you → reject.
-    private let micRingLen = 24000                     // 0.5s at 48k
-    private var micRing = [Float](repeating: 0, count: 24000)
+    // Raw-mic ring — 2.5s so the reference-free gate can measure the background BEFORE the wake word.
+    private let micRingLen = 120000                    // 2.5s at 48k
+    private var micRing = [Float](repeating: 0, count: 120000)
     private var micRingW = 0
     private let micRingLock = NSLock()
+    private var useScreenRef = false                   // opt-in SCK reference (blanks DRM) — default off
 
     // Recognition
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
@@ -190,11 +189,18 @@ final class Ear {
         startRecognition()
         startEndpointer()
 
-        if #available(macOS 13.0, *) {
+        // NO SCREEN RECORDING by default — ScreenCaptureKit blanks DRM/OTT video (Netflix etc. go
+        // black), and the audio-only process tap is dead on macOS 26 (all-zero buffers). So the
+        // system-audio reference is OFF; isolation is reference-free (mic-energy baseline, below).
+        // `touch ~/.junior/ear_screenref.txt` to opt back into the SCK reference (accepts the DRM
+        // blanking) if ever wanted.
+        useScreenRef = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_screenref.txt").path)
+        if useScreenRef, #available(macOS 13.0, *) {
             SystemAudioTap.shared.setLogger(log)
-            SystemAudioTap.shared.start()   // first run → macOS asks to allow system-audio recording
+            SystemAudioTap.shared.start()
+            log("👂 [opt-in] screen-audio reference ON (will blank DRM video)")
         } else {
-            log("👂 macOS < 14.4 — no system-audio tap; isolation gate off")
+            log("👂 reference-free isolation (no screen recording) — mic-energy baseline gate")
         }
 
         // Echo canceller: OPT-IN (`touch ~/.junior/ear_aec2.txt`). The linear speex canceller couldn't
@@ -219,10 +225,12 @@ final class Ear {
 
     // MARK: - Neural wake fired → barge-in + duck + take the command clean
     private func onNeuralWake(_ conf: Double) {
-        // ROBUST ISOLATION: reject a wake that is actually the Mac's own audio (show/song/its TTS) —
-        // the correlation gate catches it even when the echo canceller doesn't. This is the fix for
-        // "Junior took commands from the show I was watching".
-        if wakeIsFromMacAudio() { return }
+        // ISOLATION, reference-free (the phone's method — no screen recording, no DRM issue): a real
+        // "junior" from YOU is a close-mic transient that SPIKES above the show's steady background; a
+        // "junior" coming out of the speakers sits AT the background level. Reject if there's no spike.
+        if !isCloseVoiceSpike() { return }
+        // Opt-in SCK correlation gate (only if the user accepted the DRM-blanking reference).
+        if useScreenRef, wakeIsFromMacAudio() { return }
         // Barge-in: cut Junior off the instant the wake is heard while it's speaking.
         if isSpeaking { stopPlayback(); log("👂 ⏹ barge-in") }
         // IGNORE re-wakes while already capturing a command — saying "junior" again (because it seemed
@@ -245,6 +253,35 @@ final class Ear {
         let t = task; task = nil; request = nil
         t?.cancel()
         startRecognition()
+    }
+
+    // REFERENCE-FREE ISOLATION (works with NO system-audio capture — no screen recording, no DRM
+    // blanking). Your "junior" is a close-mic transient; it spikes above whatever steady sound the
+    // Mac is playing. A "junior" that IS the show/song sits at the background level → no spike →
+    // rejected. Ported from the phone's baseline-vs-peak logic (how it hears you over car music).
+    private func rmsAgo(_ startAgo: Int, _ endAgo: Int) -> Float {
+        micRingLock.lock(); defer { micRingLock.unlock() }
+        var sum: Float = 0; var n = 0
+        var i = endAgo
+        while i < startAgo && i < micRingLen {
+            let idx = ((micRingW - i) % micRingLen + micRingLen) % micRingLen
+            let v = micRing[idx]; sum += v * v; n += 1
+            i += 1
+        }
+        return n > 0 ? (sum / Float(n)).squareRoot() : 0
+    }
+    private var spikeRatio: Float { Float(UserDefaults.standard.object(forKey: "juniorEarSpike") as? Double ?? 1.6) }
+    private func isCloseVoiceSpike() -> Bool {
+        let word = rmsAgo(24000, 0)          // last ~0.5s (the wake word itself)
+        let base = rmsAgo(120000, 30000)     // 2.5s..0.6s ago (the background before you spoke)
+        if word < 0.004 { return false }     // essentially silence → not a real wake
+        if base < 0.0025 { return true }     // quiet room → nothing competing, accept
+        let ratio = word / base
+        if ratio <= spikeRatio {
+            log(String(format: "👂 gate: no voice spike (%.2fx ≤ %.2f) — that was the Mac's audio, ignored", ratio, spikeRatio))
+            return false
+        }
+        return true
     }
 
     // CORRELATION GATE — the robust "is this the Mac's own audio?" test. Compares the last ~250ms of
