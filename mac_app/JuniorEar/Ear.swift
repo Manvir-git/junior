@@ -75,6 +75,7 @@ final class Ear {
     private var lastFiredAt = Date.distantPast
     private var busy = false
     private var endTimer: Timer?
+    private var recGen = 0   // recognition generation — a cancelled task's handler must not clobber a newer one
     // CLEAN-TAKE mode: wake heard over loud audio → duck → RESET the recognizer → the next fresh
     // transcript IS the command (no wake needed in the retake). Fixes the field bug where
     // "junior skip 30 seconds" over music transcribed as "21" and fired as a garbage command.
@@ -188,17 +189,26 @@ final class Ear {
     private func onNeuralWake(_ conf: Double) {
         // Barge-in: cut Junior off the instant the wake is heard while it's speaking.
         if isSpeaking { stopPlayback(); log("👂 ⏹ barge-in") }
-        // Isolation: a "junior" coming OUT of the speakers (song/call/TTS) sits at bleed level —
-        // require the mic to be clearly louder (you, in the room) before accepting.
-        guard gateAllowsCommand() else { return }
+        // NO energy gate here anymore: the NEURAL MODEL is the isolation — it fired because it heard
+        // the acoustic shape of "junior", and it's trained against hard negatives. The old mic-vs-
+        // bleed gate was dropping real commands whenever the user was quieter than the music (across
+        // the room) — the 7-of-8 miss. A rare false wake from media just wastes a brief duck; the
+        // fragment guard stops any garbage command from firing.
         duckIfPlaying()                 // quiet the music so SFSpeech gets the command clean
         awaitingCommand = true
-        awaitUntil = Date().addingTimeInterval(7)
+        awaitUntil = Date().addingTimeInterval(8)
         pendingCmd = nil
-        lastResultAt = Date()           // don't let a stale transcript endpoint immediately
-        // Reset SFSpeech so the command is transcribed fresh (against the now-ducked audio).
-        task?.cancel()
-        log("👂 wake → listening for your command…")
+        lastResultAt = Date()           // fresh silence clock for the endpointer
+        restartRecognitionNow()         // clean recognizer → the command is transcribed fresh
+        log("👂 wake → say your command…")
+    }
+
+    // Immediately tear down + restart the recognizer (no 0.15s storm delay) so the command after the
+    // wake is captured against a clean, ducked transcript — not appended to pre-wake music garbage.
+    private func restartRecognitionNow() {
+        let t = task; task = nil; request = nil
+        t?.cancel()
+        startRecognition()
     }
 
     // MARK: - Isolation gate
@@ -350,8 +360,10 @@ final class Ear {
                                  "seconds", "volume", "music", "song", "stop", "resume"]
         request = req
         bargedThisUtterance = false
+        recGen += 1
+        let myGen = recGen
         task = recognizer.recognitionTask(with: req) { [weak self] result, err in
-            guard let self else { return }
+            guard let self, myGen == self.recGen else { return }   // a newer recognizer superseded this one
             if let r = result {
                 let t = r.bestTranscription.formattedString
                 if !t.isEmpty { self.lastResultAt = Date() }

@@ -59,22 +59,25 @@ final class MacWakeDetector: NSObject, SNResultsObserving {
     }
     func request(_ request: SNRequest, didFailWithError error: Error) { available = false }
 
-    // 2-WINDOW CONFIRMATION (from the phone's tuning): a real spoken "junior" (~0.5-0.8s word, 0.3s
-    // hop) lands 2-3 strong windows; a music sting / random speech lands one. Fire only on two
-    // ≥threshold windows within 1.0s, with a 2s refractory — far fewer false fires than a lone score.
+    // FIRE FAST — a single near-certain window IS a wake. The phone's strict 2-window rule dropped
+    // tons of real 0.93-1.00 single hits on the Mac mic (field: 1/8 executed). Now: one window ≥0.90
+    // fires immediately; a lower 0.80-0.90 window still needs a 2nd within 1.2s (guards the fuzzy
+    // zone). 1.2s refractory so one word fires once.
+    var fastFireBar = UserDefaults.standard.object(forKey: "juniorWakeFastBar") as? Double ?? 0.90
     private func handleHit(_ conf: Double) {
         let now = Date()
-        if conf >= 0.5 {
-            recentHits.append((now, conf))
-            recentHits.removeAll { now.timeIntervalSince($0.at) > 3 }
-        }
-        let strong = recentHits.filter { now.timeIntervalSince($0.at) <= 1.0 && $0.conf >= confidenceThreshold }
-        guard strong.count >= 2, now.timeIntervalSince(lastFireAt) > 2 else {
-            if conf >= confidenceThreshold { log("👂 wake \(String(format: "%.2f", conf)) — awaiting 2nd window") }
+        recentHits.append((now, conf))
+        recentHits.removeAll { now.timeIntervalSince($0.at) > 3 }
+        guard now.timeIntervalSince(lastFireAt) > 1.2 else { return }
+
+        let single = conf >= fastFireBar
+        let doubled = recentHits.filter { now.timeIntervalSince($0.at) <= 1.2 && $0.conf >= confidenceThreshold }.count >= 2
+        guard single || doubled else {
+            if conf >= confidenceThreshold { log("👂 wake \(String(format: "%.2f", conf)) — awaiting confirm") }
             return
         }
         lastFireAt = now
-        log("👂 ✓✓ wake confirmed (\(String(format: "%.2f", max(conf, strong.map(\.conf).max() ?? conf))))")
+        log("👂 ✓ wake (\(String(format: "%.2f", conf)))")
         onWake?(max(conf, 0.96))
     }
 }
