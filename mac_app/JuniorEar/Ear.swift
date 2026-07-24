@@ -74,7 +74,8 @@ final class Ear {
     private var micRing = [Float](repeating: 0, count: 120000)
     private var micRingW = 0
     private let micRingLock = NSLock()
-    private var useScreenRef = false                   // opt-in SCK reference (blanks DRM) — default off
+    private var useScreenRef = false                   // a system-audio reference is available → gate can run
+    private var useGate = false                        // ear_gate.txt — reference gates (off: tap too flaky here)
 
     // Recognition
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
@@ -189,18 +190,19 @@ final class Ear {
         startRecognition()
         startEndpointer()
 
-        // System-audio reference via the FIXED process tap: DRM-safe (audio HAL, never the screen, so
-        // OTT video stays visible), universal (any output device — speakers/AirPods — no routing),
-        // no duck. Feeds the correlation gate so the Mac's own audio can't trigger Junior — the real
-        // fix for "Junior takes commands from the show". `touch ~/.junior/ear_noref.txt` = no tap.
-        let noRef = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_noref.txt").path)
-        if !noRef, #available(macOS 14.2, *) {
+        // The gates + AEC need the system-audio reference (process tap). It works BUT on this Mac the
+        // macOS-26 bug drops it to zero every few seconds, so it's too flaky to rely on — and the gates
+        // reject the user when he's quieter than the music. So by DEFAULT: no tap, no gate, no AEC —
+        // just neural-wake + duck-on-command, which reliably works. `touch ~/.junior/ear_gate.txt` to
+        // opt into the reference tap + gate (if/when the tap is stable, e.g. a future macOS fix).
+        useGate = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_gate.txt").path)
+        if useGate, #available(macOS 14.2, *) {
             SystemAudioTap.shared.setLogger(log)
             SystemAudioTap.shared.start()
-            useScreenRef = true   // reuse the flag: "a system-audio reference IS available" → arm the correlation gate
-            log("👂 system-audio reference via process tap (DRM-safe, universal) — correlation gate armed")
+            useScreenRef = true
+            log("👂 [opt-in] system-audio reference tap + gate armed")
         } else {
-            log("👂 reference-free (mic-energy spike gate)")
+            log("👂 isolation = neural wake + duck-on-command (reference gates off — tap unreliable on 26)")
         }
 
         // ECHO CANCELLER — ON by default now that the process-tap reference is REAL (it was only
@@ -224,12 +226,15 @@ final class Ear {
 
     // MARK: - Neural wake fired → barge-in + duck + take the command clean
     private func onNeuralWake(_ conf: Double) {
-        // ISOLATION, reference-free (the phone's method — no screen recording, no DRM issue): a real
-        // "junior" from YOU is a close-mic transient that SPIKES above the show's steady background; a
-        // "junior" coming out of the speakers sits AT the background level. Reject if there's no spike.
-        if !isCloseVoiceSpike() { return }
-        // Opt-in SCK correlation gate (only if the user accepted the DRM-blanking reference).
-        if useScreenRef, wakeIsFromMacAudio() { return }
+        // ISOLATION via the reference gates DISABLED by default — on this Mac the process tap drops to
+        // zero constantly (macOS-26 bug) so the reference is unreliable, AND the spike gate rejects the
+        // user when he's quieter than the music (his exact case). Commands not firing is worse than a
+        // rare show self-trigger, so: trust the neural model + require HIGH confidence, then duck+capture.
+        // (Re-enable a gate via ear_gate.txt once/if the tap is reliable.)
+        if useGate {
+            if !isCloseVoiceSpike() { return }
+            if useScreenRef, wakeIsFromMacAudio() { return }
+        }
         // Barge-in: cut Junior off the instant the wake is heard while it's speaking.
         if isSpeaking { stopPlayback(); log("👂 ⏹ barge-in") }
         // IGNORE re-wakes while already capturing a command — saying "junior" again (because it seemed
@@ -342,7 +347,8 @@ final class Ear {
         if aecMode { return }      // VPIO does its own minimal ducking — don't stack osascript on top
         if aec != nil { return }   // AEC handles isolation → NO ducking, full volume always
         guard !ducked else { rearmDuckReset(); return }
-        if #available(macOS 14.2, *) { guard SystemAudioTap.shared.isPlayingAudio else { return } } else { return }
+        // Always duck on a wake (don't gate on the tap's isPlayingAudio — the tap is off by default now).
+        // If nothing is playing, dipping silence to 22% and restoring is a harmless no-op.
         ducked = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
