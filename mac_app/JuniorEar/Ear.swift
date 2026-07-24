@@ -69,6 +69,14 @@ final class Ear {
     private var aec: SpeexAEC?
     private var aecAccum: [Float] = []
 
+    // Raw-mic ring for the CORRELATION GATE (the robust show-rejection that doesn't need the AEC to
+    // work): on a wake we compare the mic to what the Mac is playing — if the mic IS the Mac's audio
+    // (a show/song, high correlation), the wake came from the speakers, not you → reject.
+    private let micRingLen = 24000                     // 0.5s at 48k
+    private var micRing = [Float](repeating: 0, count: 24000)
+    private var micRingW = 0
+    private let micRingLock = NSLock()
+
     // Recognition
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private var request: SFSpeechAudioBufferRecognitionRequest?
@@ -184,14 +192,19 @@ final class Ear {
             log("👂 macOS < 14.4 — no system-audio tap; isolation gate off")
         }
 
-        // OUR echo canceller: ON by default (this is the "100% volume + isolation, no ducking" path
-        // Manvir asked for). `touch ~/.junior/ear_noaec2.txt` to fall back to the duck-on-wake path.
-        let aecDisabled = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_noaec2.txt").path)
-        if !aecMode, !aecDisabled, #available(macOS 14.4, *) {
+        // Echo canceller: OPT-IN (`touch ~/.junior/ear_aec2.txt`). The linear speex canceller couldn't
+        // align the two Core Audio clocks well enough to remove a loud show, so the DEFAULT is the
+        // robust combo instead: CORRELATION GATE (rejects wakes that are the Mac's own audio) + DUCK
+        // ONLY WHILE YOU SPEAK A COMMAND (so your command is captured clean). That's exactly "full
+        // volume always, duck only when I speak, don't obey the Mac's own audio".
+        let aecEnabled = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_aec2.txt").path)
+        if !aecMode, aecEnabled, #available(macOS 14.4, *) {
             aec = SpeexAEC(sampleRate: procFormat.sampleRate)
             aec?.setLogger(log)
             aecAccum.removeAll(keepingCapacity: true)
-            log("👂 echo canceller ON — Mac's own audio cancelled from the mic, 100% volume, no ducking")
+            log("👂 [experimental] echo canceller ON (ear_aec2.txt)")
+        } else {
+            log("👂 isolation = correlation gate + duck-while-you-speak (Mac audio can't trigger commands)")
         }
 
         running = true
@@ -201,6 +214,10 @@ final class Ear {
 
     // MARK: - Neural wake fired → barge-in + duck + take the command clean
     private func onNeuralWake(_ conf: Double) {
+        // ROBUST ISOLATION: reject a wake that is actually the Mac's own audio (show/song/its TTS) —
+        // the correlation gate catches it even when the echo canceller doesn't. This is the fix for
+        // "Junior took commands from the show I was watching".
+        if wakeIsFromMacAudio() { return }
         // Barge-in: cut Junior off the instant the wake is heard while it's speaking.
         if isSpeaking { stopPlayback(); log("👂 ⏹ barge-in") }
         // IGNORE re-wakes while already capturing a command — saying "junior" again (because it seemed
@@ -223,6 +240,40 @@ final class Ear {
         let t = task; task = nil; request = nil
         t?.cancel()
         startRecognition()
+    }
+
+    // CORRELATION GATE — the robust "is this the Mac's own audio?" test. Compares the last ~250ms of
+    // mic against what the Mac played (tap reference) over a delay search (speaker→mic lag). If the
+    // mic is largely explained by the reference → it's the show/song → the wake is NOT you → reject.
+    // Your voice isn't in the Mac's output, so a real "junior" scores low correlation and passes.
+    private var refScratch = [Float](repeating: 0, count: 24000)
+    private func wakeIsFromMacAudio() -> Bool {
+        guard #available(macOS 14.4, *), SystemAudioTap.shared.isPlayingAudio else { return false }
+        let win = 12000            // 250ms
+        let maxDelay = 2400        // up to 50ms speaker→mic
+        var mic = [Float](repeating: 0, count: win)
+        micRingLock.lock()
+        for i in 0..<win { let idx = ((micRingW - win + i) % micRingLen + micRingLen) % micRingLen; mic[i] = micRing[idx] }
+        micRingLock.unlock()
+        SystemAudioTap.shared.latestReference(win + maxDelay, into: &refScratch)
+
+        // Energy of the mic window — if it's basically silent, nothing to reject.
+        var micE: Float = 0; for i in 0..<win { micE += mic[i] * mic[i] }
+        if micE < 1e-4 { return false }
+
+        // Max normalized cross-correlation over the delay range (stride 4 for speed).
+        var best: Float = 0
+        var d = 0
+        while d <= maxDelay {
+            var dot: Float = 0, re: Float = 0
+            var i = 0
+            while i < win { let r = refScratch[i + d]; dot += mic[i] * r; re += r * r; i += 4 }
+            if re > 1e-6 { let c = abs(dot) / (micE.squareRoot() * re.squareRoot() + 1e-9); if c > best { best = c } }
+            d += 40
+        }
+        let isMac = best > 0.30
+        if isMac { log(String(format: "👂 gate: wake is the Mac's own audio (corr %.2f) — ignored", best)) }
+        return isMac
     }
 
     // MARK: - Isolation gate
@@ -250,7 +301,9 @@ final class Ear {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             if let cur = self.readOutputVolume() { self.preDuckVolume = cur }
-            let target = max(15, Int(Double(self.preDuckVolume < 0 ? 60 : self.preDuckVolume) * 0.4))
+            // Deep duck (to ~22%) for the ~2s you're speaking the command, so your voice clearly beats
+            // the show/song bleed and SFSpeech transcribes YOU, not the media. Restores instantly after.
+            let target = max(10, Int(Double(self.preDuckVolume < 0 ? 60 : self.preDuckVolume) * 0.22))
             self.setOutputVolume(target)
             self.log("👂 🔉 ducked \(self.preDuckVolume)% → \(target)% while you speak")
         }
@@ -423,6 +476,10 @@ final class Ear {
             guard let ch = buffer.floatChannelData, n > 0 else { return }
             var peakCh = 0; var peakE: Float = 0
             for c in 0..<chCount { var e: Float = 0; for i in 0..<n { let v = ch[c][i]; e += v*v }; if e > peakE { peakE = e; peakCh = c } }
+            // Feed the raw-mic ring for the correlation gate.
+            self.micRingLock.lock()
+            for i in 0..<n { self.micRing[self.micRingW] = ch[peakCh][i]; self.micRingW = (self.micRingW + 1) % self.micRingLen }
+            self.micRingLock.unlock()
             // Rolling mic level + bleed learning: while the Mac plays and nobody is commanding,
             // whatever the mic picks up IS the speaker bleed — learn it so the gate knows the floor.
             let db = 20 * log10(max(sqrt(peakE / Float(n)), 1e-7))
