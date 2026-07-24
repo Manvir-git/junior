@@ -293,13 +293,20 @@ export function handleControlCommand(text, deviceId = null) {
     return { handled: true, reply: `Everything you control (say "turn off <thing>" / "turn on <thing>"):\n${lines.join('\n')}` }
   }
 
-  // chat exclusion: "don't read my chat with karam" / "stop reading karam's chat"
-  let m = t.match(/(?:don'?t|do not|stop|never)\s+(?:read(?:ing)?|see(?:ing)?|watch(?:ing)?|touch(?:ing)?|dekh(?:na)?)\s+(?:my\s+)?(?:chats?|messages?|convo\w*)\s*(?:with|of|from|wali|de|da|ke)?\s+([a-z][a-z .']{1,30})/i)
+  // chat exclusion: "don't read my chat with karam" / "stop reading karam's chat" / "ignore amrit chat
+  // from now on" / "mute karam's messages". "ignore/mute X (chat)" is a MUTE PREFERENCE — it must land
+  // HERE (stop surfacing that chat), never fall through to the model, which once routed it to a
+  // deleteIMessageChat that tried to DESTROY the conversation. "from now on" / a platform word are just
+  // context and don't affect the capture.
+  let m = t.match(/(?:don'?t|do not|stop|never)\s+(?:read(?:ing)?|see(?:ing)?|watch(?:ing)?|touch(?:ing)?|show(?:ing)?|surfac(?:e|ing)|dekh(?:na)?)\s+(?:me\s+)?(?:my\s+)?(?:chats?|messages?|convo\w*)\s*(?:with|of|from|wali|de|da|ke)?\s+([a-z][a-z .']{1,30})/i)
     || t.match(/(?:leave|chhod)\s+([a-z][a-z .']{1,30})(?:'s)?\s+chats?\s+alone/i)
+    || t.match(/(?:ignore|mute|hide|block)\s+(?:my\s+)?([a-z][a-z.']{1,20})(?:'s)?\s+(?:chats?|messages?|convo\w*|dms?)\b/i)  // "ignore amrit chat", "mute karam's messages"
+    || t.match(/(?:ignore|mute|hide|block|stop\s+(?:showing|surfacing))\s+(?:the\s+)?(?:chats?|messages?|convo\w*)\s+(?:with|of|from|by)\s+([a-z][a-z .']{1,30})/i)  // "ignore chat with amrit"
+    || t.match(/(?:stop|don'?t|do not|never)\s+(?:show(?:ing)?|surfac\w+|read(?:ing)?|bring(?:ing)?\s+up)\s+(?:me\s+)?([a-z][a-z.']{1,20})(?:'s)?\s+(?:chats?|messages?|convo\w*|dms?)\b/i)  // "stop showing me priya's chat"
   if (m) {
-    const name = m[1].replace(/['.]s?$/, '').trim()
+    const name = m[1].replace(/['.]s?$/, '').replace(/\s+(from|on|in)$/i, '').trim()
     excludeChat(name)
-    return { handled: true, reply: `Done — I won't read, summarize, or learn from your chat with ${name}. Say "read ${name}'s chat again" to undo.` }
+    return { handled: true, reply: `Done — I won't read, summarize, surface, or learn from your chat with ${name} from now on. Say "read ${name}'s chat again" to undo.` }
   }
   m = t.match(/(?:read|resume reading|start reading)\s+([a-z][a-z .']{1,30})(?:'s)?\s+chats?\s*(?:again|wapis)?/i)
   if (m && /again|wapis|resume|start/i.test(t)) {

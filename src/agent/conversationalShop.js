@@ -293,9 +293,19 @@ export async function handleShopMessage(message) {
   // While a payment is in flight, the ONLY thing that matters is the in-app approval (with CVV) — don't
   // run the shop classifier over a stray message; just point Manvir at the app.
   if (s.phase === 'paying') return { handled: true, reply: `I'm on the payment — approve it in the app (with your CVV) and I'll finish. Say "cancel" to stop.` }
-  // Escape hatch: a clearly UNRELATED command (play music, book uber…) is NOT hijacked by the shop
-  // session — it passes through to the normal brain, and the session stays alive for later.
-  if (NEW_COMMAND.test(message.trim())) return { handled: false }
+  // UNIVERSAL escape hatch (shared sessionArbiter): a message the semantic router says is a DISTINCT
+  // intent this shop session doesn't own — weather, a message to someone, music, a reminder — is NOT
+  // hijacked; it passes through to the normal brain and the session stays alive for later. Only genuine
+  // shopping continuations (capability 'shop', or a short answer the router can't distinctly classify)
+  // stay bound. Replaces the old NEW_COMMAND verb-regex, which missed most phrasings ("what's the weather
+  // in delhi" was swallowed and answered inside the purchase). The regex stays as the router-down floor.
+  try {
+    const { shouldReleaseSession } = await import('./sessionArbiter.js')
+    const verdict = await shouldReleaseSession(message, { keep: ['shop'] })
+    if (verdict.release) { console.log(`[shop] released message — ${verdict.reason}: "${message.slice(0, 40)}"`); return { handled: false } }
+  } catch {
+    if (NEW_COMMAND.test(message.trim())) return { handled: false }
+  }
   S.appendThread('user', message)
   const pending = s.pending
 

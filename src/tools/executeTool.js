@@ -83,6 +83,18 @@ async function withToolDeadline(fn, name) {
 // Natural, VARIED spoken confirmation for a command queued to a phone — Manvir: the old
 // "📱 Queued on phone: next (id: cmd_…)" was hitty to hear read aloud. Picks one of a few
 // phrasings per action so it doesn't sound canned. No ids, no "queued", just a human confirm.
+// Plain-language confirmation question for a destructive tool (confirm:'always' in contracts.js).
+// Names the specific target from args so the user knows exactly what they're approving.
+function confirmQuestionFor(name, args = {}, contract = null) {
+  if (name === 'deleteIMessageChat') {
+    const who = args.contact || args.name || 'that contact'
+    return `⚠️ Delete your entire conversation with ${who}? This permanently removes the chat and can't be undone. Say "yes" to delete, or "no" to keep it. (If you just want me to stop bringing it up, say "mute ${who}" instead.)`
+  }
+  const note = contract?.note ? ` (${contract.note})` : ''
+  const tgt = args.path || args.contact || args.name || args.key || ''
+  return `⚠️ This is an irreversible action${note}${tgt ? `: ${tgt}` : ''}. Say "yes" to go ahead, or "no" to cancel.`
+}
+
 export function phoneCmdAck(action, query = '') {
   const pick = arr => arr[Math.floor(Math.random() * arr.length)]
   const q = String(query || '').trim()
@@ -168,6 +180,26 @@ async function executeTool(toolCall, userId) {
     const { validateCall } = await import('./contracts.js')
     args = validateCall(name, args).args
   } catch (e) { console.warn('[contract] validateCall failed (ignored):', e.message) }
+
+  // UNIVERSAL DESTRUCTIVE-ACTION GATE. contracts.js declares confirm:'always' on irreversible tools
+  // (deleteIMessageChat — "irreversible deletion"), but NOTHING enforced it, so a misrouted/OVERRIDE-forced
+  // call silently attempted to DELETE a WhatsApp conversation from "ignore amrit chat from now on". Enforce
+  // it at THIS single dispatch chokepoint so no routing mistake anywhere can run an irreversible tool
+  // unconfirmed: stash the exact call + return a plain-language question; the agent-loop confirm gate owns
+  // the next "yes" and re-dispatches with _confirmed set (bypassing this gate). By construction, not by patch.
+  if (!toolCall._confirmed) {
+    try {
+      const { getContract } = await import('./contracts.js')
+      const c = getContract(name)
+      if (c && c.confirm === 'always') {
+        const { setPendingConfirm } = await import('./confirmAction.js')
+        const q = confirmQuestionFor(name, args, c)
+        setPendingConfirm({ kind: `tool:${name}`, args, question: q })
+        console.log(`[contract] destructive "${name}" requires confirmation — asked, NOT executed`)
+        return q
+      }
+    } catch (e) { console.warn('[contract] confirm-gate error (ignored):', e.message) }
+  }
 
   const result = await withToolDeadline(() => dispatchTool(name, args, userId), name)
 

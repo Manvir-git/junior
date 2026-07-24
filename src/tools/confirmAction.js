@@ -29,6 +29,16 @@ export function clearPendingConfirm() { try { fs.unlinkSync(FILE) } catch {} }
 
 // Execute a confirmed action. Returns the plain-language result string.
 export async function executeConfirmed(p) {
+  // GENERIC destructive-tool confirmation (kind "tool:<name>"): the universal confirm gate in
+  // executeTool.js stashed a confirm:'always' tool call — now re-dispatch it with _confirmed set so it
+  // runs exactly once, bypassing the gate. Covers deleteIMessageChat and any future destructive tool
+  // without a bespoke branch here.
+  if (typeof p.kind === 'string' && p.kind.startsWith('tool:')) {
+    const toolName = p.kind.slice(5)
+    const { executeTool } = await import('./executeTool.js')
+    const r = await executeTool({ function: { name: toolName, arguments: JSON.stringify(p.args || {}) }, _confirmed: true }, 'owner')
+    return typeof r === 'string' ? r : String(r)
+  }
   if (p.kind === 'writeFile') {
     const { writeFile } = await import('./files.js')
     await writeFile({ ...p.args, overwrite: true })

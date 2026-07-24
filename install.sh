@@ -86,9 +86,11 @@ step "Starting the model engine"
 # flash attention. These are why repeat commands are fast — see the reliability notes.
 OLLAMA_BIN="$(command -v ollama)"
 if pm2 describe ollama >/dev/null 2>&1; then ok "ollama service already managed"; else
+  # exp backoff + max-restarts: if the port is taken (e.g. Ollama.app is running), fail slow and
+  # loud instead of storming pm2 — a bare restart loop once hit 19M restarts / GBs of logs.
   OLLAMA_NUM_PARALLEL=4 OLLAMA_CONTEXT_LENGTH=16384 OLLAMA_KV_CACHE_TYPE=q8_0 \
   OLLAMA_FLASH_ATTENTION=1 OLLAMA_KEEP_ALIVE=30m \
-    pm2 start "$OLLAMA_BIN" --name ollama -- serve >/dev/null
+    pm2 start "$OLLAMA_BIN" --name ollama --exp-backoff-restart-delay=2000 --max-restarts 50 -- serve >/dev/null
   ok "ollama running as a managed service"
 fi
 # wait for it to answer

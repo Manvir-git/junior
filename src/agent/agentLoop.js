@@ -79,7 +79,7 @@ function resolveMediaCommand(message) {
     // catalog for a song literally called "Right Now" (seen live 2026-07-05).
     /\bwhat'?s?\s+(?:is\s+)?(?:currently\s+)?playing\b/.test(m) ||
     /^(current song|current track|now playing|what song|what track)$/.test(m) ||
-    /what\s+(song|music|track|gaana)\s+(is\s+)?(playing|on|running|chal)/i.test(m) ||
+    /what\s+(song|music|track|gaana)\s+(is\s+)?(?:being\s+|currently\s+)?(play(?:ing|ed)?|on|running|chal)/i.test(m) ||
     /which\s+(song|track)\s+is/i.test(m) ||
     /kya\s+(chal|play)\s+raha/i.test(m) ||
     /konsa\s+(gaana|song)\s+(chal|play)/i.test(m)
@@ -1574,6 +1574,31 @@ function looksLikeFileTask(text) {
     || /\b(how (big|large)|size of|disk usage)\b[^.]{0,30}\b(folder|directory|file)\b/.test(t)
 }
 
+// Force a real web-backed answer for a query. Used by (a) the research gate's single-search fallback
+// and (b) the announce-without-act safety net in the loop, so a reply that PROMISES to look something
+// up but ran no tool is replaced by an actual search result — never the empty promise. Returns the
+// synthesized answer, an honest "backends empty" line, or null if search itself threw.
+async function forcedWebAnswer(query) {
+  try {
+    const { webSearch } = await import('../tools/webSearch.js')
+    const q = String(query || '')
+      .replace(/\b(junior|please|can you|could you|would you|will you|for me|right now|also|btw|bhai|yaar)\b/gi, ' ')
+      .replace(/\s+/g, ' ').trim()
+    let results = await webSearch(q || query)
+    if (!Array.isArray(results) || !results.length) results = await webSearch(query)
+    if (Array.isArray(results) && results.length) {
+      const ctx = results.slice(0, 8).map((r, i) => `${i + 1}. ${r.title}\n${r.snippet}\n${r.url}`).join('\n\n')
+      const answer = await callLLM([
+        { role: 'system', content: 'You are Junior, explaining things to Manvir the way a brilliant, warm teacher would — not a search box. Using ONLY the live web results below, TEACH him: give the direct answer first, then the WHY and the context/trade-offs that matter, in plain conversational language. Use real names, numbers, prices, dates from the results. Match depth to the question. Never invent facts.' },
+        { role: 'user', content: `Question: ${query}\n\nLive web results:\n${ctx}` },
+      ], null, MODEL_MAP.normal, 0.4)
+      return typeof answer === 'string' ? answer : (answer?.content || 'Found results but could not summarize.')
+    }
+    console.warn('[agent] forcedWebAnswer: no web results', results?.error || '(empty)')
+    return "I tried to search the web for that but every search backend came back empty just now — that happens when they're rate-limiting me. Ask me again in a minute and I'll retry, or tell me to go deep and I'll queue a proper background search."
+  } catch (e) { console.error('[agent] forcedWebAnswer error:', e.message); return null }
+}
+
 async function agentLoopCore(userMessage, userId, { send, isVoice = false, signal, onStream, sourceDevice = null, wmNote = null, rich = null } = {}) {
   function checkAbort() {
     if (signal?.aborted) {
@@ -2710,9 +2735,21 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
       const preClass = await classifyIntent(effectiveMessage)
       console.log(`[agent] pre-classify: ${preClass.intent} (${preClass.tier}, ${preClass.latencyMs}ms)`)
       const fastRoute = FAST_ROUTES[preClass.intent]
-      if (fastRoute) {
+      // ROUTER-FIRST FOR AMBIGUITY: a fuzzy classification (T2/T3 tiny-LLM — an 8-intent menu with
+      // no research/recommendation class) may NOT fast-route to a tool-forcing intent. It once
+      // snapped "i want hollywood movies something in my taste" to 'music' → system_media → the
+      // no-tool override force-fired playMusic → AP Dhillon instead of movie recs. Fuzzy 'chat' is
+      // harmless (tier normal forces nothing) and keeps the latency win; fuzzy music/memory/reminder
+      // fall through to the full semantic router classify() below, which got that command right
+      // (research @0.95). Extra guard: even a T1 'music' hit yields when a non-music medium is named.
+      const forcesTools = fastRoute && fastRoute.tier === 'complex'   // system_media/memory/system_calendar
+      const mediumConflict = preClass.intent === 'music'
+        && /\b(movies?|films?|shows?|series|episodes?|documentar(?:y|ies))\b/i.test(effectiveMessage)
+      if (fastRoute && !mediumConflict && (preClass.tier === 'T1' || !forcesTools)) {
         tier   = fastRoute.tier
         intent = fastRoute.intent
+      } else if (fastRoute) {
+        console.log(`[agent] pre-classify ${preClass.intent} (${preClass.tier}${mediumConflict ? ', medium-conflict' : ''}) can't fast-route a fuzzy tool intent — deferring to full router`)
       }
     } catch (e) { console.error('[agent] pre-classify failed:', e.message) }
   }
@@ -3399,6 +3436,26 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
       }
 
       if (!response.tool_calls?.length) {
+        // ANNOUNCE-WITHOUT-ACT / DUPLICATE-REPLY safety net (Manvir's news bug: asked for war detail 4×,
+        // got "…I can pull together what's happening across major fronts…" 4× and never the content). The
+        // tier-gated isHallucination check below skips normal-tier turns entirely — and this failure IS a
+        // normal-tier turn (misrouted 'chat' → tools:[]). This detector inspects Junior's OWN output (no
+        // user-intent regex) regardless of tier: an offer/promise to look-up/pull-together with ZERO tools
+        // run, OR a reply byte-equal to the previous assistant turn, is forced through a real web search.
+        // Length-gated so a COMPLETE answer that happens to contain "I can find…" isn't nuked: an empty
+        // promise/offer is short (the news preambles were ~300 chars); a real deep answer runs long.
+        if (calledTools.size === 0 && content && content.length < 700) {
+          const norm = s => String(s).toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160)
+          const lastAssistant = [...(state.conversation || [])].reverse().find(m => m.role === 'assistant')?.content || ''
+          const announced = /\b(i can (?:pull|gather|put together|compile)|i(?:'ll| will) (?:look|search|check|pull|gather|fetch|find|dig|compile)|let me (?:look|search|check|pull|gather|fetch|find|dig)|pull together|putting together|gather (?:the )?(?:latest|details|information|info))\b/i.test(content)
+          const duplicated = lastAssistant && content.length > 40 && norm(content) === norm(lastAssistant)
+          if ((announced || duplicated) && effectiveMessage) {
+            console.log(`[agent] ${announced ? 'announce-without-act' : 'duplicate-reply'} (tier=${tier}, 0 tools) → forcing real web search`)
+            const forced = await forcedWebAnswer(effectiveMessage)
+            if (forced) { finalResponse = forced; break }
+          }
+        }
+
         const hasCJK = /[一-鿿぀-ヿ]/.test(content)
         const looksLikeStructuredOutput = /^\s*[{.[]/.test(content) && content.includes('"') && content.includes(':')
 
@@ -3879,6 +3936,10 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
 //      deserve multi-source research, and we KEEP the full query so constraints (veg≠vegan) survive.
 const DEEP_TRIGGER = /\b(deep search|go deep|deep[- ]?dive|dig (?:deep|into)|research (?:this|it|that|deeply|thoroughly|everything)|deeply research|explore everything|(?:tell|give) me everything|full (?:breakdown|rundown|research)|everything (?:about|on)|really (?:deep|research)|all the (?:data|info|information)|everything you can|find me all)\b/i
 const RICH_FIND = /\b(find|recommend|suggest|look for|where (?:can|do|to)|which|best|top)\b/i
+// A bare device word (not a website) — module-scoped so BOTH the web-action gate and the buy-gate can
+// test it. It was a block-local const inside the web gate; the buy-gate's reference to it threw
+// "IS_DEVICE is not defined" and silently swallowed every "buy X on <site>" command.
+const IS_DEVICE = /^(the\s+|my\s+)?(mac|macbook|laptop|computer|pc|phone|mobile|speakers?|tv|iphone|ipad|x|13|6s)$/i
 const FIND_NOUN = /\b(restaurants?|cafes?|eateries|diners?|places?|spots?|hotels?|stays?|bars?|pubs?|shops?|stores?|gyms?|clinics?|doctors?|dentists?|products?|laptops?|phones?|headphones?|cameras?|shoes?|sneakers?|clothing|clothes|jackets?|watches?|bags?|things to (?:do|see|eat)|activities|tours?|courses?|gadgets?)\b/i
 // "deep search" (Manvir's keyword) = MAX info, scour everything → always exhaustive.
 const EXHAUSTIVE_RE = /\b(deep search|all the (?:data|info|information)|everything (?:you can|there is|about|on)|all of it|as much as (?:you can|possible)|exhaustive|the deepest|no stone|scour)\b/i
@@ -3940,6 +4001,31 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
       }
     } catch {}
   }
+  // ── FRONT DOOR (router-first, flag-guarded via JUNIOR_ROUTER_FRONTDOOR) ──────────────────────────
+  // The semantic router decides BEFORE the ~40 racing regex gates. A MIGRATED capability at high
+  // confidence routes straight to its handler; everything else returns null and the existing pipeline
+  // below runs UNCHANGED. OFF by default → zero impact until flipped. Session-aware (defers to live
+  // sessions). This is the incremental promotion of the router to the front of routing (#2/#3).
+  if (userId !== 'taskbrain') {
+    try {
+      const { frontDoorRoute } = await import('./frontDoor.js')
+      const fd = await frontDoorRoute(userMessage, { userId })
+      if (fd != null) { console.log('[frontdoor] handled the turn'); return fd }
+    } catch (e) { console.warn('[frontdoor] error (fell through):', e.message) }
+  }
+
+  // ── PRE: "what does this song mean?" — explain the CURRENT track via its lyrics/knowledge, NOT by
+  // transcribing audio (Manvir's insight). Runs before the media gates so "song" isn't grabbed as a play.
+  if (userId !== 'taskbrain') {
+    try {
+      const { isSongMeaningQuery, explainCurrentSong } = await import('../features/media/songMeaning.js')
+      if (isSongMeaningQuery(userMessage)) {
+        const r = await explainCurrentSong(userMessage)
+        if (r) { console.log('[song-meaning] explained current track'); return r }
+      }
+    } catch (e) { console.warn('[song-meaning]', e.message) }
+  }
+
   const wc = loadWC()
   let effective = userMessage
   let bound = null
@@ -3979,8 +4065,13 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
     }
     const foodish = itemIntel && (itemIntel.domain === 'prepared-food' || itemIntel.domain === 'perishable-grocery')
     // START a conversational shop: "buy me the best <X> under <₹Y>", "find me the best <X>", "order a <X>".
-    const wantsShop = !isBehaviourQuestion && !foodish
-      && (/\b(buy|order)\b/i.test(userMessage) || /\b(find|get)\s+(me\s+)?(the\s+)?best\b/i.test(userMessage))
+    // A HARD verb ("buy/order X") is an unambiguous shop. A SOFT "find the best X" is NOT — it also matches
+    // "find the best answer" and, worse, a relayed proactive question ("…find the best answer and tell me
+    // directly", which once started a garbage session that hijacked messages for hours). So the soft branch
+    // is confirmed by the semantic router below before a REAL shopping task is ever launched.
+    const hardBuy = /\b(buy|order)\b/i.test(userMessage)
+    const softBest = /\b(find|get)\s+(me\s+)?(the\s+)?best\b/i.test(userMessage)
+    const wantsShop = !isBehaviourQuestion && !foodish && (hardBuy || softBest)
       && !/\b(uber|cab|ride|taxi|flight|ticket|movie|song|music|video|table|appointment)\b/i.test(userMessage)
     if (!isBehaviourQuestion && foodish && /\b(buy|order)\b/i.test(userMessage)) {
       // Speak the REASON (spoilage/prep) + offer THIS region's right platforms as buttons.
@@ -3996,13 +4087,26 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
         : `${itemIntel.item[0].toUpperCase()}${itemIntel.item.slice(1)} — ${why}, and I don't know the right platforms for your region yet. Give me a minute to look it up, or name one and I'll learn it.`
     }
     if (wantsShop) {
-      const query = userMessage
-        .replace(/^.*?\b(?:buy|order|find|get)\b\s+/i, '')
-        .replace(/^(me\s+)?(the\s+)?(best\s+)?(a\s+|an\s+)?/i, '')
-        .replace(/\bunder\s*₹?\s*[\d,]+.*$/i, '').replace(/\s+(from|on)\s+\w+.*$/i, '').replace(/\bfor me\b/i, '').trim()
-      if (query.length >= 2) {
-        startConversationalShop(query, userMessage).catch(e => console.error('[shop] start:', e.message))
-        return `On it — finding you the best ${query}. I'll message you the moment I've got it. 🛒`
+      // Confirm a SOFT "find the best X" with the semantic router before launching a real shopping task;
+      // a hard "buy/order X" is trusted directly. Router-down on a soft signal → don't launch (safe).
+      let isShop = hardBuy
+      if (!isShop && softBest) {
+        try {
+          const { classifyIntent } = await import('./intentRouter.js')
+          const r = await classifyIntent(userMessage)
+          isShop = r.capability === 'shop' && (r.confidence ?? 0) >= 0.6
+          if (!isShop) console.log(`[shop] soft "find best" is ${r.capability}@${r.confidence} — not a product, not launching`)
+        } catch { isShop = false }
+      }
+      if (isShop) {
+        const query = userMessage
+          .replace(/^.*?\b(?:buy|order|find|get)\b\s+/i, '')
+          .replace(/^(me\s+)?(the\s+)?(best\s+)?(a\s+|an\s+)?/i, '')
+          .replace(/\bunder\s*₹?\s*[\d,]+.*$/i, '').replace(/\s+(from|on)\s+\w+.*$/i, '').replace(/\bfor me\b/i, '').trim()
+        if (query.length >= 2) {
+          startConversationalShop(query, userMessage).catch(e => console.error('[shop] start:', e.message))
+          return `On it — finding you the best ${query}. I'll message you the moment I've got it. 🛒`
+        }
       }
     }
   } catch (e) { console.error('[shop-gate]', e.message) }
@@ -4636,7 +4740,7 @@ async function agentLoopOuter(userMessage, userId, opts = {}) {
     }
 
     const HAS_DEDICATED = /^(youtube|yt|spotify|apple\s*music|gaana|wynk|saavn|jiosaavn)$/i   // own handlers
-    const IS_DEVICE = /^(the\s+|my\s+)?(mac|macbook|laptop|computer|pc|phone|mobile|speakers?|tv|iphone|ipad|x|13|6s)$/i
+    // IS_DEVICE now module-scoped (shared with the buy-gate, which used to throw on it)
     // Known OTT/streaming brands — detect ANYWHERE in the message, not just as a trailing "on X".
     const STREAM_SITE_RE = /\b(zee5|z5|zee\s?5|netflix|hotstar|jio\s?hotstar|prime\s?video|primevideo|amazon\s?prime|sony\s?liv|sonyliv|jio\s?cinema|jiocinema|aha|mx\s?player|mxplayer|chaupal)\b/i
 

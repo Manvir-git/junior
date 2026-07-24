@@ -36,10 +36,10 @@ export const CAPABILITIES = [
   { id: 'email',            desc: 'Check, read, summarize, or reply to email.' },
   { id: 'message_send',     desc: 'Send or draft a message to a PERSON (WhatsApp/iMessage/text): "text mom I\'m late".' },
   { id: 'money_query',      desc: 'Answer about spending/budget/transactions: "how much did I spend this month".' },
-  { id: 'health_query',     desc: 'Answer about health — sleep, steps, heart rate, recovery.' },
-  { id: 'habit_capture',    desc: 'The user wants to START or FIX a habit: "I want to fix my sleep", "help me eat better", "I want to keep my room clean". Capture it as a goal.' },
+  { id: 'health_query',     desc: 'Anything about the user\'s OWN body/health data — sleep, steps, heart rate, recovery. Includes casual REPORTS or questions about how they slept/moved ("how did I sleep", "my sleep was off last night", "meri neend theek nahi si"). A statement about last night\'s sleep is this, NOT habit_capture.' },
+  { id: 'habit_capture',    desc: 'The user states EXPLICIT intent to START or CHANGE/FIX a habit going forward: "I want to fix my sleep", "help me eat better", "I want to keep my room clean". Requires a want-to-change; a mere report of how something went (e.g. "I slept badly") is health_query, not this.' },
   { id: 'memory_recall',    desc: 'Recall PAST conversations or what the user has been studying/reading: "what did we talk about", "what have I been learning".' },
-  { id: 'people_query',     desc: 'Answer about a PERSON the user knows: "what do you know about Karam".' },
+  { id: 'people_query',     desc: 'Anything about a specific PERSON the user knows — facts, or a KINSHIP/relationship question ("what do you know about Karam", "how is Amrit related to me", "who is X to me"). Relationship questions in Hindi/Punjabi ("Amrit meri kii lagdi aa", "X kaun lagta hai mera") are this, not general_chat.' },
   { id: 'news',             desc: 'Get news/headlines on a topic or in general.' },
   { id: 'research',         desc: 'Deep, multi-source research or planning: "research the best laptops under 80k", "compare X and Y", "plan a 3-day trip".' },
   { id: 'plan_task',        desc: 'A multi-step LOCAL/computer task — files, compute, run a command, chain actions: "write X to a file then show me", "make a QR code", "screenshot and save it".' },
@@ -51,15 +51,31 @@ const stripThought = (s) => String(s).replace(/<\|?channel\|?>thought[\s\S]*?<\/
 
 // Classify a command into ONE capability (+ confidence + extracted params). Constrained pick from the
 // registry — validated against the known ids, defaults to general_chat on anything off-menu.
+// Resolve whatever the model put in "capability" back to a real id: an exact id, OR a menu number
+// ("11" / "11. device_query" — gemma sometimes echoes the list index), OR null if genuinely off-menu.
+function resolveCapability(raw) {
+  if (raw == null) return null
+  const s = String(raw).trim()
+  if (CAPABILITIES.some(c => c.id === s)) return s
+  const numMatch = s.match(/^(\d+)/)                                  // "11" or "11. device_query"
+  if (numMatch) { const idx = parseInt(numMatch[1], 10) - 1; if (CAPABILITIES[idx]) return CAPABILITIES[idx].id }
+  const byName = CAPABILITIES.find(c => s.toLowerCase().includes(c.id))  // "device_query — battery"
+  return byName ? byName.id : null
+}
+
 export async function classifyIntent(command, { context = '' } = {}) {
   const menu = CAPABILITIES.map((c, i) => `${i + 1}. ${c.id} — ${c.desc}`).join('\n')
-  const prompt = `You are Junior's intent router. Pick the ONE capability that should handle the user's command, from this fixed list:\n${menu}\n\n${context ? `Recent context: ${context}\n\n` : ''}User command: "${command}"\n\nReply with ONLY JSON, no other text:\n{"capability":"<exact id from the list>","confidence":<0.0-1.0 how sure you are>,"params":{<a few key extracted values, e.g. site, title, person, amount>}}\nIf nothing fits, use "general_chat".`
+  const prompt = `You are Junior's intent router. Pick the ONE capability that should handle the user's command, from this fixed list:\n${menu}\n\nThe command may be in English, Hindi, Punjabi, or a mix — classify by MEANING, not surface words or language. Do not fall back to general_chat just because a command is in Hindi/Punjabi; translate it first, then match.\n\n${context ? `Recent context: ${context}\n\n` : ''}User command: "${command}"\n\nReply with ONLY JSON, no other text. "capability" MUST be the exact id text (e.g. "device_query"), NOT its number:\n{"capability":"<exact id from the list>","confidence":<0.0-1.0 how sure you are>,"params":{<a few key extracted values, e.g. site, title, person, amount>}}\nIf nothing fits, use "general_chat".`
   try {
-    const r = await fetch(OLLAMA_URL + '/api/generate', { method: 'POST', body: JSON.stringify({ model: MODELS.GEMMA, prompt, stream: false, options: { temperature: 0 } }), signal: AbortSignal.timeout(20000) })
+    // think:false + a tight num_predict are what make this a ~0.8s classifier instead of an ~18s one:
+    // without them gemma emits a wall of hidden reasoning before the JSON (the reason the router timed
+    // out under load and the session arbiter kept falling back to its cheap heuristic). We only need the
+    // one-line JSON, so cap generation. Constrained pick from a fixed menu stays accurate at temp 0.
+    const r = await fetch(OLLAMA_URL + '/api/generate', { method: 'POST', body: JSON.stringify({ model: MODELS.GEMMA, prompt, stream: false, think: false, options: { temperature: 0, num_predict: 80 } }), signal: AbortSignal.timeout(8000) })
     const txt = stripThought(((await r.json()).response || ''))
     const j = JSON.parse(txt.slice(txt.indexOf('{'), txt.lastIndexOf('}') + 1))
-    const valid = CAPABILITIES.some(c => c.id === j.capability)
-    return { capability: valid ? j.capability : 'general_chat', confidence: typeof j.confidence === 'number' ? j.confidence : 0.5, params: j.params || {}, offMenu: valid ? null : j.capability }
+    const cap = resolveCapability(j.capability)
+    return { capability: cap || 'general_chat', confidence: typeof j.confidence === 'number' ? j.confidence : 0.5, params: j.params || {}, offMenu: cap ? null : j.capability }
   } catch (e) { return { capability: 'error', confidence: 0, params: {}, error: String(e?.message || e) } }
 }
 

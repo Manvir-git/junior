@@ -475,17 +475,23 @@ app.post('/command', auth, async (req, res) => {
       const spokenReply = (body && typeof body.reply === 'string') ? body.reply : ''   // real reply, for the metric
       try {
         const ld = global._lastDelivered
-        if (spokenReply.trim() && ld && ld.text === spokenReply && (Date.now() - ld.at) < 12000) {
+        // compare markdown-stripped — deliver() stores the CLEANED text, so a raw compare missed any reply with * _ ` # ~
+        const cleanSpoken = spokenReply.replace(/[*_`#~]/g, '').trim()
+        if (cleanSpoken && ld && ld.text === cleanSpoken && (Date.now() - ld.at) < 12000) {
           console.log(`[command] reply already delivered — blanking to avoid double-speak: "${spokenReply.slice(0, 40)}…"`)
           body = { ...body, reply: '', alreadyDelivered: true }
-        } else if (spokenReply.trim()) {
-          global._lastCommandReply = { text: spokenReply, at: Date.now() }
+        } else if (cleanSpoken) {
+          // store CLEANED — deliver.js compares its own cleaned text against this
+          global._lastCommandReply = { text: cleanSpoken, at: Date.now() }
         }
       } catch {}
       // RELIABILITY METRIC — classify this command (semantic router, accuracy signal) + record whether the
       // reply looks like success/failure (reliability signal) + latency. Uses the REAL reply (even if
       // blanked for the phone). Fire-and-forget, never blocks. Off with JUNIOR_INTENT_SHADOW=0.
-      if (process.env.JUNIOR_INTENT_SHADOW !== '0' && body && !body.ignored && spokenReply) {
+      // ONLY real user commands: silent card-button actions (the phone synthesizes literal text like
+      // "pause the music on MacBook") and non-user sources would pollute the per-capability numbers.
+      if (process.env.JUNIOR_INTENT_SHADOW !== '0' && body && !body.ignored && spokenReply
+          && !silentAction && (!source || source === 'user' || source === 'voice')) {
         import('../agent/reliabilityMetric.js')
           .then(m => m.recordCommandOutcome({ cmd: message.trim(), reply: spokenReply, ms, errored: !!body.error }))
           .catch(() => {})
@@ -762,13 +768,28 @@ app.post('/command', auth, async (req, res) => {
       const card = await buildCard(chatMeta.category, message_, finalReply, rich.blocks)
       if (card) chatMeta.card = card
     } catch (e) { console.warn('[cards]', e.message) }
-    if (!silentAction) {
+    // DOUBLE-SPEAK FIX at the EMISSION point: a handler may have deliver()'d this exact text during
+    // processing — the phone already rendered+spoke it as a proactive SSE bubble. The old blanking in
+    // the res.json wrapper only gated the HTTP body; the SSE 'chat' event below had ALREADY drawn the
+    // second bubble (proven in the "buy airpods" incident). Gate every emission channel here instead.
+    // Normalization mirrors deliver.js, which stores the markdown-stripped text.
+    let alreadyDelivered = false
+    try {
+      const _ld = global._lastDelivered
+      const _cleanReply = finalReply.replace(/[*_`#~]/g, '').trim()
+      alreadyDelivered = !!(_cleanReply && _ld && _ld.text === _cleanReply && (Date.now() - _ld.at) < 12000)
+      if (alreadyDelivered) console.log(`[command] reply already delivered — suppressing echo at emission: "${_cleanReply.slice(0, 40)}…"`)
+    } catch {}
+    if (!silentAction && !alreadyDelivered) {
       appendChat('assistant', finalReply, chatMeta)
       sendToPhone('llm_done', { reply: finalReply, blocks: rich.blocks.length ? rich.blocks : undefined, category: chatMeta.category, card: chatMeta.card })
       maybePushReply(finalReply, { source, sourceDevice })   // lock-screen push when app is backgrounded
+    }
+    if (!silentAction) {
       // LEARN from every exchange, async (adds zero latency): the model checks "do I already
       // know what he just told me?" and saves what's new; the raw utterance also lands in
-      // semantic memory. Junior's whole purpose — learn from/about him.
+      // semantic memory. Junior's whole purpose — learn from/about him. Runs even when the reply
+      // echo was suppressed above — the exchange still happened.
       import('../memory/conversationLearner.js')
         .then(m => m.learnFromMessage(message))
         .catch(e => console.warn('[learner] failed:', e.message))
@@ -1918,6 +1939,44 @@ app.post('/internal/say', (req, res) => {
   const text = String(req.body?.text || '').slice(0, 300)
   const spoken = speakOnBestDevice(text)
   res.json({ ok: true, spoken })
+})
+
+// Localhost-trusted command endpoint for the Mac ALWAYS-ON EAR (mac_ear). Runs the exact same agent
+// brain as /command but needs NO auth token (it's 127.0.0.1-only, same trust model as /internal/say)
+// and returns the reply TEXT so the ear speaks it itself THROUGH its echo-cancelling engine (that's what
+// makes barge-in work on the reply). isVoice → the lean spoken path. No chat bubble, no double-TTS.
+app.post('/internal/command', async (req, res) => {
+  if (!isTrulyLocal(req)) return res.status(403).json({ error: 'local only' })
+  const message = String(req.body?.message || '').trim()
+  if (!message) return res.json({ reply: '' })
+  try {
+    const agentLoop = await getAgentLoop()
+    const responses = []
+    const rich = { blocks: [] }
+    const reply = await agentLoop(message, 'app', {
+      send: (m) => { responses.push(String(m)); return Promise.resolve() },
+      isVoice: true,
+      signal: AbortSignal.timeout(90000),
+      sourceDevice: 'mac_ear',
+      rich,
+    })
+    const replyText = String(reply || responses.join('\n') || '✓')
+    // Synthesize the reply in JUNIOR'S OWN voice (Kokoro) → a WAV the ear plays through its echo-cancelling
+    // engine. Far better than the ear's fallback `say`. Best-effort; ear falls back to `say` if no path.
+    let ttsPath = null
+    try {
+      const { synthToFile, KOKORO_AVAILABLE } = await import('../tools/ttsServer.js')
+      if (req.body.kokoro === true && KOKORO_AVAILABLE && replyText && replyText !== '✓') {
+        const p = path.join(JUNIOR_HOME, 'ear_reply.wav')
+        await synthToFile(replyText.slice(0, 700), p)
+        ttsPath = p
+      }
+    } catch (e) { console.warn('[internal/command] kokoro synth:', e.message) }
+    res.json({ reply: replyText, ttsPath })
+  } catch (e) {
+    console.warn('[internal/command]', e.message)
+    res.status(500).json({ reply: `Error: ${e.message}` })
+  }
 })
 
 // Localhost bridge: "a command is waiting for you — fetch NOW." Lets the phone's command poll
@@ -4218,8 +4277,13 @@ app.post('/iphone/sensor', auth, async (req, res) => {
       }
     }
 
-    // Append raw event for debugging / future ML
-    const entry = { type: 'sensor', health: health ?? null, location: location ?? null,
+    // Append raw event for debugging / future ML. deviceId + simulated are REQUIRED here: the battery
+    // watcher scans this stream and used to take the newest battery reading from ANY device, hardcoding
+    // name:"iPhone" — so the iOS SIMULATOR's permanent 0% masqueraded as the real phone and nagged
+    // "iPhone at 0%. Plug in your iPhone." while the real phone was at 35%. Attributing every event lets
+    // the watcher skip simulators and key its cooldown per real device.
+    const isSim = /sim|simulator|emulator|fake|test/i.test(String(deviceId))
+    const entry = { type: 'sensor', deviceId, simulated: isSim, health: health ?? null, location: location ?? null,
       battery: battery ?? null, sampledAt: sampledAt ?? now, ts: now }
     await fs.appendFile(path.join(JUNIOR_HOME, 'mobile_events.jsonl'), JSON.stringify(entry) + '\n')
 

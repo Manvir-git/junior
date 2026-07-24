@@ -61,18 +61,25 @@ function getMacBattery() {
 function getIphoneBattery() {
   try {
     const lines = fs.readFileSync(MOBILE_EVENTS_FILE, 'utf8').trim().split('\n').filter(Boolean)
-    // scan from end, find most recent sensor event with battery data
-    for (let i = lines.length - 1; i >= Math.max(0, lines.length - 50); i--) {
+    // scan from end, find most recent sensor event with battery data from a REAL device
+    for (let i = lines.length - 1; i >= Math.max(0, lines.length - 80); i--) {
       try {
         const e = JSON.parse(lines[i])
-        if (e.battery?.level != null) {
-          const ageMins = (Date.now() - new Date(e.ts || 0).getTime()) / 60000
-          if (ageMins > 120) return null  // stale (>2h old) — don't use
-          return {
-            name: "iPhone",
-            level: Math.round(e.battery.level * 100),
-            charging: !!e.battery.charging,
-          }
+        if (e.battery?.level == null) continue
+        // Skip the iOS SIMULATOR: it reports a permanent 0% and used to masquerade as the real phone.
+        // Explicit flag (new events) OR the id says sim (attributed events) OR the legacy heuristic for
+        // id-less events: a real in-use phone reports >0; a dead-flat 0%-not-charging reading is the sim.
+        const isSim = e.simulated === true
+          || /sim|simulator|emulator|fake|test/i.test(String(e.deviceId || ''))
+          || (e.deviceId == null && e.battery.level === 0 && !e.battery.charging)
+        if (isSim) continue
+        const ageMins = (Date.now() - new Date(e.ts || 0).getTime()) / 60000
+        if (ageMins > 120) return null  // stale (>2h old) — don't use
+        return {
+          deviceId: e.deviceId || 'iphone',
+          name: "iPhone",
+          level: Math.round(e.battery.level * 100),
+          charging: !!e.battery.charging,
         }
       } catch {}
     }
@@ -240,10 +247,19 @@ async function check() {
 
   for (const dev of btDevices) {
     if (dev.charging) continue  // already charging — no alert needed
-    const keyBase = `dev_${dev.name.replace(/\W+/g, '_').toLowerCase()}`
+    // Key per DEVICE (its id when known, else its name) so two phones don't collapse into one 'iPhone'
+    // key, and so once-per-discharge arming is tracked per real device.
+    const keyBase = `dev_${String(dev.deviceId || dev.name).replace(/\W+/g, '_').toLowerCase()}`
     const keyLow  = `${keyBase}_low`
+    const keyArmed = `${keyBase}_armed`
 
-    if (dev.level <= 20 && canFire(state, keyLow, COOLDOWNS.device_low)) {
+    // ONCE-PER-DISCHARGE ARMING (mirrors the Mac path): disarm on fire; only re-arm when THIS device
+    // recovers above 25% or starts charging. So an unchanging low/0% reading never re-nags no matter how
+    // much time passes (the 60-min cooldown alone re-fired an identical "iPhone at 0%" every hour).
+    if (dev.level > 25 || dev.charging) state[keyArmed] = true
+    const armed = state[keyArmed] !== false
+
+    if (dev.level <= 20 && armed && canFire(state, keyLow, COOLDOWNS.device_low)) {
       const isPhone = /iphone|phone/i.test(dev.name)
       const isWatch = /watch/i.test(dev.name)
       const isAirPods = /airpod/i.test(dev.name)
@@ -261,7 +277,7 @@ async function check() {
         advice = 'Charge it soon.'
       }
 
-      alerts.push({ key: keyLow, msg: `${dev.name} at ${dev.level}%. ${advice}` })
+      alerts.push({ key: keyLow, disarm: keyArmed, msg: `${dev.name} at ${dev.level}%. ${advice}` })
     }
   }
 
@@ -287,6 +303,7 @@ async function check() {
   for (const alert of alerts) {
     await deliver(alert.msg, { topic: 'battery', title: 'Battery' })
     state[alert.key] = now
+    if (alert.disarm) state[alert.disarm] = false   // once-per-discharge: won't re-nag until recovery
     console.log(`[batteryWatcher] alert: ${alert.msg}`)
   }
 

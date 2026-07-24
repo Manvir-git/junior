@@ -431,7 +431,7 @@ async function deleteIMessageChat({ contact }) {
         -- right-click first row in conversation list
         try
           set theRow to row 1 of table 1 of scroll area 1 of splitter group 1 of window 1
-          right click theRow
+          perform action "AXShowMenu" of theRow
           delay 0.4
           click menu item "Delete Conversation…" of menu 1
           delay 0.4

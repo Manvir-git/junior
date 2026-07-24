@@ -239,7 +239,9 @@ schedule('*/5 * * * *', async () => {
     }
     const TIERS = [0.20, 0.10, 0.05]
     const friendly = id => id.replace(/^iphone_/, 'iPhone ').replace(/_/g, ' ')
+    const isSim = id => /sim|simulator|emulator|fake|test/i.test(String(id))
     for (const [id, dev] of Object.entries(devices)) {
+      if (isSim(id)) continue   // the iOS simulator reports a permanent 0% — never nag about it
       const b = dev.battery
       if (!b || b.level == null) continue
       const fresh = dev.lastSeen && (Date.now() - new Date(dev.lastSeen).getTime()) < 45 * 60e3
@@ -265,6 +267,7 @@ schedule('*/5 * * * *', async () => {
         const minsLeft = (due - Date.now()) / 60000
         if (minsLeft < 30 || minsLeft > 240) continue
         for (const [id, dev] of Object.entries(devices)) {
+          if (isSim(id)) continue   // never nag about the simulator's fake 0%
           const b = dev.battery
           if (!b || b.level == null || b.charging || b.level >= 0.5) continue
           const key = `out_${c.id}_${id}`
