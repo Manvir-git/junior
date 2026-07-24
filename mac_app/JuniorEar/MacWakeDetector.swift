@@ -59,25 +59,19 @@ final class MacWakeDetector: NSObject, SNResultsObserving {
     }
     func request(_ request: SNRequest, didFailWithError error: Error) { available = false }
 
-    // FIRE FAST — a single near-certain window IS a wake. The phone's strict 2-window rule dropped
-    // tons of real 0.93-1.00 single hits on the Mac mic (field: 1/8 executed). Now: one window ≥0.90
-    // fires immediately; a lower 0.80-0.90 window still needs a 2nd within 1.2s (guards the fuzzy
-    // zone). 1.2s refractory so one word fires once.
-    var fastFireBar = UserDefaults.standard.object(forKey: "juniorWakeFastBar") as? Double ?? 0.90
+    // Fire on a single window at/above the bar. The model scores 0.9-1.0 on real "junior", so one
+    // clean hit is a wake; the old 2-window rule dropped those (field: 1/8). A 1.5s refractory means
+    // one word fires once — and re-firing while a command is being captured is blocked in Ear anyway.
+    var fastFireBar = UserDefaults.standard.object(forKey: "juniorWakeFastBar") as? Double ?? 0.85
     private func handleHit(_ conf: Double) {
         let now = Date()
-        recentHits.append((now, conf))
-        recentHits.removeAll { now.timeIntervalSince($0.at) > 3 }
-        guard now.timeIntervalSince(lastFireAt) > 1.2 else { return }
-
-        let single = conf >= fastFireBar
-        let doubled = recentHits.filter { now.timeIntervalSince($0.at) <= 1.2 && $0.conf >= confidenceThreshold }.count >= 2
-        guard single || doubled else {
-            if conf >= confidenceThreshold { log("👂 wake \(String(format: "%.2f", conf)) — awaiting confirm") }
+        guard conf >= fastFireBar else {
+            if conf >= 0.6 { log("👂 wake \(String(format: "%.2f", conf)) — below bar \(fastFireBar)") }
             return
         }
+        guard now.timeIntervalSince(lastFireAt) > 1.5 else { return }
         lastFireAt = now
         log("👂 ✓ wake (\(String(format: "%.2f", conf)))")
-        onWake?(max(conf, 0.96))
+        onWake?(conf)
     }
 }

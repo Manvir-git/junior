@@ -76,11 +76,10 @@ final class Ear {
     private var busy = false
     private var endTimer: Timer?
     private var recGen = 0   // recognition generation — a cancelled task's handler must not clobber a newer one
-    // CLEAN-TAKE mode: wake heard over loud audio → duck → RESET the recognizer → the next fresh
-    // transcript IS the command (no wake needed in the retake). Fixes the field bug where
-    // "junior skip 30 seconds" over music transcribed as "21" and fired as a garbage command.
+    // CLEAN-TAKE mode: wake → duck → the fresh transcript IS the command.
     private var awaitingCommand = false
     private var awaitUntil = Date.distantPast
+    private var pendingCmdAt = Date.distantPast   // when pendingCmd last GREW — fire when it stops growing
 
     func setLogger(_ f: @escaping (String) -> Void) { log = f }
 
@@ -189,16 +188,16 @@ final class Ear {
     private func onNeuralWake(_ conf: Double) {
         // Barge-in: cut Junior off the instant the wake is heard while it's speaking.
         if isSpeaking { stopPlayback(); log("👂 ⏹ barge-in") }
-        // NO energy gate here anymore: the NEURAL MODEL is the isolation — it fired because it heard
-        // the acoustic shape of "junior", and it's trained against hard negatives. The old mic-vs-
-        // bleed gate was dropping real commands whenever the user was quieter than the music (across
-        // the room) — the 7-of-8 miss. A rare false wake from media just wastes a brief duck; the
-        // fragment guard stops any garbage command from firing.
+        // IGNORE re-wakes while already capturing a command — saying "junior" again (because it seemed
+        // not to work) used to reset the recognizer mid-command and lose it. One wake starts one
+        // capture window; further wakes just extend it.
+        if awaitingCommand { awaitUntil = Date().addingTimeInterval(8); return }
+        // NO energy gate: the NEURAL MODEL is the isolation (trained on hard negatives). The old mic-
+        // vs-bleed gate dropped real commands when the user was quieter than the music (the 7/8 miss).
         duckIfPlaying()                 // quiet the music so SFSpeech gets the command clean
         awaitingCommand = true
         awaitUntil = Date().addingTimeInterval(8)
-        pendingCmd = nil
-        lastResultAt = Date()           // fresh silence clock for the endpointer
+        pendingCmd = nil; pendingCmdAt = Date.distantPast
         restartRecognitionNow()         // clean recognizer → the command is transcribed fresh
         log("👂 wake → say your command…")
     }
@@ -375,7 +374,11 @@ final class Ear {
                     // Junior never acts on ambient speech, its own replies, or a call.
                     if self.awaitingCommand, !self.isSpeaking, Date() < self.awaitUntil {
                         let cmd = self.commandAfterWake(cand) ?? cand    // strip a leading "junior" if present
-                        if Self.isRealCommand(cmd) { self.pendingCmd = cmd }
+                        if Self.isRealCommand(cmd), cmd != self.pendingCmd {
+                            self.pendingCmd = cmd
+                            self.pendingCmdAt = Date()   // grew — restart the "stopped growing" clock
+                            self.log("👂 …\"\(cmd)\"")
+                        }
                     }
                 } else {
                     // Fallback (model missing): the old transcript-wake path.
@@ -425,14 +428,25 @@ final class Ear {
         }
     }
 
-    // SILENCE ENDPOINTER: fire the staged command after ~1.3s of no new transcript.
+    // ENDPOINTER: fire the command when it STOPS GROWING (its text unchanged for 1.1s). This beats
+    // the old "global silence" rule, which never triggered because the ducked music kept SFSpeech
+    // producing transcript (so lastResultAt never went quiet). Also times out a wake with no command.
     private func startEndpointer() {
-        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
-            guard let self, let cmd = self.pendingCmd, !self.busy,
-                  Date().timeIntervalSince(self.lastResultAt) > 1.3 else { return }
-            self.pendingCmd = nil
-            self.lastFired = cmd; self.lastFiredAt = Date()
-            self.runCommand(cmd)
+        let t = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if let cmd = self.pendingCmd, !self.busy, Date().timeIntervalSince(self.pendingCmdAt) > 1.1 {
+                self.pendingCmd = nil
+                self.awaitingCommand = false
+                self.lastFired = cmd; self.lastFiredAt = Date()
+                self.runCommand(cmd)
+                return
+            }
+            // Wake fired but no command arrived within the window → give up, restore volume.
+            if self.awaitingCommand, Date() > self.awaitUntil {
+                self.awaitingCommand = false
+                self.log("👂 no command heard — never mind")
+                self.unduck()
+            }
         }
         RunLoop.main.add(t, forMode: .common)
         endTimer = t
