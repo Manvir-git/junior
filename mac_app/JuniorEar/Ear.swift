@@ -1,14 +1,25 @@
-// Ear.swift — the always-on ear, integrated into JuniorEar.app (ported from the proven src/voice/mac_ear.swift
-// CLI, wrapped in a start/stop class the menu-bar app drives).
+// Ear.swift — the always-on ear, integrated into JuniorEar.app.
 //
-// The hard part was proven in M1: AVAudioEngine voice processing lets the mic hear Manvir clearly OVER
-// Junior's own voice on the speakers (echo cancelled). The loop:
-//   listen (AEC) → hear "junior <command>" → run it via junior-api (/internal/command, localhost) →
-//   SPEAK the reply THROUGH the same engine (so AEC cancels it too) → BARGE IN: say "junior" while
-//   Junior is talking and it stops and listens.
+// MANVIR'S SPEC (2026-07-25): Mac volume at 100% ALWAYS — zero baseline ducking; TOTAL ISOLATION —
+// Junior must never obey what the Mac itself plays (music lyrics, a caller's voice, its own TTS);
+// duck ONLY while he's actually speaking a command; wake word configurable.
 //
-// Toggles (no rebuild): ~/.junior/ear_voice.txt = a macOS voice name (or "kokoro"); ~/.junior/ear_noaec.txt
-// = run without voice processing (full music volume, no ducking).
+// Architecture (v1):
+//   • RAW mic — NO Apple voice processing by default (VPIO ducks all system audio; that was the dip).
+//     `touch ~/.junior/ear_aec.txt` re-enables the old VPIO/AEC mode if ever wanted.
+//   • SystemAudioTap = the isolation reference: what the speakers are playing RIGHT NOW (macOS 14.4+).
+//     Gate: while the Mac is audibly playing, a wake command is obeyed only if the mic is clearly
+//     LOUDER than the speaker bleed (you talking over it) — a wake word coming OUT of the speakers
+//     (song, call, Junior's own voice) stays at bleed level and is dropped. Bleed level is learned
+//     continuously (EMA while audio plays and nobody's commanding).
+//   • Self-speech: input is ignored while Junior is speaking (no AEC to remove it) + the endpointer
+//     never fires its own words (text echo-guard lives in the backend too).
+//   • DUCK-ON-COMMAND: the moment the wake word is heard (and audio is playing), output volume dips
+//     to ~40% so the rest of your sentence is heard clearly; restores right after the command fires.
+//     That's the ONLY ducking in the system — exactly "duck only when I'm speaking".
+//   • Wake word: ~/.junior/ear_wake.txt (default "junior").
+//
+// Toggles (no rebuild): ear_wake.txt · ear_voice.txt ("kokoro" or a macOS voice) · ear_aec.txt
 
 import AVFoundation
 import Speech
@@ -18,16 +29,17 @@ final class Ear {
     static let shared = Ear()
 
     private let API = "http://127.0.0.1:4521/internal/command"
-    private let WAKE = "junior"
     private var log: (String) -> Void = { print($0) }
 
     private(set) var running = false
-    var onState: ((Bool) -> Void)?    // menu can reflect listening/heard state
+    var onState: ((Bool) -> Void)?
 
     // Config (re-read on each start)
+    private var wake = "junior"
     private var voice = "Tara (English (India))"
     private var useKokoro = false
-    private var aecOff = false
+    private var aecMode = false          // opt-in legacy VPIO mode (~/.junior/ear_aec.txt)
+    private var vpEnabled = false
 
     // Engine
     private let engine = AVAudioEngine()
@@ -37,6 +49,16 @@ final class Ear {
     private var monoFormat: AVAudioFormat!
     private var silence: AVAudioPCMBuffer!
     private var isSpeaking = false
+
+    // Isolation gate state
+    private var micDb: Float = -120          // rolling mic level (written on the tap thread)
+    private var bleedDb: Float = -120        // learned speaker-bleed level at the mic while audio plays
+    private let bleedMargin: Float = 8       // you must be this many dB above bleed to be "talking over it"
+
+    // Ducking (only while you speak a command)
+    private var ducked = false
+    private var preDuckVolume: Int = -1
+    private var duckResetTimer: Timer?
 
     // Recognition
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
@@ -49,7 +71,6 @@ final class Ear {
     private var lastFiredAt = Date.distantPast
     private var busy = false
     private var endTimer: Timer?
-    private var lastLevel = Date()
 
     func setLogger(_ f: @escaping (String) -> Void) { log = f }
 
@@ -72,6 +93,10 @@ final class Ear {
         engine.inputNode.removeTap(onBus: 0)
         player.stop()
         engine.stop()
+        // VPIO (legacy mode) ducks ALL system audio while enabled — release it or music stays dipped.
+        if vpEnabled { try? engine.inputNode.setVoiceProcessingEnabled(false); vpEnabled = false }
+        if #available(macOS 14.4, *) { SystemAudioTap.shared.stop() }
+        unduck()
         log("👂 ear: stopped")
         onState?(false)
     }
@@ -86,26 +111,32 @@ final class Ear {
         else { AVCaptureDevice.requestAccess(for: .audio) { micGranted($0) } }
     }
 
-    // MARK: - Boot the engine + recognition (M1-proven setup)
+    // MARK: - Boot
     private func boot() {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        voice = ((try? String(contentsOf: home.appendingPathComponent(".junior/ear_voice.txt"), encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "Tara (English (India))"
+        func fileValue(_ name: String) -> String? {
+            ((try? String(contentsOf: home.appendingPathComponent(".junior/\(name)"), encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+        }
+        wake = (fileValue("ear_wake.txt") ?? "junior").lowercased()
+        voice = fileValue("ear_voice.txt") ?? "Tara (English (India))"
         useKokoro = voice.lowercased() == "kokoro"
-        aecOff = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_noaec.txt").path)
+        aecMode = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_aec.txt").path)
 
         let input = engine.inputNode
         if engine.attachedNodes.contains(player) == false { engine.attach(player) }
 
-        if aecOff {
-            log("👂 AEC OFF — full music volume (barge-in via echo-guard)")
-        } else {
-            do { try input.setVoiceProcessingEnabled(true); log("👂 AEC on (barge-in crisp; music dips slightly)") }
+        if aecMode {
+            do { try input.setVoiceProcessingEnabled(true); vpEnabled = true; log("👂 legacy AEC mode (VPIO — system audio will dip)") }
             catch { log("👂 ear: AEC failed: \(error)"); return }
             if #available(macOS 14.0, *) {
                 input.voiceProcessingOtherAudioDuckingConfiguration =
                     AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: true, duckingLevel: .min)
             }
+        } else {
+            // Raw mic — zero system-wide ducking, music stays at 100%. Isolation comes from the tap gate.
+            if vpEnabled { try? input.setVoiceProcessingEnabled(false); vpEnabled = false }
+            log("👂 full-volume mode — no ducking; isolation via system-audio reference")
         }
         procFormat = input.outputFormat(forBus: 0)
         playFormat = engine.outputNode.inputFormat(forBus: 0)
@@ -126,12 +157,70 @@ final class Ear {
         startRecognition()
         startEndpointer()
 
+        if #available(macOS 14.4, *) {
+            SystemAudioTap.shared.setLogger(log)
+            SystemAudioTap.shared.start()   // first run → macOS asks to allow system-audio recording
+        } else {
+            log("👂 macOS < 14.4 — no system-audio tap; isolation gate off")
+        }
+
         running = true
-        log("👂 Junior is listening (echo-cancelled, always on)")
+        log("👂 Junior is listening — wake word “\(wake)”, music at 100%")
         onState?(true)
     }
 
-    // MARK: - Playback (through the engine so AEC cancels it)
+    // MARK: - Isolation gate
+    // While the speakers are playing, the recognizer hears BOTH you and the bleed. A transcript is
+    // obeyed only when the mic was clearly louder than the learned bleed — i.e. a real person talking
+    // over the music, not the music (or a caller, or Junior's own voice) alone.
+    private func gateAllowsCommand() -> Bool {
+        guard !aecMode else { return true }                    // legacy AEC mode has real cancellation
+        if #available(macOS 14.4, *) {
+            guard SystemAudioTap.shared.running else { return true }   // no reference → no gate
+            guard SystemAudioTap.shared.isPlayingAudio else { return true }   // quiet Mac → nothing to isolate
+            let allow = micDb > bleedDb + bleedMargin
+            if !allow { log(String(format: "👂 gate: dropped speaker-audio command (mic %.0f dB ≤ bleed %.0f+%.0f)", micDb, bleedDb, bleedMargin)) }
+            return allow
+        }
+        return true
+    }
+
+    // MARK: - Duck only while YOU are speaking a command
+    private func duckIfPlaying() {
+        guard !ducked else { rearmDuckReset(); return }
+        if #available(macOS 14.4, *) { guard SystemAudioTap.shared.isPlayingAudio else { return } } else { return }
+        ducked = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            if let cur = self.readOutputVolume() { self.preDuckVolume = cur }
+            self.setOutputVolume(max(15, Int(Double(self.preDuckVolume < 0 ? 60 : self.preDuckVolume) * 0.4)))
+        }
+        rearmDuckReset()
+    }
+    private func unduck() {
+        duckResetTimer?.invalidate(); duckResetTimer = nil
+        guard ducked else { return }
+        ducked = false
+        let restore = preDuckVolume
+        if restore >= 0 { DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.setOutputVolume(restore) } }
+    }
+    private func rearmDuckReset() {
+        duckResetTimer?.invalidate()
+        duckResetTimer = Timer.scheduledTimer(withTimeInterval: 6, repeats: false) { [weak self] _ in self?.unduck() }
+    }
+    private func readOutputVolume() -> Int? {
+        let p = Process(); p.launchPath = "/usr/bin/osascript"; p.arguments = ["-e", "output volume of (get volume settings)"]
+        let pipe = Pipe(); p.standardOutput = pipe
+        try? p.run(); p.waitUntilExit()
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return out.flatMap { Int($0) }
+    }
+    private func setOutputVolume(_ v: Int) {
+        let p = Process(); p.launchPath = "/usr/bin/osascript"; p.arguments = ["-e", "set volume output volume \(max(0, min(100, v)))"]
+        try? p.run(); p.waitUntilExit()
+    }
+
+    // MARK: - Playback (keep-alive + replies)
     private func startKeepAlive() {
         player.scheduleBuffer(silence, at: nil, options: [.loops], completionHandler: nil)
         if !player.isPlaying { player.play() }
@@ -166,11 +255,12 @@ final class Ear {
         playWav(wav)
     }
 
-    // MARK: - Run a command via junior-api
+    // MARK: - Commands
     private func runCommand(_ cmd: String) {
         if busy { return }
         busy = true
         stopPlayback()
+        unduck()                      // your sentence is done — music back to full instantly
         log("👂 → \(cmd)")
         var req = URLRequest(url: URL(string: API)!)
         req.httpMethod = "POST"; req.timeoutInterval = 90
@@ -193,16 +283,18 @@ final class Ear {
     }
 
     private func commandAfterWake(_ transcript: String) -> String? {
+        // Slice from the lowercased copy (indices from one string must not index another; commands
+        // are case-insensitive anyway).
         let t = transcript.lowercased()
-        guard let r = t.range(of: WAKE, options: .backwards) else { return nil }
-        var cmd = String(transcript[r.upperBound...])
+        guard let r = t.range(of: wake, options: .backwards) else { return nil }
+        var cmd = String(t[r.upperBound...])
         cmd = cmd.trimmingCharacters(in: CharacterSet(charactersIn: " ,.!?…-").union(.whitespacesAndNewlines))
         return cmd.count >= 2 ? cmd : nil
     }
 
     // MARK: - Recognition (wake + barge-in)
     private func startRecognition() {
-        guard let recognizer, recognizer.isAvailable, task == nil, running || engine.isRunning else { return }
+        guard let recognizer, recognizer.isAvailable, task == nil else { return }
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         if recognizer.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
@@ -213,14 +305,18 @@ final class Ear {
             if let r = result {
                 let t = r.bestTranscription.formattedString
                 if !t.isEmpty { self.lastResultAt = Date() }
-                let hasWake = t.lowercased().contains(self.WAKE)
+                let hasWake = t.lowercased().contains(self.wake)
                 if hasWake && self.isSpeaking && !self.bargedThisUtterance {
                     self.bargedThisUtterance = true
                     self.stopPlayback()
                     self.log("👂 ⏹ barge-in — listening…")
                 }
-                if hasWake, let cmd = self.commandAfterWake(t), !(self.aecOff && self.isSpeaking) {
-                    if cmd != self.lastFired || Date().timeIntervalSince(self.lastFiredAt) > 6 { self.pendingCmd = cmd }
+                // Without AEC the mic hears Junior's own replies — ignore input while speaking.
+                if hasWake, !self.isSpeaking, self.gateAllowsCommand() {
+                    self.duckIfPlaying()   // you're talking to Junior over music → dip so it hears the rest
+                    if let cmd = self.commandAfterWake(t) {
+                        if cmd != self.lastFired || Date().timeIntervalSince(self.lastFiredAt) > 6 { self.pendingCmd = cmd }
+                    }
                 }
             }
             if err != nil || (result?.isFinal ?? false) {
@@ -238,6 +334,15 @@ final class Ear {
             guard let ch = buffer.floatChannelData, n > 0 else { return }
             var peakCh = 0; var peakE: Float = 0
             for c in 0..<chCount { var e: Float = 0; for i in 0..<n { let v = ch[c][i]; e += v*v }; if e > peakE { peakE = e; peakCh = c } }
+            // Rolling mic level + bleed learning: while the Mac plays and nobody is commanding,
+            // whatever the mic picks up IS the speaker bleed — learn it so the gate knows the floor.
+            let db = 20 * log10(max(sqrt(peakE / Float(n)), 1e-7))
+            self.micDb = db
+            if #available(macOS 14.4, *) {
+                if SystemAudioTap.shared.isPlayingAudio && self.pendingCmd == nil && !self.isSpeaking {
+                    self.bleedDb = self.bleedDb * 0.95 + db * 0.05
+                }
+            }
             if let mono = AVAudioPCMBuffer(pcmFormat: self.monoFormat, frameCapacity: buffer.frameLength) {
                 mono.frameLength = buffer.frameLength
                 memcpy(mono.floatChannelData![0], ch[peakCh], n * MemoryLayout<Float>.size)
@@ -246,8 +351,7 @@ final class Ear {
         }
     }
 
-    // SILENCE ENDPOINTER: on-device recognition rarely emits isFinal on a pause, so fire the staged
-    // command after ~1.3s of no new transcript, then reset for the next one.
+    // SILENCE ENDPOINTER: fire the staged command after ~1.3s of no new transcript.
     private func startEndpointer() {
         let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self, let cmd = self.pendingCmd, !self.busy,

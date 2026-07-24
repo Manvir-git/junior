@@ -15,5 +15,8 @@
          for the full music-cancellation gets added with that step. -->
     <key>NSMicrophoneUsageDescription</key>        <string>Junior listens for your wake word and commands.</string>
     <key>NSSpeechRecognitionUsageDescription</key> <string>Junior transcribes your spoken commands on-device.</string>
+    <!-- System-audio process tap (macOS 14.4+): the ISOLATION reference — Junior compares the mic against
+         what the Mac is playing so it never obeys audio coming from its own speakers (music, calls, TTS). -->
+    <key>NSAudioCaptureUsageDescription</key>      <string>Junior senses what the Mac is playing so it only obeys YOU — never music, calls, or its own voice.</string>
 </dict>
 </plist>
