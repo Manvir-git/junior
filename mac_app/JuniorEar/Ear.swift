@@ -254,8 +254,12 @@ final class Ear {
     private var refScratch = [Float](repeating: 0, count: 24000)
     private func wakeIsFromMacAudio() -> Bool {
         guard #available(macOS 13.0, *), SystemAudioTap.shared.isPlayingAudio else { return false }
-        let win = 12000            // 250ms
-        let maxDelay = 2400        // up to 50ms speaker→mic
+        let win = 9600             // 200ms of mic
+        // Wide delay search: ScreenCaptureKit audio is delivered with a variable pipeline latency
+        // (can be 100-350ms) relative to the mic, so the reference for the same real audio sits an
+        // unknown lag back. Slide the 200ms mic window across a ~450ms reference window to find where
+        // it lines up. If it lines up strongly → the mic IS the Mac's audio → reject the wake.
+        let maxDelay = 21600       // 450ms
         var mic = [Float](repeating: 0, count: win)
         micRingLock.lock()
         for i in 0..<win { let idx = ((micRingW - win + i) % micRingLen + micRingLen) % micRingLen; mic[i] = micRing[idx] }
