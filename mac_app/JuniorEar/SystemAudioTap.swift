@@ -1,22 +1,31 @@
-// SystemAudioTap.swift — capture what the Mac is PLAYING (the reference for isolation), via
-// ScreenCaptureKit audio. The Core Audio process-tap API (AudioHardwareCreateProcessTap) is BROKEN on
-// this macOS 26 — it delivers all-zero buffers even with permission granted (proven: audio playing,
-// tap reads -140 dB). ScreenCaptureKit's audio capture works here (the screen-mirror uses it), so
-// that's the reference source. Same public interface as before, so the correlation gate is unchanged.
+// SystemAudioTap.swift — capture what the Mac is PLAYING as an isolation reference, via a Core Audio
+// PROCESS TAP done CORRECTLY (macOS 14.4+). This lives at the audio HAL — it never touches the screen,
+// so it does NOT blank DRM/OTT video (unlike ScreenCaptureKit) and needs no audio routing (works with
+// any output device — speakers, AirPods — universally, no duck).
 //
-// Needs Screen Recording permission (prompts on first start). Provides: refDb level, isPlayingAudio,
-// and latestReference(n) — the recent mono samples the correlation gate compares the mic against.
+// The earlier -140 dB / all-zero read was an IMPLEMENTATION bug (confirmed against insidegui/AudioCap):
+//   • the tap was referenced by kAudioTapPropertyUID instead of the CATapDescription's own uuid;
+//   • desc.uuid was never set.
+// Fixed here: set desc.uuid, reference the tap by desc.uuid.uuidString, anchor the aggregate on the
+// real default-output device (clock master) + TapAutoStart, IOProc on the AGGREGATE with a non-nil
+// queue. Plus a zero-run watchdog for the separate intermittent macOS-26 drop-to-zero regression
+// (rebuild the whole stack) and rebuild on default-output change (AirPods switch).
+//
+// Needs a SIGNED build + com.apple.security.device.audio-input + NSAudioCaptureUsageDescription.
 
 import Foundation
 import AVFoundation
-import ScreenCaptureKit
+import CoreAudio
+import AudioToolbox
 
-@available(macOS 13.0, *)
-final class SystemAudioTap: NSObject, SCStreamOutput, SCStreamDelegate {
+@available(macOS 14.2, *)
+final class SystemAudioTap {
     static let shared = SystemAudioTap()
 
-    private var stream: SCStream?
-    private let sampleQueue = DispatchQueue(label: "junior.screenaudio", qos: .userInitiated)
+    private var tapID = AudioObjectID(kAudioObjectUnknown)
+    private var aggID = AudioObjectID(kAudioObjectUnknown)
+    private var procID: AudioDeviceIOProcID?
+    private let ioQueue = DispatchQueue(label: "junior.systemtap.io", qos: .userInitiated)
     private(set) var running = false
     private var log: (String) -> Void = { print($0) }
 
@@ -25,11 +34,15 @@ final class SystemAudioTap: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastDiag = Date.distantPast
     var isPlayingAudio: Bool { Date().timeIntervalSince(lastLoudAt) < 0.8 }
 
-    // Raw reference ring (mono 48k) for the correlation gate / AEC.
     private let refLock = NSLock()
     private var refRing = [Float](repeating: 0, count: 48000)
     private var refWrite = 0
     private(set) var refSampleRate: Double = 48000
+
+    // Zero-run watchdog (macOS 26 intermittent drop-to-zero regression)
+    private var lastNonZeroAt = Date()
+    private var watchdog: Timer?
+    private var outputListenerAdded = false
 
     func setLogger(_ f: @escaping (String) -> Void) { log = f }
 
@@ -47,81 +60,145 @@ final class SystemAudioTap: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func start() {
         guard !running else { return }
-        running = true
-        Task { await self.configure() }
+        if buildStack() {
+            running = true
+            startWatchdog()
+            addOutputChangeListener()
+        }
     }
 
-    private func configure() async {
-        do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            guard let display = content.displays.first else { log("👂 audio-ref: no display"); running = false; return }
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-            let cfg = SCStreamConfiguration()
-            cfg.capturesAudio = true
-            cfg.sampleRate = 48000
-            cfg.channelCount = 2
-            cfg.excludesCurrentProcessAudio = true   // never capture Junior's OWN TTS into the reference? No —
-            // actually we WANT our TTS in the reference too so the gate covers it. But our TTS plays via the
-            // ear engine, which VPIO cancels in AEC mode; in raw mode the mic hears it and the gate should
-            // reject it — so include it. Flip to true only if self-capture feeds back.
-            // Minimal video (required by SCStream) — we never add a .screen output, so no frames are delivered.
-            cfg.width = 2; cfg.height = 2; cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-            let s = SCStream(filter: filter, configuration: cfg, delegate: self)
-            try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: sampleQueue)
-            try await s.startCapture()
-            stream = s
-            log("👂 audio-ref: ScreenCaptureKit audio capturing (isolation reference live)")
-        } catch {
-            running = false
-            log("👂 audio-ref: start failed: \(error.localizedDescription) — isolation gate off (grant Screen Recording?)")
+    // MARK: - Build the tap + aggregate correctly
+    private func buildStack() -> Bool {
+        guard let outUID = defaultOutputUID() else { log("👂 tap: no default output"); return false }
+
+        // 1) Global tap of the whole system mix. Set desc.uuid EXPLICITLY — the aggregate references
+        //    the tap by THIS uuid, not by kAudioTapPropertyUID. Do NOT touch .isExclusive (flipping it
+        //    inverts a global tap into "only my own PID" = silence).
+        let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+        desc.uuid = UUID()
+        desc.isPrivate = true
+        desc.muteBehavior = .unmuted
+        var st = AudioHardwareCreateProcessTap(desc, &tapID)
+        guard st == noErr, tapID != kAudioObjectUnknown else { log("👂 tap: create failed (\(st))"); return false }
+
+        // Reference the tap by the DESCRIPTION's uuid string (the fix), anchor on the real output
+        // device as clock master + sub-device, and TapAutoStart so it actually pulls audio.
+        let aggDict: [String: Any] = [
+            kAudioAggregateDeviceNameKey as String: "JuniorEar Tap",
+            kAudioAggregateDeviceUIDKey as String: UUID().uuidString,
+            kAudioAggregateDeviceMainSubDeviceKey as String: outUID,
+            kAudioAggregateDeviceIsPrivateKey as String: true,
+            kAudioAggregateDeviceIsStackedKey as String: false,
+            kAudioAggregateDeviceTapAutoStartKey as String: true,
+            kAudioAggregateDeviceSubDeviceListKey as String: [[kAudioSubDeviceUIDKey as String: outUID]],
+            kAudioAggregateDeviceTapListKey as String: [[
+                kAudioSubTapDriftCompensationKey as String: true,
+                kAudioSubTapUIDKey as String: desc.uuid.uuidString,
+            ]],
+        ]
+        st = AudioHardwareCreateAggregateDevice(aggDict as CFDictionary, &aggID)
+        guard st == noErr, aggID != kAudioObjectUnknown else { log("👂 tap: aggregate failed (\(st))"); teardown(); return false }
+
+        // Tap format (channel count) from kAudioTapPropertyFormat.
+        var asbd = AudioStreamBasicDescription()
+        var sz = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        var fa = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        if AudioObjectGetPropertyData(tapID, &fa, 0, nil, &sz, &asbd) == noErr, asbd.mSampleRate > 0 {
+            refSampleRate = asbd.mSampleRate
         }
+        let tapChannels = Int(asbd.mChannelsPerFrame == 0 ? 2 : asbd.mChannelsPerFrame)
+
+        // 3) IOProc on the AGGREGATE (not the tap), with a NON-NIL queue (nil silently fails on 26).
+        let block: AudioDeviceIOBlock = { [weak self] _, inInputData, _, _, _ in
+            guard let self else { return }
+            let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
+            var sum: Float = 0; var count = 0
+            self.refLock.lock()
+            let cap = self.refRing.count
+            for b in abl {
+                guard let p = b.mData else { continue }
+                let ch = Int(b.mNumberChannels == 0 ? UInt32(tapChannels) : b.mNumberChannels)
+                let frames = Int(b.mDataByteSize) / MemoryLayout<Float>.size / max(1, ch)
+                let f = p.bindMemory(to: Float.self, capacity: frames * ch)
+                var i = 0
+                while i < frames {
+                    var s: Float = 0
+                    for c in 0..<ch { s += f[i * ch + c] }
+                    let mono = s / Float(max(1, ch))
+                    self.refRing[self.refWrite] = mono; self.refWrite = (self.refWrite + 1) % cap
+                    sum += mono * mono; count += 1
+                    i += 1
+                }
+            }
+            self.refLock.unlock()
+            if count > 0 {
+                let db = 20 * log10(max((sum / Float(count)).squareRoot(), 1e-7))
+                self.refDb = db
+                if db > -70 { self.lastNonZeroAt = Date() }
+                if db > -45 { self.lastLoudAt = Date() }
+                if Date().timeIntervalSince(self.lastDiag) > 3 {
+                    self.lastDiag = Date()
+                    self.log(String(format: "👂 ref level: %.0f dB %@", db, db < -110 ? "(quiet/zero)" : "(capturing ✓)"))
+                }
+            }
+        }
+        st = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, ioQueue, block)
+        guard st == noErr, let proc = procID else { log("👂 tap: IOProc failed (\(st))"); teardown(); return false }
+        st = AudioDeviceStart(aggID, proc)
+        guard st == noErr else { log("👂 tap: start failed (\(st))"); teardown(); return false }
+        log("👂 process tap capturing (DRM-safe reference, \(Int(refSampleRate))Hz \(tapChannels)ch)")
+        return true
+    }
+
+    private func teardown() {
+        if let p = procID, aggID != kAudioObjectUnknown { AudioDeviceStop(aggID, p); AudioDeviceDestroyIOProcID(aggID, p) }
+        procID = nil
+        if aggID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggID); aggID = kAudioObjectUnknown }
+        if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID); tapID = kAudioObjectUnknown }
+        refDb = -120
     }
 
     func stop() {
         running = false
-        stream?.stopCapture { _ in }
-        stream = nil
-        refDb = -120
+        watchdog?.invalidate(); watchdog = nil
+        teardown()
     }
 
-    func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .audio, sb.isValid else { return }
-        do {
-            try sb.withAudioBufferList { abl, _ in
-                var sum: Float = 0; var count = 0
-                refLock.lock()
-                let cap = refRing.count
-                for buffer in abl {
-                    guard let p = buffer.mData else { continue }
-                    let ch = Int(buffer.mNumberChannels)
-                    let frames = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size / max(1, ch)
-                    let f = p.bindMemory(to: Float.self, capacity: frames * ch)
-                    var i = 0
-                    while i < frames {
-                        var s: Float = 0
-                        for c in 0..<ch { s += f[i * ch + c] }
-                        let mono = s / Float(max(1, ch))
-                        refRing[refWrite] = mono; refWrite = (refWrite + 1) % cap
-                        sum += mono * mono; count += 1
-                        i += 1
-                    }
-                }
-                refLock.unlock()
-                if count > 0 {
-                    let db = 20 * log10(max((sum / Float(count)).squareRoot(), 1e-7))
-                    refDb = db
-                    if db > -45 { lastLoudAt = Date() }
-                    if Date().timeIntervalSince(lastDiag) > 3 {
-                        lastDiag = Date()
-                        log(String(format: "👂 ref level: %.0f dB %@", db, db < -90 ? "(quiet)" : "(capturing ✓)"))
-                    }
-                }
-            }
-        } catch { /* ignore a bad buffer */ }
+    // Rebuild the whole stack — for the macOS-26 drop-to-zero regression + output-device changes.
+    private func rebuild(_ why: String) {
+        guard running else { return }
+        log("👂 tap: rebuilding (\(why))")
+        teardown()
+        lastNonZeroAt = Date()
+        _ = buildStack()
     }
 
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        log("👂 audio-ref: stopped: \(error.localizedDescription)")
-        running = false
+    private func startWatchdog() {
+        watchdog?.invalidate()
+        watchdog = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+            guard let self, self.running else { return }
+            // If an output device is active but we've had only zeros for >6s, the 26.x regression hit.
+            if Date().timeIntervalSince(self.lastNonZeroAt) > 6 { self.rebuild("zero-run watchdog") }
+        }
+    }
+
+    // Rebuild when the default output changes (AirPods connect etc.) so the reference follows the sound.
+    private func addOutputChangeListener() {
+        guard !outputListenerAdded else { return }
+        outputListenerAdded = true
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main) { [weak self] _, _ in
+            self?.rebuild("default output changed")
+        }
+    }
+
+    private func defaultOutputUID() -> CFString? {
+        var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var dev = AudioObjectID(0); var s = UInt32(MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &s, &dev) == noErr, dev != 0 else { return nil }
+        var ua = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var u: CFString = "" as CFString; var us = UInt32(MemoryLayout<CFString>.size)
+        guard withUnsafeMutablePointer(to: &u, { AudioObjectGetPropertyData(dev, &ua, 0, nil, &us, $0) }) == noErr else { return nil }
+        return u
     }
 }

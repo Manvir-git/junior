@@ -116,7 +116,7 @@ final class Ear {
         engine.stop()
         // VPIO (legacy mode) ducks ALL system audio while enabled — release it or music stays dipped.
         if vpEnabled { try? engine.inputNode.setVoiceProcessingEnabled(false); vpEnabled = false }
-        if #available(macOS 13.0, *) { SystemAudioTap.shared.stop() }
+        if #available(macOS 14.2, *) { SystemAudioTap.shared.stop() }
         unduck()
         log("👂 ear: stopped")
         onState?(false)
@@ -189,33 +189,32 @@ final class Ear {
         startRecognition()
         startEndpointer()
 
-        // NO SCREEN RECORDING by default — ScreenCaptureKit blanks DRM/OTT video (Netflix etc. go
-        // black), and the audio-only process tap is dead on macOS 26 (all-zero buffers). So the
-        // system-audio reference is OFF; isolation is reference-free (mic-energy baseline, below).
-        // `touch ~/.junior/ear_screenref.txt` to opt back into the SCK reference (accepts the DRM
-        // blanking) if ever wanted.
-        useScreenRef = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_screenref.txt").path)
-        if useScreenRef, #available(macOS 13.0, *) {
+        // System-audio reference via the FIXED process tap: DRM-safe (audio HAL, never the screen, so
+        // OTT video stays visible), universal (any output device — speakers/AirPods — no routing),
+        // no duck. Feeds the correlation gate so the Mac's own audio can't trigger Junior — the real
+        // fix for "Junior takes commands from the show". `touch ~/.junior/ear_noref.txt` = no tap.
+        let noRef = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_noref.txt").path)
+        if !noRef, #available(macOS 14.2, *) {
             SystemAudioTap.shared.setLogger(log)
             SystemAudioTap.shared.start()
-            log("👂 [opt-in] screen-audio reference ON (will blank DRM video)")
+            useScreenRef = true   // reuse the flag: "a system-audio reference IS available" → arm the correlation gate
+            log("👂 system-audio reference via process tap (DRM-safe, universal) — correlation gate armed")
         } else {
-            log("👂 reference-free isolation (no screen recording) — mic-energy baseline gate")
+            log("👂 reference-free (mic-energy spike gate)")
         }
 
-        // Echo canceller: OPT-IN (`touch ~/.junior/ear_aec2.txt`). The linear speex canceller couldn't
-        // align the two Core Audio clocks well enough to remove a loud show, so the DEFAULT is the
-        // robust combo instead: CORRELATION GATE (rejects wakes that are the Mac's own audio) + DUCK
-        // ONLY WHILE YOU SPEAK A COMMAND (so your command is captured clean). That's exactly "full
-        // volume always, duck only when I speak, don't obey the Mac's own audio".
-        let aecEnabled = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_aec2.txt").path)
-        if !aecMode, aecEnabled, #available(macOS 13.0, *) {
+        // ECHO CANCELLER — ON by default now that the process-tap reference is REAL (it was only
+        // opt-in before because the reference was dead). It subtracts the Mac's audio from the mic, so
+        // your voice is audible even when you're QUIETER than the music — the one thing a gate can't
+        // do. 100% volume, no duck. `touch ~/.junior/ear_noaec2.txt` to fall back to gate+duck.
+        let noAec = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_noaec2.txt").path)
+        if !aecMode, !noAec, useScreenRef, #available(macOS 14.2, *) {
             aec = SpeexAEC(sampleRate: procFormat.sampleRate)
             aec?.setLogger(log)
             aecAccum.removeAll(keepingCapacity: true)
-            log("👂 [experimental] echo canceller ON (ear_aec2.txt)")
+            log("👂 echo canceller ON — Mac's audio subtracted from the mic; hears you under the music, 100% volume, no duck")
         } else {
-            log("👂 isolation = correlation gate + duck-while-you-speak (Mac audio can't trigger commands)")
+            log("👂 isolation = correlation gate + duck-while-you-speak")
         }
 
         running = true
@@ -290,7 +289,7 @@ final class Ear {
     // Your voice isn't in the Mac's output, so a real "junior" scores low correlation and passes.
     private var refScratch = [Float](repeating: 0, count: 24000)
     private func wakeIsFromMacAudio() -> Bool {
-        guard #available(macOS 13.0, *), SystemAudioTap.shared.isPlayingAudio else { return false }
+        guard #available(macOS 14.2, *), SystemAudioTap.shared.isPlayingAudio else { return false }
         let win = 9600             // 200ms of mic
         // Wide delay search: ScreenCaptureKit audio is delivered with a variable pipeline latency
         // (can be 100-350ms) relative to the mic, so the reference for the same real audio sits an
@@ -328,7 +327,7 @@ final class Ear {
     // over the music, not the music (or a caller, or Junior's own voice) alone.
     private func gateAllowsCommand() -> Bool {
         guard !aecMode else { return true }                    // legacy AEC mode has real cancellation
-        if #available(macOS 13.0, *) {
+        if #available(macOS 14.2, *) {
             guard SystemAudioTap.shared.running else { return true }   // no reference → no gate
             guard SystemAudioTap.shared.isPlayingAudio else { return true }   // quiet Mac → nothing to isolate
             let allow = micDb > bleedDb + bleedMargin
@@ -343,7 +342,7 @@ final class Ear {
         if aecMode { return }      // VPIO does its own minimal ducking — don't stack osascript on top
         if aec != nil { return }   // AEC handles isolation → NO ducking, full volume always
         guard !ducked else { rearmDuckReset(); return }
-        if #available(macOS 13.0, *) { guard SystemAudioTap.shared.isPlayingAudio else { return } } else { return }
+        if #available(macOS 14.2, *) { guard SystemAudioTap.shared.isPlayingAudio else { return } } else { return }
         ducked = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -523,28 +522,21 @@ final class Ear {
             guard let ch = buffer.floatChannelData, n > 0 else { return }
             var peakCh = 0; var peakE: Float = 0
             for c in 0..<chCount { var e: Float = 0; for i in 0..<n { let v = ch[c][i]; e += v*v }; if e > peakE { peakE = e; peakCh = c } }
-            // Feed the raw-mic ring for the correlation gate.
-            self.micRingLock.lock()
-            for i in 0..<n { self.micRing[self.micRingW] = ch[peakCh][i]; self.micRingW = (self.micRingW + 1) % self.micRingLen }
-            self.micRingLock.unlock()
-            // Rolling mic level + bleed learning: while the Mac plays and nobody is commanding,
-            // whatever the mic picks up IS the speaker bleed — learn it so the gate knows the floor.
             let db = 20 * log10(max(sqrt(peakE / Float(n)), 1e-7))
             self.micDb = db
-            if #available(macOS 13.0, *) {
-                if SystemAudioTap.shared.isPlayingAudio && self.pendingCmd == nil && !self.isSpeaking {
-                    self.bleedDb = self.bleedDb * 0.95 + db * 0.05
-                }
-            }
             if let aec = self.aec {
                 // Echo-cancel path: accumulate mic → frames → subtract the Mac's audio → feed the
-                // CLEANED signal to both the wake model and SFSpeech. Music/TTS never reaches them.
+                // CLEANED signal to the wake model, SFSpeech, AND the gate ring (so the gates judge the
+                // cleaned signal, not the raw mic which would still be dominated by the music).
                 self.aecAccum.append(contentsOf: UnsafeBufferPointer(start: ch[peakCh], count: n))
                 let f = aec.frameSize
                 while self.aecAccum.count >= f {
                     var frameArr = Array(self.aecAccum.prefix(f))
                     self.aecAccum.removeFirst(f)
                     frameArr.withUnsafeMutableBufferPointer { bp in aec.process(mic: bp.baseAddress!, count: f) }
+                    self.micRingLock.lock()
+                    for i in 0..<f { self.micRing[self.micRingW] = frameArr[i]; self.micRingW = (self.micRingW + 1) % self.micRingLen }
+                    self.micRingLock.unlock()
                     if let clean = AVAudioPCMBuffer(pcmFormat: self.monoFormat, frameCapacity: AVAudioFrameCount(f)) {
                         clean.frameLength = AVAudioFrameCount(f)
                         frameArr.withUnsafeBufferPointer { memcpy(clean.floatChannelData![0], $0.baseAddress!, f * MemoryLayout<Float>.size) }
@@ -553,6 +545,10 @@ final class Ear {
                     }
                 }
             } else if let mono = AVAudioPCMBuffer(pcmFormat: self.monoFormat, frameCapacity: buffer.frameLength) {
+                // Raw path (no AEC): feed the raw mic to the gate ring + wake + SFSpeech.
+                self.micRingLock.lock()
+                for i in 0..<n { self.micRing[self.micRingW] = ch[peakCh][i]; self.micRingW = (self.micRingW + 1) % self.micRingLen }
+                self.micRingLock.unlock()
                 mono.frameLength = buffer.frameLength
                 memcpy(mono.floatChannelData![0], ch[peakCh], n * MemoryLayout<Float>.size)
                 self.request?.append(mono)                 // → SFSpeech (command transcription)
