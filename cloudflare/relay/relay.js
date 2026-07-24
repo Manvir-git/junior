@@ -20,6 +20,45 @@
 
 const MAX_SKEW_SEC = 300;   // reject a handshake older/newer than 5 min → bounds replay
 
+// ── APNs ES256 signing IN THE WORKER (added 2026-07-24) ──────────────────────────────────────────
+// The /apns route above forwards a push the MAC signed. That can't wake a SLEEPING Mac — the Mac is
+// asleep, so nothing signs. To wake it, the CLOUD must sign+send. This ports apnsPush.js's ES256 JWT
+// (crypto.sign ieee-p1363) to WebCrypto so the Worker holds the .p8 (as the APNS_KEY_P8 secret) and
+// signs itself. Same key/team as the phone push — APNs auth keys are team-level; only the topic differs.
+function b64urlBytes(bytes) {
+  let s = ""; const b = new Uint8Array(bytes);
+  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+  return btoa(s).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+function b64url(str) { return b64urlBytes(new TextEncoder().encode(str)); }
+function pemToDer(pem) {
+  const b64 = pem.replace(/-----BEGIN [^-]+-----/g, "").replace(/-----END [^-]+-----/g, "").replace(/\s+/g, "");
+  const bin = atob(b64); const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out.buffer;
+}
+// Cache the imported key + a short-lived JWT across invocations of a warm isolate.
+let _apnsKey = null;
+let _apnsJwt = { token: null, at: 0 };
+async function apnsWorkerJwt(env, nowSec) {
+  if (_apnsJwt.token && nowSec - _apnsJwt.at < 2400) return _apnsJwt.token;   // APNs JWTs live ~60min
+  if (!_apnsKey) {
+    _apnsKey = await crypto.subtle.importKey(
+      "pkcs8", pemToDer(env.APNS_KEY_P8),
+      { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]
+    );
+  }
+  const signingInput = `${b64url(JSON.stringify({ alg: "ES256", kid: env.APNS_KEY_ID }))}.${b64url(JSON.stringify({ iss: env.APNS_TEAM_ID, iat: nowSec }))}`;
+  const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, _apnsKey, new TextEncoder().encode(signingInput));
+  _apnsJwt = { token: `${signingInput}.${b64urlBytes(sig)}`, at: nowSec };   // WebCrypto ECDSA = raw r||s = JOSE
+  return _apnsJwt.token;
+}
+
+async function sha256hex(msg) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(msg));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
 async function hmacHex(secret, msg) {
   const key = await crypto.subtle.importKey(
     "raw", new TextEncoder().encode(secret),
@@ -127,6 +166,73 @@ export default {
         return new Response(JSON.stringify({ status: r.status, reason }), { headers: { "content-type": "application/json" } });
       } catch (e) {
         return new Response(JSON.stringify({ status: 0, reason: "worker-fetch: " + e.message }), { status: 502, headers: { "content-type": "application/json" } });
+      }
+    }
+
+    // WAKE-MAC (added 2026-07-24). The phone taps "Wake Mac" over CELLULAR → hits this route directly
+    // (Cloudflare is always reachable; the Mac's own tunnel is DOWN because it's asleep). The Worker SIGNS
+    // an APNs push here (it holds APNS_KEY_P8) and sends it to the Mac ear app's token → Apple's
+    // Wake-on-Demand wakes the Mac to deliver it → JuniorEar.app runs → holds itself awake. This is the ONE
+    // channel that survives sleep + CGNAT (the Wi-Fi chip keeps the APNs socket alive even while asleep).
+    // The Mac token rides in the request (the phone caches it while the Mac is awake) — no server state.
+    if (path === "/wake-mac" && request.method === "POST") {
+      // AUTH: accept EITHER credential.
+      //  • RELAY_SECRET — the Mac backend / local tooling (24-char wrangler secret, shared with .env).
+      //  • relayAuthKey — the PHONE, which bakes in JUNIOR_API_TOKEN and can only derive
+      //    SHA256(apiToken+"junior-relay-auth") (APIConfig.relayAuthKey). The phone never holds RELAY_SECRET
+      //    (verified: they are NOT equal), so we derive relayAuthKey here from the JUNIOR_API_TOKEN secret
+      //    and compare. This is what the phone's relayAuthKey comment always intended.
+      const provided = request.headers.get("x-relay-secret") || "";
+      let ok = env.RELAY_SECRET && safeEqual(provided, env.RELAY_SECRET);
+      if (!ok && env.JUNIOR_API_TOKEN) {
+        const relayAuthKey = await sha256hex(env.JUNIOR_API_TOKEN + "junior-relay-auth");
+        ok = safeEqual(provided.toLowerCase(), relayAuthKey);
+      }
+      if (!ok) return new Response("unauthorized", { status: 401 });
+      if (!env.APNS_KEY_P8 || !env.APNS_KEY_ID || !env.APNS_TEAM_ID)
+        return new Response(JSON.stringify({ ok: false, reason: "worker APNs not configured — set APNS_KEY_P8/APNS_KEY_ID/APNS_TEAM_ID secrets" }), { status: 501, headers: { "content-type": "application/json" } });
+      let body;
+      try { body = await request.json(); } catch { return new Response("bad json", { status: 400 }); }
+      const token = String(body?.token || "").trim();
+      const topic = String(body?.topic || "com.manvir.JuniorEar");
+      const production = body?.production === true;
+      if (!/^[0-9a-f]{16,200}$/i.test(token)) return new Response(JSON.stringify({ ok: false, reason: "bad token" }), { status: 400, headers: { "content-type": "application/json" } });
+      const host = production ? "https://api.push.apple.com" : "https://api.sandbox.push.apple.com";
+      // Alert push, priority 10 = the most reliable wake. content-available so the app's handler also fires
+      // to grab a keep-awake assertion. A short visible banner doubles as "waking…" feedback on the Mac.
+      const payload = JSON.stringify({ aps: { alert: { title: "Junior", body: "Waking up…" }, sound: "default", "content-available": 1 }, wake: true });
+      try {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const jwt = await apnsWorkerJwt(env, nowSec);
+        const r = await fetch(`${host}/3/device/${token}`, {
+          method: "POST",
+          headers: {
+            authorization: `bearer ${jwt}`,
+            "apns-topic": topic, "apns-push-type": "alert", "apns-priority": "10",
+            "content-type": "application/json",
+          },
+          body: payload,
+        });
+        const text = await r.text();
+        let reason = "ok";
+        if (r.status !== 200) { try { reason = JSON.parse(text).reason || text; } catch { reason = text || ("status " + r.status); } }
+        // A sandbox token pushed to prod (or vice-versa) → BadDeviceToken. Retry the opposite env once so
+        // the phone never has to know which env its Mac registered under.
+        if (r.status !== 200 && /BadDeviceToken|DeviceTokenNotForTopic/i.test(reason)) {
+          const alt = production ? "https://api.sandbox.push.apple.com" : "https://api.push.apple.com";
+          const r2 = await fetch(`${alt}/3/device/${token}`, {
+            method: "POST",
+            headers: { authorization: `bearer ${jwt}`, "apns-topic": topic, "apns-push-type": "alert", "apns-priority": "10", "content-type": "application/json" },
+            body: payload,
+          });
+          const t2 = await r2.text();
+          let reason2 = "ok";
+          if (r2.status !== 200) { try { reason2 = JSON.parse(t2).reason || t2; } catch { reason2 = t2 || ("status " + r2.status); } }
+          return new Response(JSON.stringify({ ok: r2.status === 200, status: r2.status, reason: reason2, env: production ? "sandbox" : "prod" }), { headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ ok: r.status === 200, status: r.status, reason, env: production ? "prod" : "sandbox" }), { headers: { "content-type": "application/json" } });
+      } catch (e) {
+        return new Response(JSON.stringify({ ok: false, status: 0, reason: "worker: " + e.message }), { status: 502, headers: { "content-type": "application/json" } });
       }
     }
 

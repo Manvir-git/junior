@@ -1941,6 +1941,71 @@ app.post('/internal/say', (req, res) => {
   res.json({ ok: true, spoken })
 })
 
+// The Mac ANNOUNCES ITS OWN WAKE (JuniorEar observes NSWorkspace.didWakeNotification and POSTs here).
+// Phones then get a silent background push → they kick SSE + fast-repoll instantly instead of waiting out
+// their poll cadence. This is the universal fix for "Mac is up but phone shows connecting for 30s+":
+// the Mac KNOWS it woke; the phone shouldn't have to poll-discover it. Localhost-only.
+let _lastWokeAnnounce = 0
+app.post('/internal/mac-woke', async (req, res) => {
+  if (!isTrulyLocal(req)) return res.status(403).json({ error: 'local only' })
+  // Debounce: DarkWake/maintenance cycles can fire several didWake in a minute — one announce is enough.
+  if (Date.now() - _lastWokeAnnounce < 20000) return res.json({ ok: true, deduped: true })
+  _lastWokeAnnounce = Date.now()
+  console.log('[mac-woke] wake announced — nudging phones to reconnect')
+  // Fire-and-forget: the push can take seconds (direct-APNs timeouts before relay fallback) and the
+  // announcer shouldn't wait on it. Silent background push (wake:true → content-available, no banner),
+  // body '' so nothing is spoken; kind 'mac_awake' → the phone kicks SSE + fast-polls. All devices.
+  import('../tools/apnsPush.js')
+    .then(({ sendApnsPush }) => sendApnsPush({ title: '', body: '', data: { kind: 'mac_awake', at: Date.now() }, wake: true, target: 'all' }))
+    .then(r => console.log('[mac-woke] phone nudge:', JSON.stringify(r)))
+    .catch(e => console.log('[mac-woke] phone nudge failed:', e.message))
+  // TUNNEL PROBE: after wake, cloudflared often sits "online" (process alive) with dead edge
+  // connections, re-dialing on its own slow backoff — and pm2/supervisor only watch process
+  // liveness, so a not-routing tunnel passes every check (audited). Probe the PUBLIC url end-to-end
+  // after a settle grace; if it doesn't route, restart the tunnel to force fresh edge connections.
+  setTimeout(async () => {
+    try {
+      const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 8000)
+      const r = await fetch('https://juniordesign.uk/health', { signal: ctl.signal }).catch(() => null)
+      clearTimeout(t)
+      if (r && r.ok) { console.log('[mac-woke] tunnel routing OK'); return }
+      console.log('[mac-woke] tunnel NOT routing after wake — restarting junior-tunnel')
+      const { exec } = await import('child_process')
+      exec('pm2 restart junior-tunnel', (err) => err && console.log('[mac-woke] tunnel restart failed:', err.message))
+    } catch (e) { console.log('[mac-woke] tunnel probe error:', e.message) }
+  }, 15000)
+  res.json({ ok: true })
+})
+
+// Local helpers (JuniorEar) can push a real alert to the phones — e.g. "battery floor hit, Mac going to
+// sleep" so unreachability is ANNOUNCED, never discovered. Localhost-only, fire-and-forget.
+app.post('/internal/push', (req, res) => {
+  if (!isTrulyLocal(req)) return res.status(403).json({ error: 'local only' })
+  const title = String(req.body?.title || 'Junior').slice(0, 80)
+  const body  = String(req.body?.body  || '').slice(0, 240)
+  if (!body) return res.status(400).json({ error: 'body required' })
+  import('../tools/apnsPush.js')
+    .then(({ sendApnsPush }) => sendApnsPush({ title, body, target: 'all' }))
+    .then(r => console.log('[internal-push]', JSON.stringify(r)))
+    .catch(e => console.log('[internal-push] failed:', e.message))
+  res.json({ ok: true })
+})
+
+// The Mac EAR app (JuniorEar.app) reports its APNs device token here so Junior can target THIS Mac with a
+// WAKE push. The token is stored + mirrored to the cloud relay, which is what actually sends the wake push
+// (the relay is up even when the Mac is asleep; the Mac's own backend can't send its own wake). Localhost-only.
+app.post('/internal/register-mac-push', (req, res) => {
+  if (!isTrulyLocal(req)) return res.status(403).json({ error: 'local only' })
+  const token = String(req.body?.token || '').trim()
+  if (!/^[0-9a-f]{16,200}$/i.test(token)) return res.status(400).json({ error: 'bad token' })
+  try {
+    const p = path.join(JUNIOR_HOME, 'mac_push_token.json')
+    fss.writeFileSync(p, JSON.stringify({ token, kind: 'mac_ear', bundleId: 'com.manvir.JuniorEar', updatedAt: new Date().toISOString() }))
+    console.log(`[mac-push] registered wake token ${token.slice(0, 12)}…`)
+  } catch (e) { return res.status(500).json({ error: e.message }) }
+  res.json({ ok: true })
+})
+
 // Localhost-trusted command endpoint for the Mac ALWAYS-ON EAR (mac_ear). Runs the exact same agent
 // brain as /command but needs NO auth token (it's 127.0.0.1-only, same trust model as /internal/say)
 // and returns the reply TEXT so the ear speaks it itself THROUGH its echo-cancelling engine (that's what
@@ -2162,6 +2227,14 @@ app.get('/stream', auth, async (req, res) => {
   }
   requestSensor()
   const sensorPoll = setInterval(requestSensor, 5 * 60 * 1000)
+
+  // ZOMBIE REAPER: a Mac sleep leaves phone SSE sockets half-open — the 25s ping "writes" into the
+  // dead socket's buffer without erroring, so the zombie stays in sseClients, isPhoneConnected()
+  // lies true, and lock-screen pushes get SKIPPED (audited). OS-level TCP keepalive probes the peer
+  // and errors a half-open socket within ~30s → 'error'/'close' fire → the client is reaped and
+  // presence tells the truth again.
+  try { req.socket.setKeepAlive(true, 10000) } catch {}
+  req.on('error', () => { try { res.end() } catch {} })   // ensures 'close' fires → cleanup below
 
   req.on('close', () => {
     clearInterval(timer)
@@ -4329,6 +4402,18 @@ app.post('/iphone/apns-token', auth, async (req, res) => {
 app.get('/iphone/apns-token', auth, async (req, res) => {
   try { res.json(JSON.parse(await fs.readFile(APNS_TOKEN_FILE, 'utf-8'))) }
   catch { res.status(404).json({ error: 'no token' }) }
+})
+
+// GET /iphone/mac-wake-token — the phone caches the Mac EAR app's APNs token WHILE THE MAC IS AWAKE, so
+// when the Mac is later asleep the phone can POST it to the relay's /wake-mac (over cellular, direct to
+// Cloudflare) to poke the Mac awake. The token is stable across sleeps, so a cache-once is enough.
+app.get('/iphone/mac-wake-token', auth, async (req, res) => {
+  try {
+    const d = JSON.parse(await fs.readFile(path.join(JUNIOR_HOME, 'mac_push_token.json'), 'utf-8'))
+    if (!d?.token) return res.status(404).json({ error: 'mac ear not registered yet' })
+    // production:false → sandbox, matching JuniorEar.entitlements aps-environment=development.
+    res.json({ token: d.token, topic: d.bundleId || 'com.manvir.JuniorEar', production: false, updatedAt: d.updatedAt })
+  } catch { res.status(404).json({ error: 'mac ear not registered yet' }) }
 })
 
 // ── Health ────────────────────────────────────────────────────────────────────

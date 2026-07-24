@@ -20,6 +20,16 @@ function killStrayMirrors(sig = 'TERM') { try { execFile('pkill', [`-${sig}`, '-
 
 const BIN = join(process.cwd(), 'src', 'tools', 'screen', 'mirror')
 
+// DISPLAY WAKE — the field bug: with the Mac awake but the DISPLAY asleep (black screen), the stream
+// went black and taps did nothing; Manvir had to walk over and press a key. And mid-session the
+// 10-min displaysleep kicked in → "no refresh, no click, nothing works". Two pieces:
+//  • wakeDisplay(): `caffeinate -u -t 2` = a synthetic key-press — lights a dark display, shows the
+//    lock screen (which the mirror can stream). Fired on session start + before discrete inputs.
+//  • holdDisplay(pid): `caffeinate -d -w <mirror pid>` — display cannot sleep while THIS mirror
+//    lives, and the holder exits with the mirror automatically (no orphan, no leak).
+function wakeDisplay() { try { execFile('caffeinate', ['-u', '-t', '2'], () => {}) } catch {} }
+function holdDisplay(pid) { try { spawn('caffeinate', ['-d', '-w', String(pid)], { stdio: 'ignore', detached: true }).unref() } catch {} }
+
 // Quality = the size / fps / jpeg dial (higher = crisper small text + smoother, more CPU + data).
 const QUALITY = {
   low:    { width: 1000, fps: 8,  quality: 0.45 },
@@ -63,6 +73,8 @@ function spawnMirror() {
   const child = spawn(BIN, ['--width', String(cfg.width), '--fps', String(cfg.fps), '--quality', String(cfg.quality)], { stdio: ['ignore', 'pipe', 'pipe'] })
   S.child = child
   S.parse = Buffer.alloc(0)
+  wakeDisplay()               // a black display streams black — light it before frames start
+  holdDisplay(child.pid)      // and keep it lit for exactly as long as this mirror lives
   child.stdout.on('data', (chunk) => {
     if (!S || S.child !== child) return   // a respawned (quality-change) child must not feed the old buffer
     S.parse = Buffer.concat([S.parse, chunk])
@@ -110,6 +122,7 @@ export function screenStatus() {
 // on the phone (target-lock); the cursor only moves HERE, on the actual click — nowhere else.
 export async function screenTap(xNorm, yNorm, { kind = 'click' } = {}) {
   if (!S) return { ok: false, error: 'screen share not started' }
+  wakeDisplay()   // tap on a dark display = the "press a key" Manvir had to do in person — do it for him
   const x = Math.round(Math.max(0, Math.min(1, Number(xNorm))) * S.pW)
   const y = Math.round(Math.max(0, Math.min(1, Number(yNorm))) * S.pH)
   const r = kind === 'double' ? await mac.doubleClick(x, y)
@@ -130,10 +143,12 @@ export async function screenScroll(dx = 0, dy = 0) {
 }
 export async function screenType(text) {
   if (!S || !text) return { ok: false }
+  wakeDisplay()
   await mac.type(String(text)); return { ok: true }
 }
 export async function screenKey(combo) {
   if (!S || !combo) return { ok: false }
+  wakeDisplay()
   const c = String(combo)
   if (c === 'missioncontrol' || c === 'mission-control') { await mac.missionControl(); return { ok: true } }
   await mac.key(c); return { ok: true }

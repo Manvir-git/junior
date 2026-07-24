@@ -1,0 +1,232 @@
+// JuniorEar — the Mac's reachability agent + (next) the always-on ear, as a real .app. Two reasons
+// it must be an app bundle: (1) APNs push registration — the ONE channel that survives sleep+CGNAT,
+// so the phone can poke the Mac awake (Apple Wake-on-Demand, the same mechanism that rings a
+// sleeping Mac on calls); (2) the audio-capture TCC entitlement the ear's music-cancellation needs.
+//
+// POWER POLICY (Manvir's modes):
+//   Plugged in → menu choice:
+//     • "Always on"        — hold the Mac awake; the ambient ear can run 24/7. Free on AC.
+//     • "Wake on command"  — sleep normally (<1%/hr); the phone's wake-push works on AC (proven).
+//   On battery → sleeps normally by default (push queues until plugged/opened — OS gates battery
+//     network wakes). "Keep awake now" holds it up for when he needs it (~5-9%/hr on the 72Wh
+//     pack), with a 25% battery floor: below it the hold auto-releases and the phones get told,
+//     so a forgotten toggle can't kill the battery.
+//   A wake-POKE always gets a strong 10-min hold (DarkWake needs PreventSystemSleep — the idle
+//   assertion let it fall back asleep in 11s, proven in pmset log), then the policy takes over.
+
+import Cocoa
+import IOKit.pwr_mgt
+import IOKit.ps
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem?
+    private let backend = "http://127.0.0.1:4521"
+    private let batteryFloor = 25
+    private var policyTimer: Timer?
+
+    // Menu item refs so refreshMenu() can flip checkmarks/status without rebuilding the menu.
+    private var statusLine: NSMenuItem?
+    private var itemAlways: NSMenuItem?
+    private var itemWake:   NSMenuItem?
+    private var itemBatt:   NSMenuItem?
+
+    // AC default = always-on (the home-hub shape). Battery keep-awake is a session switch, not
+    // a persisted preference — "I'll keep it awake WHEN I NEED IT".
+    private var acMode: String {
+        get { UserDefaults.standard.string(forKey: "earModeAC") ?? "always" }
+        set { UserDefaults.standard.set(newValue, forKey: "earModeAC") }
+    }
+    private var batteryKeepAwake = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMenuBar()
+        NSApplication.shared.registerForRemoteNotifications()   // → didRegister… with the APNs token
+        // Announce OUR wake so the backend nudges the phones to reconnect instantly (the fix for
+        // "Mac is up but the phone showed Connecting for 30s+"). DarkWake doesn't fire this — the
+        // push handler below announces for that path.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        applyPolicy()
+        // Re-evaluate every 30s: catches AC↔battery flips, drain past the floor, and takes over
+        // after a poke's strong window lapses. One IOKit read — negligible.
+        policyTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.applyPolicy() }
+        log("launched — registering for push")
+    }
+
+    // MARK: - Power source
+    private func powerInfo() -> (ac: Bool, pct: Int) {
+        guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef] else { return (true, 100) }
+        for ps in list {
+            if let d = IOPSGetPowerSourceDescription(blob, ps)?.takeUnretainedValue() as? [String: Any] {
+                let ac  = (d[kIOPSPowerSourceStateKey as String] as? String) == kIOPSACPowerValue
+                let pct = d[kIOPSCurrentCapacityKey as String] as? Int ?? 100
+                return (ac, pct)
+            }
+        }
+        return (true, 100)   // no battery source = desktop
+    }
+
+    // MARK: - Policy
+    @objc private func applyPolicy() {
+        let p = powerInfo()
+        let shouldHold: Bool
+        if p.ac { shouldHold = (acMode == "always") }
+        else    { shouldHold = batteryKeepAwake && p.pct > batteryFloor }
+
+        if shouldHold { holdAwake(p.ac ? "Junior always-on (AC)" : "Junior keep-awake (battery)") }
+        else          { releaseAwake() }
+
+        // Battery floor: auto-release + tell the phones, so unreachability is announced, not silent.
+        if !p.ac && batteryKeepAwake && p.pct <= batteryFloor {
+            batteryKeepAwake = false
+            log("battery floor (\(batteryFloor)%) hit — letting the Mac sleep normally")
+            notifyPhones("Mac battery at \(p.pct)% — letting it sleep. It's reachable again once plugged in.")
+        }
+        refreshMenu(p)
+    }
+
+    // MARK: - Power assertions
+    private var sleepAssertion: IOPMAssertionID = 0
+    private func holdAwake(_ reason: String) {
+        guard sleepAssertion == 0 else { return }
+        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                                    IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                    reason as CFString, &sleepAssertion)
+    }
+    private func releaseAwake() {
+        if sleepAssertion != 0 { IOPMAssertionRelease(sleepAssertion); sleepAssertion = 0 }
+    }
+
+    // A wake-push lands as a DARK wake, and only PreventSystemSleep holds one (the idle assertion
+    // let the Mac fall back asleep 11s after the poke — pmset log proof). 10-min window, re-armed
+    // per poke, auto-released so a stray poke can't drain the battery; then applyPolicy() rules.
+    private var strongAssertion: IOPMAssertionID = 0
+    private var strongReleaseTimer: Timer?
+    private func holdAwakeStrong(_ reason: String, minutes: Double = 10) {
+        if strongAssertion != 0 { IOPMAssertionRelease(strongAssertion); strongAssertion = 0 }
+        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventSystemSleep as CFString,
+                                    IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                    reason as CFString, &strongAssertion)
+        strongReleaseTimer?.invalidate()
+        strongReleaseTimer = Timer.scheduledTimer(withTimeInterval: minutes * 60, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            if self.strongAssertion != 0 { IOPMAssertionRelease(self.strongAssertion); self.strongAssertion = 0 }
+            self.log("strong keep-awake released (poke window over) — policy takes it from here")
+            self.applyPolicy()
+        }
+    }
+
+    // MARK: - Wake announce (Mac → backend → phones reconnect instantly)
+    @objc private func didWake(_ note: Notification) {
+        log("💡 Mac woke — announcing to backend (nudges phones)")
+        announceWoke(attempt: 0)
+        applyPolicy()
+    }
+    // Right after wake the loopback server is up instantly but Wi-Fi can take a few seconds —
+    // retry so the phone nudge never silently dies while the network settles.
+    private func announceWoke(attempt: Int) {
+        guard attempt < 5, let url = URL(string: "\(backend)/internal/mac-woke") else { return }
+        var req = URLRequest(url: url); req.httpMethod = "POST"; req.timeoutInterval = 5
+        URLSession.shared.dataTask(with: req) { _, resp, err in
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
+            if ok { self.log("wake announced (attempt \(attempt))") }
+            else {
+                self.log("wake announce failed (attempt \(attempt)): \(err?.localizedDescription ?? "http")")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.announceWoke(attempt: attempt + 1) }
+            }
+        }.resume()
+    }
+
+    private func notifyPhones(_ body: String) {
+        guard let url = URL(string: "\(backend)/internal/push") else { return }
+        var req = URLRequest(url: url); req.httpMethod = "POST"; req.timeoutInterval = 5
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["title": "Junior", "body": body])
+        URLSession.shared.dataTask(with: req).resume()
+    }
+
+    // MARK: - APNs
+    func application(_ application: NSApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        log("APNs token: \(hex.prefix(16))…")
+        registerToken(hex)
+    }
+    func application(_ application: NSApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        log("APNs register FAILED: \(error.localizedDescription) (needs push capability + signing with your team)")
+    }
+    // A wake-push arrived (Wake-on-Demand woke the Mac to deliver it — usually a DARK wake). Hold it
+    // strongly and announce ourselves: NSWorkspace.didWakeNotification does NOT fire for DarkWake.
+    func application(_ application: NSApplication, didReceiveRemoteNotification userInfo: [String : Any]) {
+        log("⚡ wake push received — holding awake (strong, 10 min window)")
+        holdAwakeStrong("woken by push")
+        updateStatus("● awake (poked)")
+        announceWoke(attempt: 0)
+    }
+
+    // Send our device token to Junior so it can target THIS Mac with a wake push (via the relay).
+    private func registerToken(_ hex: String) {
+        guard let url = URL(string: "\(backend)/internal/register-mac-push") else { return }
+        var req = URLRequest(url: url); req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["token": hex, "kind": "mac_ear"])
+        URLSession.shared.dataTask(with: req) { _, resp, _ in
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
+            DispatchQueue.main.async { self.updateStatus(ok ? "● registered" : "● token (backend?)") }
+        }.resume()
+    }
+
+    // MARK: - Menu bar
+    private func setupMenuBar() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem?.button?.title = "👂"
+        let menu = NSMenu()
+        let status = NSMenuItem(title: "JuniorEar", action: nil, keyEquivalent: ""); statusLine = status
+        menu.addItem(status)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "When plugged in:", action: nil, keyEquivalent: ""))
+        let always = NSMenuItem(title: "Always on (ear + reachable)", action: #selector(setACAlways), keyEquivalent: "")
+        always.target = self; always.indentationLevel = 1; itemAlways = always; menu.addItem(always)
+        let wake = NSMenuItem(title: "Wake on command (sleep normally)", action: #selector(setACWake), keyEquivalent: "")
+        wake.target = self; wake.indentationLevel = 1; itemWake = wake; menu.addItem(wake)
+        menu.addItem(.separator())
+        let batt = NSMenuItem(title: "Keep awake now (battery)", action: #selector(toggleBatteryKeepAwake), keyEquivalent: "")
+        batt.target = self; itemBatt = batt; menu.addItem(batt)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q"))
+        statusItem?.menu = menu
+        refreshMenu(powerInfo())
+    }
+
+    @objc private func setACAlways() { acMode = "always"; applyPolicy() }
+    @objc private func setACWake()   { acMode = "wake";   applyPolicy() }
+    @objc private func toggleBatteryKeepAwake() {
+        batteryKeepAwake.toggle()
+        log(batteryKeepAwake ? "battery keep-awake ON (floor \(batteryFloor)%)" : "battery keep-awake OFF")
+        applyPolicy()
+    }
+
+    private func refreshMenu(_ p: (ac: Bool, pct: Int)) {
+        itemAlways?.state = acMode == "always" ? .on : .off
+        itemWake?.state   = acMode == "wake"   ? .on : .off
+        itemBatt?.state   = batteryKeepAwake   ? .on : .off
+        itemBatt?.title   = "Keep awake now (battery, auto-off < \(batteryFloor)%)"
+        let holding = sleepAssertion != 0 || strongAssertion != 0
+        let src = p.ac ? "AC" : "battery \(p.pct)%"
+        statusLine?.title = holding ? "● Holding awake (\(src))" : "○ Sleeping normally (\(src)) — wake by phone\(p.ac ? "" : " when plugged in")"
+    }
+    private func updateStatus(_ s: String) { statusItem?.button?.toolTip = s; log(s) }
+    @objc private func quit() { releaseAwake(); NSApplication.shared.terminate(nil) }
+
+    // MARK: - Log (file the backend/CLI can read)
+    private func log(_ s: String) {
+        let line = "\(ISO8601DateFormatter().string(from: Date()))  \(s)\n"
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".junior")
+        let url = dir.appendingPathComponent("mac_ear_app.log")
+        if let d = line.data(using: .utf8) {
+            if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(d); try? h.close() }
+            else { try? d.write(to: url) }
+        }
+        print(s)
+    }
+}

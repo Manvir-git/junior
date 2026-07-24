@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>          <string>JuniorEar</string>
+    <key>CFBundleDisplayName</key>   <string>Junior Ear</string>
+    <key>CFBundleIdentifier</key>    <string>com.manvir.JuniorEar</string>
+    <key>CFBundlePackageType</key>   <string>APPL</string>
+    <key>CFBundleShortVersionString</key> <string>1.0</string>
+    <key>CFBundleVersion</key>       <string>1</string>
+    <!-- Menu-bar agent: no Dock icon, runs in the background as the always-on ear. -->
+    <key>LSUIElement</key>          <true/>
+    <key>LSMinimumSystemVersion</key> <string>13.0</string>
+    <!-- Usage strings for when the mic/wake/command ear is integrated next. Audio-capture (system tap)
+         for the full music-cancellation gets added with that step. -->
+    <key>NSMicrophoneUsageDescription</key>        <string>Junior listens for your wake word and commands.</string>
+    <key>NSSpeechRecognitionUsageDescription</key> <string>Junior transcribes your spoken commands on-device.</string>
+</dict>
+</plist>

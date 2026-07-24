@@ -20,6 +20,11 @@ import { homedir } from 'os'
 
 const CONFIG_FILE = join(homedir(), '.junior', 'apns_config.json')
 const TOKEN_FILE  = join(homedir(), '.junior', 'apns_token.json')
+// Sticky delivery-path memory (direct APNs vs Cloudflare relay) — survives restarts so the first
+// push after boot doesn't re-pay the direct-path timeout on networks where Apple is blocked.
+const PATH_FILE   = join(homedir(), '.junior', 'apns_path.json')
+let _lastGoodPath = null
+try { _lastGoodPath = JSON.parse(readFileSync(PATH_FILE, 'utf8')).path || null } catch {}
 
 function expand(p) { return p && p.startsWith('~') ? join(homedir(), p.slice(1).replace(/^[/\\]/, '')) : p }
 
@@ -161,28 +166,32 @@ export async function sendApnsPush({ title, body, data = {}, badge, sound = 'def
     const deadReasons = {}                 // token → last hard-failure reason (both envs)
     let lastErr = null
     const firstEnv = /prod/i.test(tokens[0]?.env || '') || cfg.production
-    for (const prod of [firstEnv, !firstEnv]) {
-      for (const t of tokens.map(x => x.token)) {
-        if (delivered.has(t)) continue
-        const r = await apnsSendOne(cfg, t, prod, payloadStr, pushType, priority)
-        if (r.ok) delivered.add(t)
-        else if (r.reason) { lastErr = r.reason; if (/BadDeviceToken|Unregistered|DeviceTokenNotForTopic/i.test(r.reason)) deadReasons[t] = r.reason }
-      }
-    }
-    // DIRECT APNs BLOCKED? (the Mac's network can't reach Apple's push servers — proven ETIMEDOUT, while the
-    // phone still gets other apps' pushes because those come from cloud servers.) Route through the Cloudflare
-    // relay, whose network CAN reach APNs — same path every other app effectively uses. The Mac still SIGNS
-    // the push here; the relay only forwards it. Only runs if nothing landed directly + the relay is set.
-    if (!delivered.size && process.env.RELAY_URL) {
+    const tryPath = async (via) => {
       for (const prod of [firstEnv, !firstEnv]) {
         for (const t of tokens.map(x => x.token)) {
           if (delivered.has(t)) continue
-          const r = await sendViaRelay(cfg, t, prod, payloadStr, pushType, priority)
+          const r = via === 'direct'
+            ? await apnsSendOne(cfg, t, prod, payloadStr, pushType, priority)
+            : await sendViaRelay(cfg, t, prod, payloadStr, pushType, priority)
           if (r.ok) delivered.add(t)
-          else if (r.reason) { lastErr = 'relay: ' + r.reason; if (/BadDeviceToken|Unregistered|DeviceTokenNotForTopic/i.test(r.reason)) deadReasons[t] = r.reason }
+          else if (r.reason) { lastErr = (via === 'relay' ? 'relay: ' : '') + r.reason; if (/BadDeviceToken|Unregistered|DeviceTokenNotForTopic/i.test(r.reason)) deadReasons[t] = r.reason }
         }
       }
-      if (delivered.size) console.log(`[apns] delivered ${delivered.size} via relay (direct APNs unreachable)`)
+    }
+    // STICKY PATH: on this network direct APNs is often BLOCKED (proven ETIMEDOUT) and every direct attempt
+    // burns an 8s timeout × token × env before the relay saves it — up to ~16s of dead latency per push,
+    // which killed time-critical nudges (mac_awake reconnect). Remember which path delivered last time and
+    // LEAD with it; still fall back to the other, so a network change heals itself on the next send.
+    // (The relay Worker forwards to APNs from Cloudflare's network; the .p8 still never leaves the Mac.)
+    const order = _lastGoodPath === 'relay' && process.env.RELAY_URL ? ['relay', 'direct'] : ['direct', 'relay']
+    for (const via of order) {
+      if (via === 'relay' && !process.env.RELAY_URL) continue
+      await tryPath(via)
+      if (delivered.size) {
+        if (via !== _lastGoodPath) { _lastGoodPath = via; try { const { writeFileSync } = await import('fs'); writeFileSync(PATH_FILE, JSON.stringify({ path: via })) } catch {} }
+        if (via === 'relay') console.log(`[apns] delivered ${delivered.size} via relay (direct APNs unreachable)`)
+        break
+      }
     }
     // Prune tokens that are permanently dead on BOTH envs (old app installs) so the file doesn't
     // rot with stale entries that make every send report partial failures.

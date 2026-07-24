@@ -73,11 +73,12 @@ const MCP_READONLY = /^mcp__.+?__(search|list|get|find|read|query|lookup)/i
 
 // External send / UI-automation tools (WhatsApp/iMessage/email). Like the MCP read tools above,
 // an ISOLATED failure is request- or environment-level — a contact not in Contacts, WhatsApp
-// desktop not logged in, a transient compose-focus miss — none of which a process restart can fix,
-// so flagging one just yields an un-remediable escalation (seen live 2026-07-18: a lone
-// sendWhatsAppMessage failure looped the repair agent forever). A tool that is genuinely broken
-// fails on EVERY call (repeated errors) and is still flagged.
-const BEST_EFFORT_SEND = new Set(['sendWhatsAppMessage', 'sendWhatsAppImage', 'sendIMessage', 'sendEmail'])
+// desktop not logged in, a transient compose-focus miss, a missing Accessibility grant or a
+// Messages-window AX path that shifted across a macOS version (deleteIMessageChat) — none of which
+// a process restart can fix, so flagging one just yields an un-remediable escalation (seen live
+// 2026-07-18: a lone sendWhatsAppMessage failure looped the repair agent forever). A tool that is
+// genuinely broken fails on EVERY call (repeated errors) and is still flagged.
+const BEST_EFFORT_SEND = new Set(['sendWhatsAppMessage', 'sendWhatsAppImage', 'sendIMessage', 'sendEmail', 'deleteIMessageChat'])
 
 // Only flags a tool as broken if its MOST RECENT call failed — a tool that errored a few
 // times then started succeeding (e.g. after a fix) is NOT a current problem. This avoids

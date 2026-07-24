@@ -1,0 +1,23 @@
+name: JuniorEar
+options:
+  bundleIdPrefix: com.manvir
+  deploymentTarget:
+    macOS: "13.0"
+targets:
+  JuniorEar:
+    type: application
+    platform: macOS
+    sources:
+      - JuniorEar
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.manvir.JuniorEar
+        INFOPLIST_FILE: JuniorEar/Info.plist
+        CODE_SIGN_ENTITLEMENTS: JuniorEar/JuniorEar.entitlements
+        DEVELOPMENT_TEAM: 3353FX77RU
+        CODE_SIGN_STYLE: Automatic
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        MACOSX_DEPLOYMENT_TARGET: "13.0"
+        SWIFT_VERSION: "5.0"
+        ENABLE_HARDENED_RUNTIME: YES
