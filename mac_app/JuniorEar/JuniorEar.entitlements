@@ -7,5 +7,9 @@
          Apple Developer account, signed with team 3353FX77RU. -->
     <key>com.apple.developer.aps-environment</key>
     <string>development</string>
+    <!-- Hardened Runtime blocks mic access WITHOUT this, even after the user grants the TCC prompt.
+         The always-on ear needs the microphone. -->
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
 </dict>
 </plist>

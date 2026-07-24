@@ -29,6 +29,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var itemAlways: NSMenuItem?
     private var itemWake:   NSMenuItem?
     private var itemBatt:   NSMenuItem?
+    private var itemEar:    NSMenuItem?
+
+    // The ear runs when the user has it enabled (persisted). Default ON so the "always-on ear" is
+    // on by default — it prompts for mic + speech permission the first time.
+    private var earOn: Bool {
+        get { UserDefaults.standard.object(forKey: "earOn") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "earOn") }
+    }
 
     // AC default = always-on (the home-hub shape). Battery keep-awake is a session switch, not
     // a persisted preference — "I'll keep it awake WHEN I NEED IT".
@@ -55,6 +63,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Re-evaluate every 30s: catches AC↔battery flips, drain past the floor, and takes over
         // after a poke's strong window lapses. One IOKit read — negligible.
         policyTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.applyPolicy() }
+        // The ear logs into the same file + reflects its state in the menu icon.
+        Ear.shared.setLogger { [weak self] s in self?.log(s) }
+        Ear.shared.onState = { [weak self] on in DispatchQueue.main.async { self?.refreshEar(on) } }
+        if earOn { Ear.shared.start() }   // prompts for mic + speech permission on first run
         log("launched — registering for push")
     }
 
@@ -221,6 +233,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let batt = NSMenuItem(title: "Keep awake now (battery)", action: #selector(toggleBatteryKeepAwake), keyEquivalent: "")
         batt.target = self; itemBatt = batt; menu.addItem(batt)
         menu.addItem(.separator())
+        let ear = NSMenuItem(title: "Listening (always-on ear)", action: #selector(toggleEar), keyEquivalent: "")
+        ear.target = self; itemEar = ear; menu.addItem(ear)
+        menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q"))
         statusItem?.menu = menu
         refreshMenu(powerInfo())
@@ -228,6 +243,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func setACAlways() { acMode = "always"; applyPolicy() }
     @objc private func setACWake()   { acMode = "wake";   applyPolicy() }
+    @objc private func toggleEar() {
+        earOn.toggle()
+        log(earOn ? "ear enabled" : "ear disabled")
+        earOn ? Ear.shared.start() : Ear.shared.stop()
+        refreshEar(Ear.shared.running)
+    }
+    private func refreshEar(_ on: Bool) {
+        itemEar?.state = on ? .on : .off
+        // 👂 when listening, 🔇 muted-ear look when off — the menu-bar glyph tells the state at a glance.
+        statusItem?.button?.title = on ? "👂" : "🙉"
+    }
     @objc private func toggleBatteryKeepAwake() {
         batteryKeepAwake.toggle()
         log(batteryKeepAwake ? "battery keep-awake ON (floor \(batteryFloor)%)" : "battery keep-awake OFF")

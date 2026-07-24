@@ -7,12 +7,14 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		5849CD3F2B739485CD0187EF /* Ear.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D03520BDF2CE2ACB91DC387 /* Ear.swift */; };
 		B3ABD996D4EB30FE6A22D9EA /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92F4B26269D01AFA1A2F66C4 /* main.swift */; };
 		B5805D4DCDB83C2DAED7EED8 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDDFB6C07A0860282B2C98F6 /* AppDelegate.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		1A54FFE181F71340CAA283F6 /* JuniorEar.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = JuniorEar.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		2D03520BDF2CE2ACB91DC387 /* Ear.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ear.swift; sourceTree = "<group>"; };
 		79F1C36B0AAEF527C11C5B61 /* JuniorEar.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = JuniorEar.entitlements; sourceTree = "<group>"; };
 		92F4B26269D01AFA1A2F66C4 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
 		A364AA9ABED95BCD20F8D09C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -40,6 +42,7 @@
 			isa = PBXGroup;
 			children = (
 				CDDFB6C07A0860282B2C98F6 /* AppDelegate.swift */,
+				2D03520BDF2CE2ACB91DC387 /* Ear.swift */,
 				A364AA9ABED95BCD20F8D09C /* Info.plist */,
 				79F1C36B0AAEF527C11C5B61 /* JuniorEar.entitlements */,
 				92F4B26269D01AFA1A2F66C4 /* main.swift */,
@@ -77,6 +80,7 @@
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
 					1E41D4C62CCDEB37D24539CC = {
+						DevelopmentTeam = 3353FX77RU;
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -106,6 +110,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				B5805D4DCDB83C2DAED7EED8 /* AppDelegate.swift in Sources */,
+				5849CD3F2B739485CD0187EF /* Ear.swift in Sources */,
 				B3ABD996D4EB30FE6A22D9EA /* main.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
