@@ -8,7 +8,9 @@
 
 /* Begin PBXBuildFile section */
 		1F9463F598E05E4EB50C73A6 /* SystemAudioTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8228BBDFC9A03F94E6811F7F /* SystemAudioTap.swift */; };
+		439E6646E9615480A862C7AD /* MacWakeDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC525D9031DB3CFAFD902A0F /* MacWakeDetector.swift */; };
 		5849CD3F2B739485CD0187EF /* Ear.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D03520BDF2CE2ACB91DC387 /* Ear.swift */; };
+		76F7E399DA33B2E199FBA118 /* JuniorWake.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = A143E1D4580AD2F42581EB22 /* JuniorWake.mlmodel */; };
 		B3ABD996D4EB30FE6A22D9EA /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92F4B26269D01AFA1A2F66C4 /* main.swift */; };
 		B5805D4DCDB83C2DAED7EED8 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDDFB6C07A0860282B2C98F6 /* AppDelegate.swift */; };
 /* End PBXBuildFile section */
@@ -19,7 +21,9 @@
 		79F1C36B0AAEF527C11C5B61 /* JuniorEar.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = JuniorEar.entitlements; sourceTree = "<group>"; };
 		8228BBDFC9A03F94E6811F7F /* SystemAudioTap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemAudioTap.swift; sourceTree = "<group>"; };
 		92F4B26269D01AFA1A2F66C4 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		A143E1D4580AD2F42581EB22 /* JuniorWake.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWake.mlmodel; sourceTree = "<group>"; };
 		A364AA9ABED95BCD20F8D09C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		AC525D9031DB3CFAFD902A0F /* MacWakeDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacWakeDetector.swift; sourceTree = "<group>"; };
 		CDDFB6C07A0860282B2C98F6 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -47,6 +51,8 @@
 				2D03520BDF2CE2ACB91DC387 /* Ear.swift */,
 				A364AA9ABED95BCD20F8D09C /* Info.plist */,
 				79F1C36B0AAEF527C11C5B61 /* JuniorEar.entitlements */,
+				A143E1D4580AD2F42581EB22 /* JuniorWake.mlmodel */,
+				AC525D9031DB3CFAFD902A0F /* MacWakeDetector.swift */,
 				92F4B26269D01AFA1A2F66C4 /* main.swift */,
 				8228BBDFC9A03F94E6811F7F /* SystemAudioTap.swift */,
 			);
@@ -114,6 +120,8 @@
 			files = (
 				B5805D4DCDB83C2DAED7EED8 /* AppDelegate.swift in Sources */,
 				5849CD3F2B739485CD0187EF /* Ear.swift in Sources */,
+				76F7E399DA33B2E199FBA118 /* JuniorWake.mlmodel in Sources */,
+				439E6646E9615480A862C7AD /* MacWakeDetector.swift in Sources */,
 				1F9463F598E05E4EB50C73A6 /* SystemAudioTap.swift in Sources */,
 				B3ABD996D4EB30FE6A22D9EA /* main.swift in Sources */,
 			);

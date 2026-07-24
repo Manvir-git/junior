@@ -60,6 +60,10 @@ final class Ear {
     private var preDuckVolume: Int = -1
     private var duckResetTimer: Timer?
 
+    // Neural wake (our own model) — the PRIMARY trigger; SFSpeech only transcribes the command after.
+    private let wakeDetector = MacWakeDetector()
+    private var neuralWake = false
+
     // Recognition
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private var request: SFSpeechAudioBufferRecognitionRequest?
@@ -155,6 +159,12 @@ final class Ear {
             return b
         }()
 
+        // Neural wake — fires on the SOUND of "junior" (works over loud music, unlike transcript match).
+        wakeDetector.setLogger(log)
+        wakeDetector.attach(format: procFormat)
+        neuralWake = wakeDetector.available
+        wakeDetector.onWake = { [weak self] conf in self?.onNeuralWake(conf) }
+
         installTap(input)
         engine.prepare()
         do { try engine.start() } catch { log("👂 ear: engine.start failed: \(error)"); return }
@@ -172,6 +182,23 @@ final class Ear {
         running = true
         log("👂 Junior is listening — wake word “\(wake)”, music at 100%")
         onState?(true)
+    }
+
+    // MARK: - Neural wake fired → barge-in + duck + take the command clean
+    private func onNeuralWake(_ conf: Double) {
+        // Barge-in: cut Junior off the instant the wake is heard while it's speaking.
+        if isSpeaking { stopPlayback(); log("👂 ⏹ barge-in") }
+        // Isolation: a "junior" coming OUT of the speakers (song/call/TTS) sits at bleed level —
+        // require the mic to be clearly louder (you, in the room) before accepting.
+        guard gateAllowsCommand() else { return }
+        duckIfPlaying()                 // quiet the music so SFSpeech gets the command clean
+        awaitingCommand = true
+        awaitUntil = Date().addingTimeInterval(7)
+        pendingCmd = nil
+        lastResultAt = Date()           // don't let a stale transcript endpoint immediately
+        // Reset SFSpeech so the command is transcribed fresh (against the now-ducked audio).
+        task?.cancel()
+        log("👂 wake → listening for your command…")
     }
 
     // MARK: - Isolation gate
@@ -328,40 +355,25 @@ final class Ear {
             if let r = result {
                 let t = r.bestTranscription.formattedString
                 if !t.isEmpty { self.lastResultAt = Date() }
-                let hasWake = t.lowercased().contains(self.wake)
-                if hasWake && self.isSpeaking && !self.bargedThisUtterance {
-                    self.bargedThisUtterance = true
-                    self.stopPlayback()
-                    self.log("👂 ⏹ barge-in — listening…")
-                }
-                // Without AEC the mic hears Junior's own replies — ignore input while speaking.
-                if hasWake, !self.isSpeaking, self.gateAllowsCommand() {
-                    self.duckIfPlaying()
-                    let playingLoud: Bool = {
-                        if #available(macOS 14.4, *) { return SystemAudioTap.shared.isPlayingAudio }
-                        return false
-                    }()
-                    if playingLoud && !self.awaitingCommand {
-                        // The words that RODE ALONG with the wake were transcribed against loud music —
-                        // they're unreliable (field bug: "skip 30 seconds" → "21"). We've just ducked:
-                        // throw the polluted take away, reset the recognizer, and capture the command
-                        // CLEAN. The user simply keeps talking (or repeats) into the ducked quiet.
-                        self.awaitingCommand = true
-                        self.awaitUntil = Date().addingTimeInterval(7)
-                        self.pendingCmd = nil
-                        self.log("👂 wake heard over audio — ducked, taking the command clean…")
-                        self.task?.cancel()   // handler tail restarts recognition fresh
-                    } else if let cmd = self.commandAfterWake(t), Self.isRealCommand(cmd) {
-                        if cmd != self.lastFired || Date().timeIntervalSince(self.lastFiredAt) > 6 { self.pendingCmd = cmd }
+                let cand = t.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+
+                if self.neuralWake {
+                    // Neural model owns the wake. SFSpeech ONLY supplies the command, and ONLY after a
+                    // confirmed wake (awaitingCommand). Everything else it "hears" is ignored — so
+                    // Junior never acts on ambient speech, its own replies, or a call.
+                    if self.awaitingCommand, !self.isSpeaking, Date() < self.awaitUntil {
+                        let cmd = self.commandAfterWake(cand) ?? cand    // strip a leading "junior" if present
+                        if Self.isRealCommand(cmd) { self.pendingCmd = cmd }
                     }
-                }
-                // Clean-take mode: wake already landed; this fresh transcript IS the command.
-                if self.awaitingCommand, !self.isSpeaking, !hasWake, !t.isEmpty {
-                    if Date() < self.awaitUntil {
-                        let cand = t.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-                        if Self.isRealCommand(cand) { self.pendingCmd = cand }
-                    } else {
-                        self.awaitingCommand = false
+                } else {
+                    // Fallback (model missing): the old transcript-wake path.
+                    let hasWake = cand.contains(self.wake)
+                    if hasWake && self.isSpeaking && !self.bargedThisUtterance { self.bargedThisUtterance = true; self.stopPlayback() }
+                    if hasWake, !self.isSpeaking, self.gateAllowsCommand() {
+                        self.duckIfPlaying()
+                        if let cmd = self.commandAfterWake(cand), Self.isRealCommand(cmd) {
+                            if cmd != self.lastFired || Date().timeIntervalSince(self.lastFiredAt) > 6 { self.pendingCmd = cmd }
+                        }
                     }
                 }
             }
@@ -392,7 +404,11 @@ final class Ear {
             if let mono = AVAudioPCMBuffer(pcmFormat: self.monoFormat, frameCapacity: buffer.frameLength) {
                 mono.frameLength = buffer.frameLength
                 memcpy(mono.floatChannelData![0], ch[peakCh], n * MemoryLayout<Float>.size)
-                self.request?.append(mono)
+                self.request?.append(mono)                 // → SFSpeech (command transcription)
+                // → neural wake detector. Don't feed it Junior's OWN voice (no AEC to remove it);
+                // the mono peak-channel buffer is the mic, which does include TTS bleed — but the
+                // isSpeaking guard in onNeuralWake + the bleed gate keep self-triggers out.
+                self.wakeDetector.analyze(mono)
             }
         }
     }
