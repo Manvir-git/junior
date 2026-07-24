@@ -27,6 +27,7 @@ final class SystemAudioTap {
     // on arm64, and an occasionally-stale read is harmless here).
     private(set) var refDb: Float = -120
     private(set) var lastLoudAt = Date.distantPast
+    private var lastDiag = Date.distantPast
     var isPlayingAudio: Bool { Date().timeIntervalSince(lastLoudAt) < 0.8 }   // speakers active right now
 
     // Raw reference ring (mono float, at the tap's rate — 48k) for the echo canceller. The IOProc
@@ -98,6 +99,12 @@ final class SystemAudioTap {
                 let db = 20 * log10(max((sum / Float(n)).squareRoot(), 1e-7))
                 self.refDb = db
                 if db > -45 { self.lastLoudAt = Date() }   // "the speakers are actually saying something"
+                // DIAGNOSTIC (every ~3s): is the tap actually getting the Mac's audio, or all zeros?
+                // All-zeros while a show plays = the macOS 26 tap bug → AEC/gate have no reference.
+                if Date().timeIntervalSince(self.lastDiag) > 3 {
+                    self.lastDiag = Date()
+                    self.log(String(format: "👂 tap ref level: %.0f dB %@", db, db < -90 ? "⚠️ SILENT (tap not capturing — reference dead)" : "(capturing ✓)"))
+                }
             }
             // Downmix all buffers/channels to mono and append to the reference ring for the AEC.
             self.refLock.lock()

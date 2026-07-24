@@ -143,22 +143,28 @@ final class Ear {
         wake = (fileValue("ear_wake.txt") ?? "junior").lowercased()
         voice = fileValue("ear_voice.txt") ?? "Tara (English (India))"
         useKokoro = voice.lowercased() == "kokoro"
-        aecMode = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_aec.txt").path)
+        // APPLE'S ECHO CANCELLATION (VPIO) is the DEFAULT now — it's Apple's own AudioUnit, the best
+        // echo there is, and it cancels the Mac's audio from the mic. `touch ~/.junior/ear_rawmic.txt`
+        // for the raw-mic + correlation-gate path instead.
+        aecMode = !FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_rawmic.txt").path)
 
         let input = engine.inputNode
         if engine.attachedNodes.contains(player) == false { engine.attach(player) }
 
         if aecMode {
-            do { try input.setVoiceProcessingEnabled(true); vpEnabled = true; log("👂 legacy AEC mode (VPIO — system audio will dip)") }
-            catch { log("👂 ear: AEC failed: \(error)"); return }
-            if #available(macOS 14.0, *) {
+            do { try input.setVoiceProcessingEnabled(true); vpEnabled = true; log("👂 Apple echo cancellation ON (VPIO)") }
+            catch { log("👂 ear: VPIO failed: \(error) — falling back to raw mic"); aecMode = false }
+            if aecMode, #available(macOS 14.0, *) {
+                // enableAdvancedDucking: dip other audio ONLY when speech is present (near/far), not
+                // constantly; .min = the smallest dip Apple allows. There is NO zero-duck option
+                // (verified in Apple's WWDC23 docs) — this is the least duck + full echo cancellation.
                 input.voiceProcessingOtherAudioDuckingConfiguration =
                     AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: true, duckingLevel: .min)
             }
-        } else {
-            // Raw mic — zero system-wide ducking, music stays at 100%. Isolation comes from the tap gate.
+        }
+        if !aecMode {
             if vpEnabled { try? input.setVoiceProcessingEnabled(false); vpEnabled = false }
-            log("👂 full-volume mode — no ducking; isolation via system-audio reference")
+            log("👂 raw-mic mode — isolation via correlation gate + duck-on-command")
         }
         procFormat = input.outputFormat(forBus: 0)
         playFormat = engine.outputNode.inputFormat(forBus: 0)
@@ -294,6 +300,7 @@ final class Ear {
 
     // MARK: - Duck only while YOU are speaking a command
     private func duckIfPlaying() {
+        if aecMode { return }      // VPIO does its own minimal ducking — don't stack osascript on top
         if aec != nil { return }   // AEC handles isolation → NO ducking, full volume always
         guard !ducked else { rearmDuckReset(); return }
         if #available(macOS 14.4, *) { guard SystemAudioTap.shared.isPlayingAudio else { return } } else { return }
