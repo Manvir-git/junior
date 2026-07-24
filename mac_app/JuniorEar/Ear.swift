@@ -117,7 +117,7 @@ final class Ear {
         engine.stop()
         // VPIO (legacy mode) ducks ALL system audio while enabled — release it or music stays dipped.
         if vpEnabled { try? engine.inputNode.setVoiceProcessingEnabled(false); vpEnabled = false }
-        if #available(macOS 14.4, *) { SystemAudioTap.shared.stop() }
+        if #available(macOS 13.0, *) { SystemAudioTap.shared.stop() }
         unduck()
         log("👂 ear: stopped")
         onState?(false)
@@ -143,10 +143,9 @@ final class Ear {
         wake = (fileValue("ear_wake.txt") ?? "junior").lowercased()
         voice = fileValue("ear_voice.txt") ?? "Tara (English (India))"
         useKokoro = voice.lowercased() == "kokoro"
-        // APPLE'S ECHO CANCELLATION (VPIO) is the DEFAULT now — it's Apple's own AudioUnit, the best
-        // echo there is, and it cancels the Mac's audio from the mic. `touch ~/.junior/ear_rawmic.txt`
-        // for the raw-mic + correlation-gate path instead.
-        aecMode = !FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_rawmic.txt").path)
+        // Raw mic (100% volume, NO constant duck) is the default. Isolation = ScreenCaptureKit
+        // reference + correlation gate. VPIO (Apple echo, but constant duck on shows) via ear_vpio.txt.
+        aecMode = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_vpio.txt").path)
 
         let input = engine.inputNode
         if engine.attachedNodes.contains(player) == false { engine.attach(player) }
@@ -191,7 +190,7 @@ final class Ear {
         startRecognition()
         startEndpointer()
 
-        if #available(macOS 14.4, *) {
+        if #available(macOS 13.0, *) {
             SystemAudioTap.shared.setLogger(log)
             SystemAudioTap.shared.start()   // first run → macOS asks to allow system-audio recording
         } else {
@@ -204,7 +203,7 @@ final class Ear {
         // ONLY WHILE YOU SPEAK A COMMAND (so your command is captured clean). That's exactly "full
         // volume always, duck only when I speak, don't obey the Mac's own audio".
         let aecEnabled = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_aec2.txt").path)
-        if !aecMode, aecEnabled, #available(macOS 14.4, *) {
+        if !aecMode, aecEnabled, #available(macOS 13.0, *) {
             aec = SpeexAEC(sampleRate: procFormat.sampleRate)
             aec?.setLogger(log)
             aecAccum.removeAll(keepingCapacity: true)
@@ -254,7 +253,7 @@ final class Ear {
     // Your voice isn't in the Mac's output, so a real "junior" scores low correlation and passes.
     private var refScratch = [Float](repeating: 0, count: 24000)
     private func wakeIsFromMacAudio() -> Bool {
-        guard #available(macOS 14.4, *), SystemAudioTap.shared.isPlayingAudio else { return false }
+        guard #available(macOS 13.0, *), SystemAudioTap.shared.isPlayingAudio else { return false }
         let win = 12000            // 250ms
         let maxDelay = 2400        // up to 50ms speaker→mic
         var mic = [Float](repeating: 0, count: win)
@@ -288,7 +287,7 @@ final class Ear {
     // over the music, not the music (or a caller, or Junior's own voice) alone.
     private func gateAllowsCommand() -> Bool {
         guard !aecMode else { return true }                    // legacy AEC mode has real cancellation
-        if #available(macOS 14.4, *) {
+        if #available(macOS 13.0, *) {
             guard SystemAudioTap.shared.running else { return true }   // no reference → no gate
             guard SystemAudioTap.shared.isPlayingAudio else { return true }   // quiet Mac → nothing to isolate
             let allow = micDb > bleedDb + bleedMargin
@@ -303,7 +302,7 @@ final class Ear {
         if aecMode { return }      // VPIO does its own minimal ducking — don't stack osascript on top
         if aec != nil { return }   // AEC handles isolation → NO ducking, full volume always
         guard !ducked else { rearmDuckReset(); return }
-        if #available(macOS 14.4, *) { guard SystemAudioTap.shared.isPlayingAudio else { return } } else { return }
+        if #available(macOS 13.0, *) { guard SystemAudioTap.shared.isPlayingAudio else { return } } else { return }
         ducked = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -491,7 +490,7 @@ final class Ear {
             // whatever the mic picks up IS the speaker bleed — learn it so the gate knows the floor.
             let db = 20 * log10(max(sqrt(peakE / Float(n)), 1e-7))
             self.micDb = db
-            if #available(macOS 14.4, *) {
+            if #available(macOS 13.0, *) {
                 if SystemAudioTap.shared.isPlayingAudio && self.pendingCmd == nil && !self.isSpeaking {
                     self.bleedDb = self.bleedDb * 0.95 + db * 0.05
                 }

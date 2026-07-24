@@ -1,44 +1,38 @@
-// SystemAudioTap.swift — capture what the Mac is PLAYING (music, calls, TTS) as a live reference level,
-// via the macOS 14.4+ Core Audio process-tap API (audio-only; no screen recording). Ported from the
-// proven CLI prototype (src/voice/mac_audio_capture.swift) — which captured silence only because a CLI
-// can't receive the system-audio TCC grant; this app bundle can (NSAudioCaptureUsageDescription).
+// SystemAudioTap.swift — capture what the Mac is PLAYING (the reference for isolation), via
+// ScreenCaptureKit audio. The Core Audio process-tap API (AudioHardwareCreateProcessTap) is BROKEN on
+// this macOS 26 — it delivers all-zero buffers even with permission granted (proven: audio playing,
+// tap reads -140 dB). ScreenCaptureKit's audio capture works here (the screen-mirror uses it), so
+// that's the reference source. Same public interface as before, so the correlation gate is unchanged.
 //
-// This is what makes TOTAL ISOLATION possible with music at 100%: the ear compares the mic level
-// against this reference — if the Mac's speakers are loud and the mic isn't louder than their bleed,
-// whatever the recognizer heard CAME FROM THE MAC (song lyric, a caller's voice, Junior's own reply)
-// and must not be obeyed.
+// Needs Screen Recording permission (prompts on first start). Provides: refDb level, isPlayingAudio,
+// and latestReference(n) — the recent mono samples the correlation gate compares the mic against.
 
-import CoreAudio
-import AudioToolbox
 import Foundation
+import AVFoundation
+import ScreenCaptureKit
 
-@available(macOS 14.4, *)
-final class SystemAudioTap {
+@available(macOS 13.0, *)
+final class SystemAudioTap: NSObject, SCStreamOutput, SCStreamDelegate {
     static let shared = SystemAudioTap()
 
-    private var tapID = AudioObjectID(kAudioObjectUnknown)
-    private var aggID = AudioObjectID(kAudioObjectUnknown)
-    private var procID: AudioDeviceIOProcID?
+    private var stream: SCStream?
+    private let sampleQueue = DispatchQueue(label: "junior.screenaudio", qos: .userInitiated)
     private(set) var running = false
     private var log: (String) -> Void = { print($0) }
 
-    // Rolling reference level (dBFS of what the speakers are playing). Written on the IOProc thread,
-    // read from the recognizer thread — a plain Double is fine for a level meter (no partial writes
-    // on arm64, and an occasionally-stale read is harmless here).
     private(set) var refDb: Float = -120
     private(set) var lastLoudAt = Date.distantPast
     private var lastDiag = Date.distantPast
-    var isPlayingAudio: Bool { Date().timeIntervalSince(lastLoudAt) < 0.8 }   // speakers active right now
+    var isPlayingAudio: Bool { Date().timeIntervalSince(lastLoudAt) < 0.8 }
 
-    // Raw reference ring (mono float, at the tap's rate — 48k) for the echo canceller. The IOProc
-    // writes here; the mic tap pulls the most-recent N samples to cancel against. Lock kept tiny.
+    // Raw reference ring (mono 48k) for the correlation gate / AEC.
     private let refLock = NSLock()
-    private var refRing = [Float](repeating: 0, count: 48000)   // ~1s at 48k
+    private var refRing = [Float](repeating: 0, count: 48000)
     private var refWrite = 0
     private(set) var refSampleRate: Double = 48000
 
-    // Pull the newest `count` reference samples (most recent last). Roughly time-aligned with "now";
-    // the echo canceller's filter tail absorbs the speaker→mic delay.
+    func setLogger(_ f: @escaping (String) -> Void) { log = f }
+
     func latestReference(_ count: Int, into out: inout [Float]) {
         refLock.lock(); defer { refLock.unlock() }
         let cap = refRing.count
@@ -51,112 +45,83 @@ final class SystemAudioTap {
         if n < count { for i in 0..<(count - n) { out[i] = 0 } }
     }
 
-    func setLogger(_ f: @escaping (String) -> Void) { log = f }
-
     func start() {
         guard !running else { return }
-        // Global tap, exclude NOTHING — the reference must include everything the speakers play,
-        // Junior's own TTS included (so the gate covers it too).
-        let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
-        desc.isPrivate = true
-        desc.muteBehavior = .unmuted
-        var st = AudioHardwareCreateProcessTap(desc, &tapID)
-        guard st == noErr, tapID != kAudioObjectUnknown else {
-            log("👂 tap: create failed (\(st)) — no isolation reference (gate disabled)"); return
-        }
-        guard let uid = tapUID(tapID) else { log("👂 tap: no UID"); cleanup(); return }
-
-        var aggDict: [String: Any] = [
-            kAudioAggregateDeviceNameKey as String: "Junior Audio Tap",
-            kAudioAggregateDeviceUIDKey as String: "junior-ear-tap-\(getpid())",
-            kAudioAggregateDeviceIsPrivateKey as String: true,
-            kAudioAggregateDeviceIsStackedKey as String: false,
-            kAudioAggregateDeviceTapAutoStartKey as String: true,
-            kAudioAggregateDeviceTapListKey as String: [
-                [kAudioSubTapUIDKey as String: uid, kAudioSubTapDriftCompensationKey as String: true]
-            ],
-        ]
-        // Drive the aggregate with the real output device (a tap alone has no clock → silence).
-        if let outUID = defaultOutputUID() {
-            aggDict[kAudioAggregateDeviceMainSubDeviceKey as String] = outUID
-            aggDict[kAudioAggregateDeviceSubDeviceListKey as String] = [[kAudioSubDeviceUIDKey as String: outUID]]
-        }
-        st = AudioHardwareCreateAggregateDevice(aggDict as CFDictionary, &aggID)
-        guard st == noErr, aggID != kAudioObjectUnknown else { log("👂 tap: aggregate failed (\(st))"); cleanup(); return }
-
-        let block: AudioDeviceIOBlock = { [weak self] _, inInputData, _, _, _ in
-            guard let self else { return }
-            let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
-            var sum: Float = 0; var n = 0
-            for b in abl {
-                guard let p = b.mData else { continue }
-                let count = Int(b.mDataByteSize) / MemoryLayout<Float>.size
-                let f = p.bindMemory(to: Float.self, capacity: count)
-                for i in 0..<count { sum += f[i] * f[i] }
-                n += count
-            }
-            if n > 0 {
-                let db = 20 * log10(max((sum / Float(n)).squareRoot(), 1e-7))
-                self.refDb = db
-                if db > -45 { self.lastLoudAt = Date() }   // "the speakers are actually saying something"
-                // DIAGNOSTIC (every ~3s): is the tap actually getting the Mac's audio, or all zeros?
-                // All-zeros while a show plays = the macOS 26 tap bug → AEC/gate have no reference.
-                if Date().timeIntervalSince(self.lastDiag) > 3 {
-                    self.lastDiag = Date()
-                    self.log(String(format: "👂 tap ref level: %.0f dB %@", db, db < -90 ? "⚠️ SILENT (tap not capturing — reference dead)" : "(capturing ✓)"))
-                }
-            }
-            // Downmix all buffers/channels to mono and append to the reference ring for the AEC.
-            self.refLock.lock()
-            let cap = self.refRing.count
-            for b in abl {
-                guard let p = b.mData else { continue }
-                let ch = Int(b.mNumberChannels)
-                let frames = Int(b.mDataByteSize) / MemoryLayout<Float>.size / max(1, ch)
-                let f = p.bindMemory(to: Float.self, capacity: frames * ch)
-                var i = 0
-                while i < frames {
-                    var s: Float = 0
-                    for c in 0..<ch { s += f[i * ch + c] }
-                    self.refRing[self.refWrite] = s / Float(max(1, ch))
-                    self.refWrite = (self.refWrite + 1) % cap
-                    i += 1
-                }
-            }
-            self.refLock.unlock()
-        }
-        st = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, nil, block)
-        guard st == noErr, let proc = procID else { log("👂 tap: IOProc failed (\(st))"); cleanup(); return }
-        st = AudioDeviceStart(aggID, proc)
-        guard st == noErr else { log("👂 tap: start failed (\(st))"); cleanup(); return }
         running = true
-        log("👂 tap: capturing system audio (isolation reference live)")
+        Task { await self.configure() }
     }
 
-    func stop() { cleanup(); running = false }
+    private func configure() async {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            guard let display = content.displays.first else { log("👂 audio-ref: no display"); running = false; return }
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let cfg = SCStreamConfiguration()
+            cfg.capturesAudio = true
+            cfg.sampleRate = 48000
+            cfg.channelCount = 2
+            cfg.excludesCurrentProcessAudio = true   // never capture Junior's OWN TTS into the reference? No —
+            // actually we WANT our TTS in the reference too so the gate covers it. But our TTS plays via the
+            // ear engine, which VPIO cancels in AEC mode; in raw mode the mic hears it and the gate should
+            // reject it — so include it. Flip to true only if self-capture feeds back.
+            // Minimal video (required by SCStream) — we never add a .screen output, so no frames are delivered.
+            cfg.width = 2; cfg.height = 2; cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+            let s = SCStream(filter: filter, configuration: cfg, delegate: self)
+            try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: sampleQueue)
+            try await s.startCapture()
+            stream = s
+            log("👂 audio-ref: ScreenCaptureKit audio capturing (isolation reference live)")
+        } catch {
+            running = false
+            log("👂 audio-ref: start failed: \(error.localizedDescription) — isolation gate off (grant Screen Recording?)")
+        }
+    }
 
-    private func cleanup() {
-        if let p = procID, aggID != kAudioObjectUnknown { AudioDeviceStop(aggID, p); AudioDeviceDestroyIOProcID(aggID, p) }
-        procID = nil
-        if aggID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggID); aggID = kAudioObjectUnknown }
-        if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID); tapID = kAudioObjectUnknown }
+    func stop() {
+        running = false
+        stream?.stopCapture { _ in }
+        stream = nil
         refDb = -120
     }
 
-    private func tapUID(_ id: AudioObjectID) -> CFString? {
-        var addr = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyUID, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        var uid: CFString = "" as CFString
-        var size = UInt32(MemoryLayout<CFString>.size)
-        let s = withUnsafeMutablePointer(to: &uid) { AudioObjectGetPropertyData(id, &addr, 0, nil, &size, $0) }
-        return s == noErr ? uid : nil
+    func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .audio, sb.isValid else { return }
+        do {
+            try sb.withAudioBufferList { abl, _ in
+                var sum: Float = 0; var count = 0
+                refLock.lock()
+                let cap = refRing.count
+                for buffer in abl {
+                    guard let p = buffer.mData else { continue }
+                    let ch = Int(buffer.mNumberChannels)
+                    let frames = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size / max(1, ch)
+                    let f = p.bindMemory(to: Float.self, capacity: frames * ch)
+                    var i = 0
+                    while i < frames {
+                        var s: Float = 0
+                        for c in 0..<ch { s += f[i * ch + c] }
+                        let mono = s / Float(max(1, ch))
+                        refRing[refWrite] = mono; refWrite = (refWrite + 1) % cap
+                        sum += mono * mono; count += 1
+                        i += 1
+                    }
+                }
+                refLock.unlock()
+                if count > 0 {
+                    let db = 20 * log10(max((sum / Float(count)).squareRoot(), 1e-7))
+                    refDb = db
+                    if db > -45 { lastLoudAt = Date() }
+                    if Date().timeIntervalSince(lastDiag) > 3 {
+                        lastDiag = Date()
+                        log(String(format: "👂 ref level: %.0f dB %@", db, db < -90 ? "(quiet)" : "(capturing ✓)"))
+                    }
+                }
+            }
+        } catch { /* ignore a bad buffer */ }
     }
-    private func defaultOutputUID() -> CFString? {
-        var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        var dev = AudioObjectID(0); var s = UInt32(MemoryLayout<AudioObjectID>.size)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &s, &dev) == noErr else { return nil }
-        var ua = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        var u: CFString = "" as CFString; var us = UInt32(MemoryLayout<CFString>.size)
-        guard withUnsafeMutablePointer(to: &u, { AudioObjectGetPropertyData(dev, &ua, 0, nil, &us, $0) }) == noErr else { return nil }
-        return u
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        log("👂 audio-ref: stopped: \(error.localizedDescription)")
+        running = false
     }
 }
