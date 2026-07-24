@@ -29,6 +29,27 @@ final class SystemAudioTap {
     private(set) var lastLoudAt = Date.distantPast
     var isPlayingAudio: Bool { Date().timeIntervalSince(lastLoudAt) < 0.8 }   // speakers active right now
 
+    // Raw reference ring (mono float, at the tap's rate — 48k) for the echo canceller. The IOProc
+    // writes here; the mic tap pulls the most-recent N samples to cancel against. Lock kept tiny.
+    private let refLock = NSLock()
+    private var refRing = [Float](repeating: 0, count: 48000)   // ~1s at 48k
+    private var refWrite = 0
+    private(set) var refSampleRate: Double = 48000
+
+    // Pull the newest `count` reference samples (most recent last). Roughly time-aligned with "now";
+    // the echo canceller's filter tail absorbs the speaker→mic delay.
+    func latestReference(_ count: Int, into out: inout [Float]) {
+        refLock.lock(); defer { refLock.unlock() }
+        let cap = refRing.count
+        let n = min(count, cap)
+        if out.count != count { out = [Float](repeating: 0, count: count) }
+        for i in 0..<n {
+            let idx = ((refWrite - n + i) % cap + cap) % cap
+            out[count - n + i] = refRing[idx]
+        }
+        if n < count { for i in 0..<(count - n) { out[i] = 0 } }
+    }
+
     func setLogger(_ f: @escaping (String) -> Void) { log = f }
 
     func start() {
@@ -78,6 +99,24 @@ final class SystemAudioTap {
                 self.refDb = db
                 if db > -45 { self.lastLoudAt = Date() }   // "the speakers are actually saying something"
             }
+            // Downmix all buffers/channels to mono and append to the reference ring for the AEC.
+            self.refLock.lock()
+            let cap = self.refRing.count
+            for b in abl {
+                guard let p = b.mData else { continue }
+                let ch = Int(b.mNumberChannels)
+                let frames = Int(b.mDataByteSize) / MemoryLayout<Float>.size / max(1, ch)
+                let f = p.bindMemory(to: Float.self, capacity: frames * ch)
+                var i = 0
+                while i < frames {
+                    var s: Float = 0
+                    for c in 0..<ch { s += f[i * ch + c] }
+                    self.refRing[self.refWrite] = s / Float(max(1, ch))
+                    self.refWrite = (self.refWrite + 1) % cap
+                    i += 1
+                }
+            }
+            self.refLock.unlock()
         }
         st = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, nil, block)
         guard st == noErr, let proc = procID else { log("👂 tap: IOProc failed (\(st))"); cleanup(); return }

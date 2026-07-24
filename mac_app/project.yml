@@ -21,3 +21,8 @@ targets:
         MACOSX_DEPLOYMENT_TARGET: "13.0"
         SWIFT_VERSION: "5.0"
         ENABLE_HARDENED_RUNTIME: YES
+        # speexdsp echo canceller (our own AEC — 100% volume, no ducking) via a Swift bridging header.
+        SWIFT_OBJC_BRIDGING_HEADER: JuniorEar/JuniorEar-Bridging-Header.h
+        HEADER_SEARCH_PATHS: /opt/homebrew/include
+        LIBRARY_SEARCH_PATHS: /opt/homebrew/lib
+        OTHER_LDFLAGS: -lspeexdsp

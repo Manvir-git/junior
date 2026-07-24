@@ -64,6 +64,11 @@ final class Ear {
     private let wakeDetector = MacWakeDetector()
     private var neuralWake = false
 
+    // OUR OWN echo canceller — subtracts the Mac's audio (system-audio tap reference) from the mic so
+    // it hears only you, at 100% volume, NO ducking. When active, the duck path is disabled.
+    private var aec: SpeexAEC?
+    private var aecAccum: [Float] = []
+
     // Recognition
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private var request: SFSpeechAudioBufferRecognitionRequest?
@@ -179,6 +184,16 @@ final class Ear {
             log("👂 macOS < 14.4 — no system-audio tap; isolation gate off")
         }
 
+        // OUR echo canceller: ON by default (this is the "100% volume + isolation, no ducking" path
+        // Manvir asked for). `touch ~/.junior/ear_noaec2.txt` to fall back to the duck-on-wake path.
+        let aecDisabled = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_noaec2.txt").path)
+        if !aecMode, !aecDisabled, #available(macOS 14.4, *) {
+            aec = SpeexAEC(sampleRate: procFormat.sampleRate)
+            aec?.setLogger(log)
+            aecAccum.removeAll(keepingCapacity: true)
+            log("👂 echo canceller ON — Mac's own audio cancelled from the mic, 100% volume, no ducking")
+        }
+
         running = true
         log("👂 Junior is listening — wake word “\(wake)”, music at 100%")
         onState?(true)
@@ -228,6 +243,7 @@ final class Ear {
 
     // MARK: - Duck only while YOU are speaking a command
     private func duckIfPlaying() {
+        if aec != nil { return }   // AEC handles isolation → NO ducking, full volume always
         guard !ducked else { rearmDuckReset(); return }
         if #available(macOS 14.4, *) { guard SystemAudioTap.shared.isPlayingAudio else { return } } else { return }
         ducked = true
@@ -416,14 +432,27 @@ final class Ear {
                     self.bleedDb = self.bleedDb * 0.95 + db * 0.05
                 }
             }
-            if let mono = AVAudioPCMBuffer(pcmFormat: self.monoFormat, frameCapacity: buffer.frameLength) {
+            if let aec = self.aec {
+                // Echo-cancel path: accumulate mic → frames → subtract the Mac's audio → feed the
+                // CLEANED signal to both the wake model and SFSpeech. Music/TTS never reaches them.
+                self.aecAccum.append(contentsOf: UnsafeBufferPointer(start: ch[peakCh], count: n))
+                let f = aec.frameSize
+                while self.aecAccum.count >= f {
+                    var frameArr = Array(self.aecAccum.prefix(f))
+                    self.aecAccum.removeFirst(f)
+                    frameArr.withUnsafeMutableBufferPointer { bp in aec.process(mic: bp.baseAddress!, count: f) }
+                    if let clean = AVAudioPCMBuffer(pcmFormat: self.monoFormat, frameCapacity: AVAudioFrameCount(f)) {
+                        clean.frameLength = AVAudioFrameCount(f)
+                        frameArr.withUnsafeBufferPointer { memcpy(clean.floatChannelData![0], $0.baseAddress!, f * MemoryLayout<Float>.size) }
+                        self.request?.append(clean)
+                        self.wakeDetector.analyze(clean)
+                    }
+                }
+            } else if let mono = AVAudioPCMBuffer(pcmFormat: self.monoFormat, frameCapacity: buffer.frameLength) {
                 mono.frameLength = buffer.frameLength
                 memcpy(mono.floatChannelData![0], ch[peakCh], n * MemoryLayout<Float>.size)
                 self.request?.append(mono)                 // → SFSpeech (command transcription)
-                // → neural wake detector. Don't feed it Junior's OWN voice (no AEC to remove it);
-                // the mono peak-channel buffer is the mic, which does include TTS bleed — but the
-                // isSpeaking guard in onNeuralWake + the bleed gate keep self-triggers out.
-                self.wakeDetector.analyze(mono)
+                self.wakeDetector.analyze(mono)            // → neural wake detector
             }
         }
     }
