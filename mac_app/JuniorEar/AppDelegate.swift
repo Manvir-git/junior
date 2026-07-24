@@ -46,6 +46,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // push handler below announces for that path.
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        // Going-to-sleep = the last moment to be honest with the phone. If the keep-awake the user
+        // armed is being overridden (lid close on battery — nothing can stop that), tell them NOW,
+        // while the network still works, instead of letting the "instant" path die silently.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
         applyPolicy()
         // Re-evaluate every 30s: catches AC↔battery flips, drain past the floor, and takes over
         // after a poke's strong window lapses. One IOKit read — negligible.
@@ -76,6 +81,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if shouldHold { holdAwake(p.ac ? "Junior always-on (AC)" : "Junior keep-awake (battery)") }
         else          { releaseAwake() }
+        // LID-CLOSE HONESTY: no assertion survives clamshell sleep on battery (OS hard rule — research
+        // -verified). If the user armed keep-awake and then closes the lid, the Mac WILL sleep and the
+        // instant path silently dies — so say it, on the phone, the moment it happens (willSleep below).
 
         // Battery floor: auto-release + tell the phones, so unreachability is announced, not silent.
         if !p.ac && batteryKeepAwake && p.pct <= batteryFloor {
@@ -87,15 +95,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - Power assertions
+    // BOTH tiers, belt and braces (research-audited): the idle assertion alone let a poked DarkWake
+    // fall back asleep in 11s, and maintenance transitions can bypass it too — PreventSystemSleep
+    // covers those where the OS honors it (fully on AC; battery where allowed). Neither survives a
+    // lid close on battery — that's the OS hard rule willSleep() reports honestly.
     private var sleepAssertion: IOPMAssertionID = 0
+    private var sleepAssertion2: IOPMAssertionID = 0
     private func holdAwake(_ reason: String) {
         guard sleepAssertion == 0 else { return }
         IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
                                     IOPMAssertionLevel(kIOPMAssertionLevelOn),
                                     reason as CFString, &sleepAssertion)
+        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventSystemSleep as CFString,
+                                    IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                    reason as CFString, &sleepAssertion2)
     }
     private func releaseAwake() {
-        if sleepAssertion != 0 { IOPMAssertionRelease(sleepAssertion); sleepAssertion = 0 }
+        if sleepAssertion  != 0 { IOPMAssertionRelease(sleepAssertion);  sleepAssertion  = 0 }
+        if sleepAssertion2 != 0 { IOPMAssertionRelease(sleepAssertion2); sleepAssertion2 = 0 }
     }
 
     // A wake-push lands as a DARK wake, and only PreventSystemSleep holds one (the idle assertion
@@ -122,6 +139,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         log("💡 Mac woke — announcing to backend (nudges phones)")
         announceWoke(attempt: 0)
         applyPolicy()
+    }
+
+    @objc private func willSleep(_ note: Notification) {
+        let p = powerInfo()
+        if !p.ac && batteryKeepAwake {
+            // Keep-awake was armed but the OS is sleeping anyway = the lid closed on battery.
+            log("⚠️ sleeping DESPITE battery keep-awake (lid closed) — telling the phone")
+            notifyPhones("Mac lid closed on battery — it's going to sleep. It reconnects the moment you open it or plug it in.")
+        } else {
+            log("💤 going to sleep (policy allows)")
+        }
     }
     // Right after wake the loopback server is up instantly but Wi-Fi can take a few seconds —
     // retry so the phone nudge never silently dies while the network settles.

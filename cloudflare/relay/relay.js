@@ -204,11 +204,18 @@ export default {
       try {
         const nowSec = Math.floor(Date.now() / 1000);
         const jwt = await apnsWorkerJwt(env, nowSec);
+        // apns-expiration: a BATTERY-sleeping Mac doesn't get third-party pushes delivered (apsd
+        // advertises power-constrained → APNs holds them server-side, "stored for device power
+        // considerations"). With no/short expiry the held push can be DISCARDED and the wake is
+        // silently lost. 6h expiry = APNs stores it and delivers within seconds of the NEXT wake
+        // (dark or manual), so a poke fired while unplugged still lands as soon as the Mac stirs.
+        const expiry = String(nowSec + 6 * 3600);
         const r = await fetch(`${host}/3/device/${token}`, {
           method: "POST",
           headers: {
             authorization: `bearer ${jwt}`,
             "apns-topic": topic, "apns-push-type": "alert", "apns-priority": "10",
+            "apns-expiration": expiry,
             "content-type": "application/json",
           },
           body: payload,
@@ -222,7 +229,7 @@ export default {
           const alt = production ? "https://api.sandbox.push.apple.com" : "https://api.push.apple.com";
           const r2 = await fetch(`${alt}/3/device/${token}`, {
             method: "POST",
-            headers: { authorization: `bearer ${jwt}`, "apns-topic": topic, "apns-push-type": "alert", "apns-priority": "10", "content-type": "application/json" },
+            headers: { authorization: `bearer ${jwt}`, "apns-topic": topic, "apns-push-type": "alert", "apns-priority": "10", "apns-expiration": expiry, "content-type": "application/json" },
             body: payload,
           });
           const t2 = await r2.text();
