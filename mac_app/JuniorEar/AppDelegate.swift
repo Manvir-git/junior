@@ -219,7 +219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Menu bar
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem?.button?.title = "👂"
+        setBarIcon("waveform")   // proper monochrome menu-bar glyph, not an emoji
         let menu = NSMenu()
         let status = NSMenuItem(title: "JuniorEar", action: nil, keyEquivalent: ""); statusLine = status
         menu.addItem(status)
@@ -251,8 +251,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     private func refreshEar(_ on: Bool) {
         itemEar?.state = on ? .on : .off
-        // 👂 when listening, 🔇 muted-ear look when off — the menu-bar glyph tells the state at a glance.
-        statusItem?.button?.title = on ? "👂" : "🙉"
+        // Proper monochrome menu-bar icons (template SF Symbols) — a live waveform when listening, a
+        // slashed mic when off. They adapt to light/dark automatically and look native, not emoji.
+        setBarIcon(on ? "waveform" : "mic.slash")
+    }
+
+    // Set the menu-bar glyph from an SF Symbol (template = tints to the bar). Falls back to text.
+    private func setBarIcon(_ symbol: String) {
+        guard let button = statusItem?.button else { return }
+        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Junior Ear") {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+            img.isTemplate = true
+            button.image = img.withSymbolConfiguration(cfg) ?? img
+            button.title = ""
+        } else {
+            button.image = nil
+            button.title = "◉"   // last-resort glyph if the symbol is unavailable
+        }
     }
     @objc private func toggleBatteryKeepAwake() {
         batteryKeepAwake.toggle()

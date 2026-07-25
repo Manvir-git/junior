@@ -17,8 +17,14 @@ using namespace webrtc;
         AudioProcessing::Config cfg;
         cfg.echo_canceller.enabled = true;
         cfg.echo_canceller.mobile_mode = false;  // AEC3 (full desktop canceller)
+        // NS level tunable at runtime (no rebuild): `defaults write com.manvir.JuniorEar juniorEarNS -int N`
+        // 0=low 1=moderate 2=high(default). High = steadiest cancellation (fewest show leaks); dial DOWN
+        // if it ever seems to swallow your voice. NS targets stationary noise, so speech survives all levels.
+        NSInteger nsLevel = [[NSUserDefaults standardUserDefaults] objectForKey:@"juniorEarNS"] ? [[NSUserDefaults standardUserDefaults] integerForKey:@"juniorEarNS"] : 2;
         cfg.noise_suppression.enabled = true;
-        cfg.noise_suppression.level = AudioProcessing::Config::NoiseSuppression::kHigh;
+        cfg.noise_suppression.level = nsLevel <= 0 ? AudioProcessing::Config::NoiseSuppression::kLow
+                                     : nsLevel == 1 ? AudioProcessing::Config::NoiseSuppression::kModerate
+                                                    : AudioProcessing::Config::NoiseSuppression::kHigh;
         cfg.high_pass_filter.enabled = true;
         cfg.gain_controller1.enabled = false;    // don't auto-gain the mic (keeps the wake model stable)
         _apm->ApplyConfig(cfg);
