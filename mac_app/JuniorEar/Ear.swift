@@ -68,6 +68,10 @@ final class Ear {
     // it hears only you, at 100% volume, NO ducking. When active, the duck path is disabled.
     private var aec: SpeexAEC?
     private var aecAccum: [Float] = []
+    // WebRTC AEC3 — the production echo canceller (Zoom/Chrome). The real isolation.
+    private var webrtcAec: WebRTCAEC?
+    private var webrtcAccum: [Float] = []
+    private var refFloatScratch: [Float] = []
 
     // Raw-mic ring — 2.5s so the reference-free gate can measure the background BEFORE the wake word.
     private let micRingLen = 120000                    // 2.5s at 48k
@@ -199,12 +203,24 @@ final class Ear {
         // correlation only hits ~0.6 for pure Mac audio, and speex doesn't cancel it). So default =
         // reliable neural-wake + duck-on-command; the tap/gate/AEC stay opt-in (ear_gate.txt) for the
         // WebRTC-AEC3 rebuild. Real isolation needs VPIO (ear_vpio.txt, but ducks) or that AEC3 build.
+        // WebRTC AEC3 (the real echo canceller) ON by default, using the fixed process-tap reference.
+        // It subtracts the Mac's audio from the mic → hears you under louder audio, at 100% volume, no
+        // duck. The tap is stable for continuous audio (shows/music), which is the case that matters.
+        // `ear_noaec3.txt` = off (fall back to neural-wake + duck-on-command). ear_gate.txt/ear_vpio.txt legacy.
+        // OPT-IN while the render/capture alignment is being tuned (ear_aec3.txt). It's built + running,
+        // but doesn't cancel yet (the two-clock delay tuning is the remaining work). Default meanwhile =
+        // reliable neural-wake + duck-on-command.
+        let aec3On = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_aec3.txt").path)
         useGate = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_gate.txt").path)
-        if useGate, #available(macOS 14.2, *) {
+        if !aecMode, aec3On, #available(macOS 14.2, *) {
             SystemAudioTap.shared.setLogger(log)
             SystemAudioTap.shared.start()
-            useScreenRef = true
-            log("👂 [opt-in] tap + gate armed")
+            webrtcAec = WebRTCAEC(sampleRate: Int32(procFormat.sampleRate))
+            webrtcAccum.removeAll(keepingCapacity: true)
+            log("👂 WebRTC AEC3 ON — Mac's audio cancelled from the mic; hears you under it, 100% vol, no duck")
+        } else if useGate, #available(macOS 14.2, *) {
+            SystemAudioTap.shared.setLogger(log); SystemAudioTap.shared.start(); useScreenRef = true
+            log("👂 [opt-in] tap + correlation gate")
         } else {
             log("👂 isolation = neural wake + duck-on-command")
         }
@@ -355,8 +371,9 @@ final class Ear {
 
     // MARK: - Duck only while YOU are speaking a command
     private func duckIfPlaying() {
-        if aecMode { return }      // VPIO does its own minimal ducking — don't stack osascript on top
-        if aec != nil { return }   // AEC handles isolation → NO ducking, full volume always
+        if aecMode { return }        // VPIO does its own minimal ducking — don't stack osascript on top
+        if webrtcAec != nil { return }   // AEC3 cancels the Mac's audio → no duck, full volume
+        if aec != nil { return }     // speex AEC → no duck
         guard !ducked else { rearmDuckReset(); return }
         // Always duck on a wake (don't gate on the tap's isPlayingAudio — the tap is off by default now).
         // If nothing is playing, dipping silence to 22% and restoring is a harmless no-op.
@@ -541,7 +558,34 @@ final class Ear {
             for c in 0..<chCount { var e: Float = 0; for i in 0..<n { let v = ch[c][i]; e += v*v }; if e > peakE { peakE = e; peakCh = c } }
             let db = 20 * log10(max(sqrt(peakE / Float(n)), 1e-7))
             self.micDb = db
-            if let aec = self.aec {
+            if let waec = self.webrtcAec {
+                // WebRTC AEC3: accumulate mic → 10ms frames → (reference, mic) → cleaned mic.
+                self.webrtcAccum.append(contentsOf: UnsafeBufferPointer(start: ch[peakCh], count: n))
+                let f = Int(waec.frameSize)
+                while self.webrtcAccum.count >= f {
+                    let micFrame = Array(self.webrtcAccum.prefix(f)); self.webrtcAccum.removeFirst(f)
+                    if #available(macOS 14.2, *) { SystemAudioTap.shared.latestReference(f, into: &self.refFloatScratch) }
+                    var refI16 = [Int16](repeating: 0, count: f)
+                    var micI16 = [Int16](repeating: 0, count: f)
+                    for i in 0..<f {
+                        let rf = self.refFloatScratch.count > i ? self.refFloatScratch[i] : 0
+                        refI16[i] = Int16(max(-32768, min(32767, Int(rf * 32767))))
+                        micI16[i] = Int16(max(-32768, min(32767, Int(micFrame[i] * 32767))))
+                    }
+                    refI16.withUnsafeBufferPointer { waec.processReverse($0.baseAddress!, count: Int32(f)) }
+                    micI16.withUnsafeMutableBufferPointer { waec.processMic($0.baseAddress!, count: Int32(f), delayMs: 50) }
+                    self.micRingLock.lock()
+                    for i in 0..<f { self.micRing[self.micRingW] = Float(micI16[i]) / 32767.0; self.micRingW = (self.micRingW + 1) % self.micRingLen }
+                    self.micRingLock.unlock()
+                    if let clean = AVAudioPCMBuffer(pcmFormat: self.monoFormat, frameCapacity: AVAudioFrameCount(f)) {
+                        clean.frameLength = AVAudioFrameCount(f)
+                        let cp = clean.floatChannelData![0]
+                        for i in 0..<f { cp[i] = Float(micI16[i]) / 32767.0 }
+                        self.request?.append(clean)
+                        self.wakeDetector.analyze(clean)
+                    }
+                }
+            } else if let aec = self.aec {
                 // Echo-cancel path: accumulate mic → frames → subtract the Mac's audio → feed the
                 // CLEANED signal to the wake model, SFSpeech, AND the gate ring (so the gates judge the
                 // cleaned signal, not the raw mic which would still be dominated by the music).

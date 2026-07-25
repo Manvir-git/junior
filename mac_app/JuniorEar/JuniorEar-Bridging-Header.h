@@ -2,3 +2,4 @@
 // so it hears you clearly at 100% volume, no ducking).
 #import <speex/speex_echo.h>
 #import <speex/speex_preprocess.h>
+#import "WebRTCAEC.h"
