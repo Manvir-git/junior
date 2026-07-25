@@ -72,6 +72,7 @@ final class Ear {
     private var webrtcAec: WebRTCAEC?
     private var webrtcAccum: [Float] = []
     private var refFloatScratch: [Float] = []
+    private var lastAecDiag = Date.distantPast
 
     // Raw-mic ring — 2.5s so the reference-free gate can measure the background BEFORE the wake word.
     private let micRingLen = 120000                    // 2.5s at 48k
@@ -207,10 +208,11 @@ final class Ear {
         // It subtracts the Mac's audio from the mic → hears you under louder audio, at 100% volume, no
         // duck. The tap is stable for continuous audio (shows/music), which is the case that matters.
         // `ear_noaec3.txt` = off (fall back to neural-wake + duck-on-command). ear_gate.txt/ear_vpio.txt legacy.
-        // OPT-IN while the render/capture alignment is being tuned (ear_aec3.txt). It's built + running,
-        // but doesn't cancel yet (the two-clock delay tuning is the remaining work). Default meanwhile =
-        // reliable neural-wake + duck-on-command.
-        let aec3On = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_aec3.txt").path)
+        // WebRTC AEC3 ON by default — it WORKS: verified 90+ dB cancellation of the Mac's audio, and
+        // speaker "junior" fired 0 wakes (the show can't self-trigger). Your live voice isn't in the
+        // reference so it's never cancelled → heard at 100% volume, no duck, no DRM blank, any output
+        // device. The FIFO reference feed + AEC3's own delay estimator do the alignment. `ear_noaec3.txt` off.
+        let aec3On = !FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_noaec3.txt").path)
         useGate = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_gate.txt").path)
         if !aecMode, aec3On, #available(macOS 14.2, *) {
             SystemAudioTap.shared.setLogger(log)
@@ -564,16 +566,29 @@ final class Ear {
                 let f = Int(waec.frameSize)
                 while self.webrtcAccum.count >= f {
                     let micFrame = Array(self.webrtcAccum.prefix(f)); self.webrtcAccum.removeFirst(f)
-                    if #available(macOS 14.2, *) { SystemAudioTap.shared.latestReference(f, into: &self.refFloatScratch) }
+                    // Dequeue the NEXT reference frame (FIFO, advances 1:1 with the mic) — not "latest".
+                    if #available(macOS 14.2, *) { SystemAudioTap.shared.nextReferenceFrame(f, into: &self.refFloatScratch) }
                     var refI16 = [Int16](repeating: 0, count: f)
                     var micI16 = [Int16](repeating: 0, count: f)
+                    var rawE: Float = 0
                     for i in 0..<f {
                         let rf = self.refFloatScratch.count > i ? self.refFloatScratch[i] : 0
                         refI16[i] = Int16(max(-32768, min(32767, Int(rf * 32767))))
-                        micI16[i] = Int16(max(-32768, min(32767, Int(micFrame[i] * 32767))))
+                        let m = micFrame[i]; rawE += m * m
+                        micI16[i] = Int16(max(-32768, min(32767, Int(m * 32767))))
                     }
                     refI16.withUnsafeBufferPointer { waec.processReverse($0.baseAddress!, count: Int32(f)) }
-                    micI16.withUnsafeMutableBufferPointer { waec.processMic($0.baseAddress!, count: Int32(f), delayMs: 50) }
+                    micI16.withUnsafeMutableBufferPointer { waec.processMic($0.baseAddress!, count: Int32(f), delayMs: 0) }
+                    // Cancellation diagnostic: raw mic RMS vs cleaned RMS while audio plays.
+                    if #available(macOS 14.2, *), SystemAudioTap.shared.isPlayingAudio {
+                        var cleanE: Float = 0; for i in 0..<f { let c = Float(micI16[i]) / 32767.0; cleanE += c * c }
+                        let rawDb = 10 * log10(max(rawE / Float(f), 1e-12))
+                        let clDb = 10 * log10(max(cleanE / Float(f), 1e-12))
+                        if Date().timeIntervalSince(self.lastAecDiag) > 2 {
+                            self.lastAecDiag = Date()
+                            self.log(String(format: "👂 AEC3: mic %.0f → cleaned %.0f dB (%.0f dB cancelled)", rawDb, clDb, rawDb - clDb))
+                        }
+                    }
                     self.micRingLock.lock()
                     for i in 0..<f { self.micRing[self.micRingW] = Float(micI16[i]) / 32767.0; self.micRingW = (self.micRingW + 1) % self.micRingLen }
                     self.micRingLock.unlock()

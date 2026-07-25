@@ -58,6 +58,24 @@ final class SystemAudioTap {
         if n < count { for i in 0..<(count - n) { out[i] = 0 } }
     }
 
+    // FIFO dequeue for the AEC — advances a READ cursor by `count` each call so the reference is fed to
+    // the canceller in lockstep with the mic (one frame each), which is what AEC3 needs to align the
+    // echo. Keeps the cursor a target lag behind the write pointer; resyncs on under/overrun (drift).
+    private var refReadPtr = -1
+    func nextReferenceFrame(_ count: Int, into out: inout [Float]) {
+        refLock.lock(); defer { refLock.unlock() }
+        let cap = refRing.count
+        if out.count != count { out = [Float](repeating: 0, count: count) }
+        // Target: keep the read cursor ~2 frames behind write (a small, steady lag AEC3 can estimate).
+        let targetLag = count * 2
+        if refReadPtr < 0 { refReadPtr = ((refWrite - targetLag) % cap + cap) % cap }
+        let avail = ((refWrite - refReadPtr) % cap + cap) % cap
+        if avail < count { refReadPtr = ((refWrite - targetLag) % cap + cap) % cap }        // underrun → resync
+        else if avail > cap / 2 { refReadPtr = ((refWrite - targetLag) % cap + cap) % cap }  // fell far behind → resync
+        for i in 0..<count { out[i] = refRing[(refReadPtr + i) % cap] }
+        refReadPtr = (refReadPtr + count) % cap
+    }
+
     func start() {
         guard !running else { return }
         if buildStack() {
