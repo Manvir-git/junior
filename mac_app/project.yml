@@ -21,9 +21,17 @@ targets:
         MACOSX_DEPLOYMENT_TARGET: "13.0"
         SWIFT_VERSION: "5.0"
         ENABLE_HARDENED_RUNTIME: YES
+        # Junior-branded app icon (Dock, when shown). Generated from JuniorPhone's icon_1024.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # Echo cancellers via a Swift bridging header: speexdsp + WebRTC AEC3 (vendored under vendor/webrtc).
         SWIFT_OBJC_BRIDGING_HEADER: JuniorEar/JuniorEar-Bridging-Header.h
         CLANG_CXX_LANGUAGE_STANDARD: "c++17"
+        # WebRTC internal headers (aec3 custom-config factory) need the platform defines the lib was built with.
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - "$(inherited)"
+          - "WEBRTC_POSIX=1"
+          - "WEBRTC_MAC=1"
+          - "WEBRTC_APM_DEBUG_DUMP=0"
         HEADER_SEARCH_PATHS:
           - /opt/homebrew/include
           - /opt/homebrew/Cellar/abseil/20260107.1/include

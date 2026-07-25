@@ -30,6 +30,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var itemWake:   NSMenuItem?
     private var itemBatt:   NSMenuItem?
     private var itemEar:    NSMenuItem?
+    private var itemOrb:    NSMenuItem?
+    private var itemDock:   NSMenuItem?
+    private var itemPTT:    NSMenuItem?
+    private var itemWakeWord: NSMenuItem?
+
+    // Show a real Dock icon with the Junior app icon (Manvir: "dock icon — junior app should be there").
+    // Default ON now. Toggle off from the menu if the Dock slot isn't wanted. Persisted.
+    private var showDock: Bool {
+        get { UserDefaults.standard.object(forKey: "juniorShowDock") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "juniorShowDock") }
+    }
 
     // The ear runs when the user has it enabled (persisted). Default ON so the "always-on ear" is
     // on by default — it prompts for mic + speech permission the first time.
@@ -65,7 +76,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         policyTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.applyPolicy() }
         // The ear logs into the same file + reflects its state in the menu icon.
         Ear.shared.setLogger { [weak self] s in self?.log(s) }
-        Ear.shared.onState = { [weak self] on in DispatchQueue.main.async { self?.refreshEar(on) } }
+        Ear.shared.onState = { [weak self] on in DispatchQueue.main.async { self?.refreshEar(on); JuniorOverlay.shared.setEarOn(on) } }
+
+        // Siri-like floating orb — the always-visible access point AND the "did Junior hear me?"
+        // feedback (it lights up on wake, spins while thinking, pulses while speaking). Hovers over any
+        // app, drag to move, tap to talk, hide from the menu.
+        JuniorOverlay.shared.install()
+        JuniorOverlay.shared.setEarOn(earOn)
+        Ear.shared.onActivity = { a in JuniorOverlay.shared.setActivity(a) }
+
+        // Hold-to-talk (Right ⌥) via CGEventTap — tapCreate is the real permission test (macOS 26 needs
+        // INPUT MONITORING for keyboard events; Accessibility alone leaves NSEvent monitors silently
+        // dead — the "hold to talk isn't working dammit" bug). It logs its own armed/needs-permission state.
+        PushToTalkHotKey.shared.setLogger { [weak self] s in self?.log(s) }
+        PushToTalkHotKey.shared.start()
+
+        // Restore the Dock-icon preference (main.swift boots as .accessory = no Dock icon).
+        if showDock { NSApp.setActivationPolicy(.regular) }
+
         if earOn { Ear.shared.start() }   // prompts for mic + speech permission on first run
         log("launched — registering for push")
     }
@@ -235,10 +263,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         let ear = NSMenuItem(title: "Listening (always-on ear)", action: #selector(toggleEar), keyEquivalent: "")
         ear.target = self; itemEar = ear; menu.addItem(ear)
+        // Always-on wake word — SELF-ARMING: turns on once the voiceprint has learned Manvir's voice
+        // (5 push-to-talk commands), and then answers ONLY his voice. Menu = manual override both ways.
+        let wakeWord = NSMenuItem(title: "Wake word (arms with voice lock)", action: #selector(toggleWakeWord), keyEquivalent: "")
+        wakeWord.target = self; itemWakeWord = wakeWord; menu.addItem(wakeWord)
+        menu.addItem(.separator())
+        // Siri-like orb + access points.
+        let orb = NSMenuItem(title: "Show Junior orb", action: #selector(toggleOrb), keyEquivalent: "")
+        orb.target = self; itemOrb = orb; menu.addItem(orb)
+        let ptt = NSMenuItem(title: "Hold-to-talk: Right ⌥", action: #selector(enablePTT), keyEquivalent: "")
+        ptt.target = self; itemPTT = ptt; menu.addItem(ptt)
+        let dock = NSMenuItem(title: "Show icon in Dock", action: #selector(toggleDock), keyEquivalent: "")
+        dock.target = self; itemDock = dock; menu.addItem(dock)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q"))
         statusItem?.menu = menu
         refreshMenu(powerInfo())
+        refreshExtras()
     }
 
     @objc private func setACAlways() { acMode = "always"; applyPolicy() }
@@ -273,6 +314,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         batteryKeepAwake.toggle()
         log(batteryKeepAwake ? "battery keep-awake ON (floor \(batteryFloor)%)" : "battery keep-awake OFF")
         applyPolicy()
+    }
+
+    // MARK: - Orb / Dock / hold-to-talk
+    @objc private func toggleWakeWord() {
+        let cur = Ear.shared.wakeWordActive
+        UserDefaults.standard.set(!cur, forKey: "juniorWakeWordOn")   // explicit override either way
+        log(!cur ? "wake word ON (manual override)" : "wake word OFF — push-to-talk only")
+        refreshExtras()
+    }
+    @objc private func toggleOrb() { JuniorOverlay.shared.toggle(); refreshExtras() }
+    @objc private func toggleDock() {
+        showDock.toggle()
+        NSApp.setActivationPolicy(showDock ? .regular : .accessory)
+        log(showDock ? "Dock icon shown" : "Dock icon hidden")
+        refreshExtras()
+    }
+    @objc private func enablePTT() {
+        PushToTalkHotKey.shared.stop(); PushToTalkHotKey.shared.start()   // re-attempt the event tap
+        // Still no tap → the OS is withholding Input Monitoring; open the exact pane.
+        if !PushToTalkHotKey.shared.isRunning || !PushToTalkHotKey.accessibilityTrusted {
+            PushToTalkHotKey.openInputMonitoringSettings()
+        }
+        refreshExtras()
+    }
+    // Clicking the Dock icon (when shown) has no window to open — surface the orb instead.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        JuniorOverlay.shared.show(); refreshExtras(); return true
+    }
+    private func refreshExtras() {
+        itemWakeWord?.state = Ear.shared.wakeWordActive ? .on : .off
+        itemOrb?.title  = JuniorOverlay.shared.visible ? "Hide Junior orb" : "Show Junior orb"
+        itemDock?.state = showDock ? .on : .off
+        itemPTT?.state = PushToTalkHotKey.shared.isRunning ? .on : .off
+        itemPTT?.title = PushToTalkHotKey.shared.isRunning ? "Hold-to-talk: Right ⌥" : "Enable hold-to-talk (Input Monitoring)…"
     }
 
     private func refreshMenu(_ p: (ac: Bool, pct: Int)) {

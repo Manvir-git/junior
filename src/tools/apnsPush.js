@@ -113,6 +113,16 @@ export function isApnsConfigured() { return !!loadConfig() && loadTokens().lengt
 // payload as `speak` so the background handler has the words even before the alert is presented.
 export async function sendApnsPush({ title, body, data = {}, badge, sound = 'default', category = null, wake = false, target = 'active' }) {
   try { const { getControl } = await import('../config/controls.js'); if (!getControl('delivery.push')) return { ok: false, reason: 'push disabled' } } catch {}
+  // NEARBY-VOICE WINDOW: wake:true = a device near the Mac may READ this aloud. Stamp a window so the
+  // MAC EAR ignores wakes while the phone speaks Junior's words next to it (it took commands from the
+  // phone's voice twice, 2026-07-26). Duration ≈ reading time + buffer.
+  if (wake && body) {
+    try {
+      const fs2 = await import('fs'); const os2 = await import('os')
+      const secs = Math.min(20, Math.ceil(String(body).length / 12) + 3)
+      fs2.writeFileSync(`${os2.homedir()}/.junior/phone_speaking.json`, JSON.stringify({ until: Date.now() + secs * 1000 }))
+    } catch {}
+  }
   const cfg = loadConfig()
   if (!cfg) return { ok: false, error: 'APNs not configured — add ~/.junior/apns_config.json + ~/.junior/apns_key.p8' }
   let tokens = loadTokens()

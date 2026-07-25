@@ -258,37 +258,35 @@ export async function deliver(text, { topic = 'general', title = 'Junior', trans
     // dead socket, or an important message → keep going and ALSO push to the lock screen below
   }
 
-  // ALWAYS push to the phone's lock screen. The old code sent EITHER a Mac speak OR a phone push
-  // by "which device is he on" — but the phone can't self-report presence (daemon undeployed), so
-  // it fell back to "Mac touched in the last 2 min → Mac", and any time Manvir was near his Mac his
-  // phone got NOTHING (the recurring "not getting notifications" bug, root-caused 2026-07-05). A
-  // missed phone notification is worse than a redundant one, so the push is now unconditional; a
-  // Mac speak is ADDED on top only when he's clearly at the Mac with voice on.
-  let pushed = false
-  try {
-    const { sendApnsPush, isApnsConfigured } = await import('../tools/apnsPush.js')
-    // `wake` asks the phone to SPEAK this in the background (brief per-message wake, no 24/7 session).
-    // Only for genuine spoken content — not silent/system pushes — so power stays low. The phone still
-    // shows+sounds the notification either way; wake just lets it read the words aloud when TTS is on.
-    if (isApnsConfigured()) { const r = await sendApnsPush({ title, body: clean, wake: true }); pushed = !!r.ok }
-  } catch {}
-
   // AWAY GUARD: never TTS into an empty room. If Manvir is OUT, the Mac speaking aloud reaches no one —
-  // and the APNs push above already went to his pocket, so nothing is dropped, it just doesn't announce
-  // itself to an empty desk. Only for proactive/non-transactional: a txn alert he's waiting on still speaks.
+  // the phone push covers him. Only for proactive/non-transactional: a txn alert he's waiting on still speaks.
   let userAway = false
   if (!isTxn) {
     try { const { userLocationContext } = await import('../state/deviceProfiles.js'); userAway = userLocationContext() === 'away' } catch {}
   }
+
+  // ONE DEVICE SPEAKS — the one he's at (Manvir 2026-07-25: "it spoke on phone and mac BOTH — should
+  // not do that"). Decide the speaking device BEFORE the push: if the Mac will speak, the phone push
+  // goes SILENT (visible on the lock screen, but no spoken wake); away from the Mac → the phone speaks.
+  let macWillSpeak = false
   if (target === 'mac' && !userAway) {
+    try { const { getState } = await import('../state/currentState.js'); macWillSpeak = !!getState().roomState?.speakViaVoice } catch {}
+  }
+
+  // ALWAYS push to the phone's lock screen (a missed phone notification is worse than a redundant
+  // one — root-caused 2026-07-05). `wake` (the phone READING it aloud) only when the Mac isn't speaking.
+  let pushed = false
+  try {
+    const { sendApnsPush, isApnsConfigured } = await import('../tools/apnsPush.js')
+    if (isApnsConfigured()) { const r = await sendApnsPush({ title, body: clean, wake: !macWillSpeak }); pushed = !!r.ok }
+  } catch {}
+
+  if (macWillSpeak) {
     try {
-      const { getState } = await import('../state/currentState.js')
-      if (getState().roomState?.speakViaVoice) {
-        const { speak } = await import('../tools/tts.js')
-        speak(text).catch(() => {})   // fire-and-forget, lock prevents doubles
-        logOutcome(isTxn ? 'sent-txn' : 'sent', topic, clean, pushed ? 'mac+push' : 'mac')
-        return pushed ? 'app+mac+push' : 'app+mac'
-      }
+      const { speak } = await import('../tools/tts.js')
+      speak(text).catch(() => {})   // fire-and-forget, lock prevents doubles; the ear's self-speech guard ignores it
+      logOutcome(isTxn ? 'sent-txn' : 'sent', topic, clean, pushed ? 'mac+push' : 'mac')
+      return pushed ? 'app+mac+push' : 'app+mac'
     } catch {}
   }
 

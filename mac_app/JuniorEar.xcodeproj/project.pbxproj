@@ -8,29 +8,49 @@
 
 /* Begin PBXBuildFile section */
 		1F9463F598E05E4EB50C73A6 /* SystemAudioTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8228BBDFC9A03F94E6811F7F /* SystemAudioTap.swift */; };
+		1FF6E1BA3970E9DB08D06D78 /* JuniorWakeV9.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = 2B82D7FD2BD8D266BB19ED55 /* JuniorWakeV9.mlmodel */; };
 		439E6646E9615480A862C7AD /* MacWakeDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC525D9031DB3CFAFD902A0F /* MacWakeDetector.swift */; };
 		5849CD3F2B739485CD0187EF /* Ear.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D03520BDF2CE2ACB91DC387 /* Ear.swift */; };
+		71FD063BBB84963D37362387 /* JuniorOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F402DA20A4C33978CE4884A /* JuniorOverlay.swift */; };
+		74D4D174BF27972D04503C80 /* PushToTalkHotKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1DF724D6918844153F03534 /* PushToTalkHotKey.swift */; };
 		76F7E399DA33B2E199FBA118 /* JuniorWake.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = A143E1D4580AD2F42581EB22 /* JuniorWake.mlmodel */; };
+		80F2F71593D23D82239213F3 /* VoicePrint.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F9CCFAA249F264297AD876A /* VoicePrint.swift */; };
+		81AF88A98F3A3B161AE61984 /* JuniorWakeV8.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = E0B2D8BD9EADFC5BF242FD09 /* JuniorWakeV8.mlmodel */; };
+		8E75D32174690100B7E2CACC /* JuniorWakeV10.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = 66182028572FE200018908D4 /* JuniorWakeV10.mlmodel */; };
+		94BABB50BC840AD7607705DA /* JuniorWakeCB.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = 6742B5B403A5C80D801ABDCC /* JuniorWakeCB.mlmodel */; };
 		A097B26AAF5AF442CF9CC1B4 /* SpeexAEC.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DD2064E99009E653833EDFA /* SpeexAEC.swift */; };
 		A7E2644653D05416038D5690 /* WebRTCAEC.mm in Sources */ = {isa = PBXBuildFile; fileRef = 8654FC9B77CDFC31A0AC51BB /* WebRTCAEC.mm */; };
 		B3ABD996D4EB30FE6A22D9EA /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92F4B26269D01AFA1A2F66C4 /* main.swift */; };
 		B5805D4DCDB83C2DAED7EED8 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDDFB6C07A0860282B2C98F6 /* AppDelegate.swift */; };
+		C58261002B7D64ACCDEE9D4F /* JuniorWakeV7.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = 81A96ED6C64B9B665B1BD0E8 /* JuniorWakeV7.mlmodel */; };
+		DBD55D4C45A08E2AB5AAF3EE /* JuniorWakeCA.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = D25F1C70BF170C962977707D /* JuniorWakeCA.mlmodel */; };
+		EA31954ABAA3FB68A906CEEC /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8E822BC4A373C0E8BF5DE2EE /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		1A54FFE181F71340CAA283F6 /* JuniorEar.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = JuniorEar.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		2B82D7FD2BD8D266BB19ED55 /* JuniorWakeV9.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWakeV9.mlmodel; sourceTree = "<group>"; };
 		2D03520BDF2CE2ACB91DC387 /* Ear.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ear.swift; sourceTree = "<group>"; };
 		34C21344948264DE66E9C0D1 /* WebRTCAEC.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = WebRTCAEC.h; sourceTree = "<group>"; };
+		4F402DA20A4C33978CE4884A /* JuniorOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JuniorOverlay.swift; sourceTree = "<group>"; };
+		66182028572FE200018908D4 /* JuniorWakeV10.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWakeV10.mlmodel; sourceTree = "<group>"; };
+		6742B5B403A5C80D801ABDCC /* JuniorWakeCB.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWakeCB.mlmodel; sourceTree = "<group>"; };
 		6DD2064E99009E653833EDFA /* SpeexAEC.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeexAEC.swift; sourceTree = "<group>"; };
 		79F1C36B0AAEF527C11C5B61 /* JuniorEar.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = JuniorEar.entitlements; sourceTree = "<group>"; };
+		81A96ED6C64B9B665B1BD0E8 /* JuniorWakeV7.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWakeV7.mlmodel; sourceTree = "<group>"; };
 		8228BBDFC9A03F94E6811F7F /* SystemAudioTap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemAudioTap.swift; sourceTree = "<group>"; };
 		8654FC9B77CDFC31A0AC51BB /* WebRTCAEC.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = WebRTCAEC.mm; sourceTree = "<group>"; };
+		8E822BC4A373C0E8BF5DE2EE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		92F4B26269D01AFA1A2F66C4 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		9F9CCFAA249F264297AD876A /* VoicePrint.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoicePrint.swift; sourceTree = "<group>"; };
 		A143E1D4580AD2F42581EB22 /* JuniorWake.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWake.mlmodel; sourceTree = "<group>"; };
+		A1DF724D6918844153F03534 /* PushToTalkHotKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushToTalkHotKey.swift; sourceTree = "<group>"; };
 		A364AA9ABED95BCD20F8D09C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		AB364D772EC164747A0E018F /* JuniorEar-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "JuniorEar-Bridging-Header.h"; sourceTree = "<group>"; };
 		AC525D9031DB3CFAFD902A0F /* MacWakeDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacWakeDetector.swift; sourceTree = "<group>"; };
 		CDDFB6C07A0860282B2C98F6 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		D25F1C70BF170C962977707D /* JuniorWakeCA.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWakeCA.mlmodel; sourceTree = "<group>"; };
+		E0B2D8BD9EADFC5BF242FD09 /* JuniorWakeV8.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWakeV8.mlmodel; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -54,15 +74,25 @@
 			isa = PBXGroup;
 			children = (
 				CDDFB6C07A0860282B2C98F6 /* AppDelegate.swift */,
+				8E822BC4A373C0E8BF5DE2EE /* Assets.xcassets */,
 				2D03520BDF2CE2ACB91DC387 /* Ear.swift */,
 				A364AA9ABED95BCD20F8D09C /* Info.plist */,
 				AB364D772EC164747A0E018F /* JuniorEar-Bridging-Header.h */,
 				79F1C36B0AAEF527C11C5B61 /* JuniorEar.entitlements */,
+				4F402DA20A4C33978CE4884A /* JuniorOverlay.swift */,
 				A143E1D4580AD2F42581EB22 /* JuniorWake.mlmodel */,
+				D25F1C70BF170C962977707D /* JuniorWakeCA.mlmodel */,
+				6742B5B403A5C80D801ABDCC /* JuniorWakeCB.mlmodel */,
+				81A96ED6C64B9B665B1BD0E8 /* JuniorWakeV7.mlmodel */,
+				E0B2D8BD9EADFC5BF242FD09 /* JuniorWakeV8.mlmodel */,
+				2B82D7FD2BD8D266BB19ED55 /* JuniorWakeV9.mlmodel */,
+				66182028572FE200018908D4 /* JuniorWakeV10.mlmodel */,
 				AC525D9031DB3CFAFD902A0F /* MacWakeDetector.swift */,
 				92F4B26269D01AFA1A2F66C4 /* main.swift */,
+				A1DF724D6918844153F03534 /* PushToTalkHotKey.swift */,
 				6DD2064E99009E653833EDFA /* SpeexAEC.swift */,
 				8228BBDFC9A03F94E6811F7F /* SystemAudioTap.swift */,
+				9F9CCFAA249F264297AD876A /* VoicePrint.swift */,
 				34C21344948264DE66E9C0D1 /* WebRTCAEC.h */,
 				8654FC9B77CDFC31A0AC51BB /* WebRTCAEC.mm */,
 			);
@@ -77,6 +107,7 @@
 			buildConfigurationList = D81F0953A5CB424141E6C604 /* Build configuration list for PBXNativeTarget "JuniorEar" */;
 			buildPhases = (
 				13B578E71E04CBC3949A653C /* Sources */,
+				93808EA72248A65A6CB341DB /* Resources */,
 			);
 			buildRules = (
 			);
@@ -123,6 +154,17 @@
 		};
 /* End PBXProject section */
 
+/* Begin PBXResourcesBuildPhase section */
+		93808EA72248A65A6CB341DB /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EA31954ABAA3FB68A906CEEC /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		13B578E71E04CBC3949A653C /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -130,10 +172,19 @@
 			files = (
 				B5805D4DCDB83C2DAED7EED8 /* AppDelegate.swift in Sources */,
 				5849CD3F2B739485CD0187EF /* Ear.swift in Sources */,
+				71FD063BBB84963D37362387 /* JuniorOverlay.swift in Sources */,
 				76F7E399DA33B2E199FBA118 /* JuniorWake.mlmodel in Sources */,
+				DBD55D4C45A08E2AB5AAF3EE /* JuniorWakeCA.mlmodel in Sources */,
+				94BABB50BC840AD7607705DA /* JuniorWakeCB.mlmodel in Sources */,
+				8E75D32174690100B7E2CACC /* JuniorWakeV10.mlmodel in Sources */,
+				C58261002B7D64ACCDEE9D4F /* JuniorWakeV7.mlmodel in Sources */,
+				81AF88A98F3A3B161AE61984 /* JuniorWakeV8.mlmodel in Sources */,
+				1FF6E1BA3970E9DB08D06D78 /* JuniorWakeV9.mlmodel in Sources */,
 				439E6646E9615480A862C7AD /* MacWakeDetector.swift in Sources */,
+				74D4D174BF27972D04503C80 /* PushToTalkHotKey.swift in Sources */,
 				A097B26AAF5AF442CF9CC1B4 /* SpeexAEC.swift in Sources */,
 				1F9463F598E05E4EB50C73A6 /* SystemAudioTap.swift in Sources */,
+				80F2F71593D23D82239213F3 /* VoicePrint.swift in Sources */,
 				A7E2644653D05416038D5690 /* WebRTCAEC.mm in Sources */,
 				B3ABD996D4EB30FE6A22D9EA /* main.swift in Sources */,
 			);
@@ -209,6 +260,12 @@
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = 3353FX77RU;
 				ENABLE_HARDENED_RUNTIME = YES;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"WEBRTC_POSIX=1",
+					"WEBRTC_MAC=1",
+					"WEBRTC_APM_DEBUG_DUMP=0",
+				);
 				HEADER_SEARCH_PATHS = (
 					/opt/homebrew/include,
 					/opt/homebrew/Cellar/abseil/20260107.1/include,
@@ -309,6 +366,12 @@
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = 3353FX77RU;
 				ENABLE_HARDENED_RUNTIME = YES;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"WEBRTC_POSIX=1",
+					"WEBRTC_MAC=1",
+					"WEBRTC_APM_DEBUG_DUMP=0",
+				);
 				HEADER_SEARCH_PATHS = (
 					/opt/homebrew/include,
 					/opt/homebrew/Cellar/abseil/20260107.1/include,

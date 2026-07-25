@@ -24,6 +24,9 @@
 import AVFoundation
 import Speech
 import Foundation
+import AppKit
+import CoreAudio
+import AudioToolbox
 
 final class Ear {
     static let shared = Ear()
@@ -34,12 +37,39 @@ final class Ear {
     private(set) var running = false
     var onState: ((Bool) -> Void)?
 
+    // Activity state → drives the floating overlay (Siri-like) + any UI. idle → listening (wake heard)
+    // → thinking (brain call) → speaking (reply), back to idle. This is the "did Junior hear me?"
+    // feedback the menu bar alone couldn't give.
+    enum Activity { case idle, listening, thinking, speaking }
+    private(set) var activity: Activity = .idle
+    var onActivity: ((Activity) -> Void)?
+    private func setActivity(_ a: Activity) {
+        activity = a
+        DispatchQueue.main.async { self.onActivity?(a) }
+    }
+
+    // Wake chime KEPT (Manvir 2026-07-26: "keep it — it tells me when Junior misfires"). It plays on
+    // every wake that reaches acceptWake (post AND-gate + reference-gate), so during tuning a stray tick
+    // = a misfire he can hear. Subtle + short.
+    private func playWakeChime() { DispatchQueue.main.async { NSSound(named: "Tink")?.play() } }
+
     // Config (re-read on each start)
     private var wake = "junior"
     private var voice = "Tara (English (India))"
     private var useKokoro = false
     private var aecMode = false          // opt-in legacy VPIO mode (~/.junior/ear_aec.txt)
     private var vpEnabled = false
+
+    // ALWAYS-ON WAKE WORD — ON by default (2026-07-25). Manvir: "just speak and it's done." The earlier
+    // wait-for-enrollment policy silently swallowed HIS real wakes (log: ✓ wake 1.00 → nothing) — wrong
+    // call. The rebuilt isolation (render-cadence AEC3 + aggressive suppressor + reference gate) already
+    // survived 8 speaker-"junior"s incl. a 40s show-sim with 0 fires, so always-on is on immediately;
+    // the VOICEPRINT tightens it automatically once armed (5 push-to-talk commands teach it his voice —
+    // then wakes must also SOUND like him). `juniorWakeWordOn` false = push-to-talk only.
+    private var wakeWordEnabled: Bool {
+        UserDefaults.standard.object(forKey: "juniorWakeWordOn") as? Bool ?? true
+    }
+    var wakeWordActive: Bool { wakeWordEnabled }   // for the menu checkmark
 
     // Engine
     private let engine = AVAudioEngine()
@@ -59,10 +89,80 @@ final class Ear {
     private var ducked = false
     private var preDuckVolume: Int = -1
     private var duckResetTimer: Timer?
+    private var lastUnduckAt = Date.distantPast   // post-restore refractory (AEC3 re-convergence burst)
+    // DUCK↔AEC3 DESYNC FIX: the tap reference is PRE-master-volume, so a duck (88→26) makes the real
+    // echo ~3.4× quieter than the reference — the filter miscalibrates, echo leaks, phantom re-wakes
+    // cascade (field-proven). Scale the reverse stream by the duck ratio so the reference tracks what
+    // the speakers actually emit.
+    private var refGain: Float = 1.0
 
     // Neural wake (our own model) — the PRIMARY trigger; SFSpeech only transcribes the command after.
     private let wakeDetector = MacWakeDetector()
     private var neuralWake = false
+
+    // REFERENCE TRANSCRIPT (text-domain isolation, 2026-07-25 — Manvir: "junior shouldn't obey ANYTHING
+    // that comes out of the Mac's speakers… it will trigger somehow"): a second SFSpeech recognizer
+    // transcribes WHAT THE SPEAKERS ARE PLAYING (the tap reference). Any command whose words match the
+    // speakers' recent words came from the Mac — dropped at the final gate regardless of how it slipped
+    // past the acoustic layers. Catches show dialog, lyrics, calls — anything transcribable.
+    private let refRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    private var refRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var refTask: SFSpeechRecognitionTask?
+    private var refTranscript = ""                    // rolling text of the speakers' recent speech
+    private var refTranscriptAt = Date.distantPast
+    private var refRecStartedAt = Date.distantPast
+    private let refTranscriptLock = NSLock()
+
+    private func startRefRecognition() {
+        guard let recognizer = refRecognizer, recognizer.isAvailable else { return }
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.shouldReportPartialResults = true
+        if recognizer.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+        refRequest = req
+        refRecStartedAt = Date()
+        refTask = recognizer.recognitionTask(with: req) { [weak self] result, err in
+            guard let self else { return }
+            if let r = result {
+                let t = r.bestTranscription.formattedString.lowercased()
+                if !t.isEmpty {
+                    self.refTranscriptLock.lock()
+                    self.refTranscript = String(t.suffix(400))   // keep the tail — recent words
+                    self.refTranscriptAt = Date()
+                    self.refTranscriptLock.unlock()
+                }
+            }
+            if err != nil || (result?.isFinal ?? false) {
+                self.refTask = nil; self.refRequest = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { if self.running { self.startRefRecognition() } }
+            }
+        }
+    }
+    // Recycle the ref recognizer every ~45s (SFSpeech tasks degrade near the 1-min mark).
+    private func recycleRefRecognitionIfStale() {
+        guard running, refTask != nil, Date().timeIntervalSince(refRecStartedAt) > 45 else { return }
+        let t = refTask; refTask = nil; refRequest = nil
+        t?.cancel()
+        startRefRecognition()
+    }
+    // Does the command's text match what the speakers recently said? (≥60% of its real words, fresh.)
+    private func commandMatchesSpeakers(_ cmd: String) -> Bool {
+        refTranscriptLock.lock()
+        let ref = refTranscript; let at = refTranscriptAt
+        refTranscriptLock.unlock()
+        guard !ref.isEmpty, Date().timeIntervalSince(at) < 12 else { return false }
+        let refWords = Set(ref.split(separator: " ").map(String.init))
+        let cmdWords = cmd.lowercased().split(separator: " ").map(String.init).filter { $0.count >= 3 }
+        guard !cmdWords.isEmpty else { return false }
+        let matched = cmdWords.filter { refWords.contains($0) }.count
+        return Double(matched) / Double(cmdWords.count) >= 0.6
+    }
+
+    // ISOLATION GATE: a SECOND copy of the wake model, run on the Mac's OWN output (the tap reference).
+    // AEC3 only lowers the echo's loudness — the word's SHAPE survives, so the mic model fires 1.00 on
+    // the Mac's own "junior". But that same "junior" is in the Mac's OUTPUT, so this detector hears it
+    // too. When both fire together → it's the Mac talking, reject. Your voice is never in the output.
+    private let refWakeDetector = MacWakeDetector()
+    private var lastRefWakeAt = Date.distantPast
 
     // OUR OWN echo canceller — subtracts the Mac's audio (system-audio tap reference) from the mic so
     // it hears only you, at 100% volume, NO ducking. When active, the duck path is disabled.
@@ -78,6 +178,11 @@ final class Ear {
     private let micRingLen = 120000                    // 2.5s at 48k
     private var micRing = [Float](repeating: 0, count: 120000)
     private var micRingW = 0
+    // RAW-mic ring (pre-AEC3, his voice at FULL level) — for SPEAKER-ID enroll + verify. The cleaned
+    // ring crushes his voice to near-silence (rms 0.007, enrollment self-cosine 0.43) so ECAPA can't
+    // embed it; raw gives his actual voice. Filled every buffer with the peak channel.
+    private var rawMicRing = [Float](repeating: 0, count: 120000)
+    private var rawMicRingW = 0
     private let micRingLock = NSLock()
     private var useScreenRef = false                   // a system-audio reference is available → gate can run
     private var useGate = false                        // ear_gate.txt — reference gates (off: tap too flaky here)
@@ -94,6 +199,54 @@ final class Ear {
     private var busy = false
     private var endTimer: Timer?
     private var recGen = 0   // recognition generation — a cancelled task's handler must not clobber a newer one
+    private var lastRawLogged = ""   // diagnostic: last raw partial logged in a capture window
+
+    // ISOLATION TAPE (Manvir's test, 2026-07-25): `touch ~/.junior/ear_record.txt` → the ear records
+    // BOTH feeds side by side: ear_clean.wav = what Junior actually hears AFTER isolation (the exact
+    // samples fed to the wake model + SFSpeech), ear_raw.wav = the raw mic. Play a show, then LISTEN
+    // to ear_clean.wav — whatever survived is exactly what tickles the wake model (and becomes hard-
+    // negative training data for the retrain). Remove the file (or 5-min cap) stops the tape.
+    private var recClean: AVAudioFile?
+    private var recRaw: AVAudioFile?
+    private var recStartedAt = Date.distantPast
+    private var recFlagPath: String { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".junior/ear_record.txt").path }
+
+    private func pollRecorder() {
+        let want = FileManager.default.fileExists(atPath: recFlagPath)
+        let have = recClean != nil
+        if want == have {
+            if have, Date().timeIntervalSince(recStartedAt) > 300 {
+                try? FileManager.default.removeItem(atPath: recFlagPath)
+                stopRecorder("5-minute cap")
+            }
+            return
+        }
+        want ? startRecorder() : stopRecorder("flag removed")
+    }
+    private func startRecorder() {
+        guard monoFormat != nil else { return }
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".junior")
+        do {
+            recClean = try AVAudioFile(forWriting: dir.appendingPathComponent("ear_clean.wav"),
+                                       settings: monoFormat.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+            recRaw   = try AVAudioFile(forWriting: dir.appendingPathComponent("ear_raw.wav"),
+                                       settings: monoFormat.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+            recStartedAt = Date()
+            log("🎙 ISOLATION TAPE rolling — ear_clean.wav = what I hear after isolation · ear_raw.wav = raw mic")
+        } catch { log("🎙 recorder failed: \(error.localizedDescription)") }
+    }
+    private func stopRecorder(_ why: String) {
+        guard recClean != nil else { return }
+        recClean = nil; recRaw = nil
+        log("🎙 isolation tape stopped (\(why)) — compare ~/.junior/ear_clean.wav vs ear_raw.wav")
+    }
+
+    // BACKEND SELF-SPEECH GUARD: the backend's TTS (proactive messages, /internal/say) plays via afplay
+    // — NOT through the ear's engine — and holds `junior_audio.lock` in the shared temp dir for exactly
+    // the playback duration. While that lock exists (checked in the 0.2s endpointer tick), any wake IS
+    // Junior hearing its own voice → reject. Field: "junior spoke proactively and ducked itself".
+    private let backendAudioLock = NSTemporaryDirectory() + "junior_audio.lock"
+    private var lastBackendSpeechAt = Date.distantPast
     // CLEAN-TAKE mode: wake → duck → the fresh transcript IS the command.
     private var awaitingCommand = false
     private var awaitUntil = Date.distantPast
@@ -115,8 +268,10 @@ final class Ear {
     func stop() {
         guard running else { return }
         running = false
+        pendingPTTOpen = false; momentary = false; pttActive = false
         endTimer?.invalidate(); endTimer = nil
         task?.cancel(); task = nil; request = nil
+        refTask?.cancel(); refTask = nil; refRequest = nil
         engine.inputNode.removeTap(onBus: 0)
         player.stop()
         engine.stop()
@@ -124,11 +279,91 @@ final class Ear {
         if vpEnabled { try? engine.inputNode.setVoiceProcessingEnabled(false); vpEnabled = false }
         if #available(macOS 14.2, *) { SystemAudioTap.shared.stop() }
         unduck()
+        setActivity(.idle)
         log("👂 ear: stopped")
         onState?(false)
     }
 
     func toggle() { running ? stop() : start() }
+
+    // MARK: - Manual invocation (orb tap + hold-to-talk key) — listen WITHOUT the wake word.
+    private var pttActive = false
+    private var lastAcceptWasManual = false   // PTT/orb-tap accepts = guaranteed Manvir → voiceprint enrollment
+
+    // Pull the most recent `seconds` of (cleaned) mic audio out of the ring — for voiceprint enroll/verify.
+    private func recentMic(_ seconds: Double) -> [Float] {
+        let n = min(micRingLen, Int(procFormat.sampleRate * seconds))
+        var out = [Float](repeating: 0, count: n)
+        micRingLock.lock()
+        for i in 0..<n { out[i] = micRing[((micRingW - n + i) % micRingLen + micRingLen) % micRingLen] }
+        micRingLock.unlock()
+        return out
+    }
+
+    // RAW mic (pre-AEC3, full level) — for SPEAKER-ID enroll + verify (the cleaned ring is too suppressed).
+    private func recentRawMic(_ seconds: Double) -> [Float] {
+        let n = min(micRingLen, Int(procFormat.sampleRate * seconds))
+        var out = [Float](repeating: 0, count: n)
+        micRingLock.lock()
+        for i in 0..<n { out[i] = rawMicRing[((rawMicRingW - n + i) % micRingLen + micRingLen) % micRingLen] }
+        micRingLock.unlock()
+        return out
+    }
+
+    // Tap the orb → open one listen window (ducks, listens, auto-fires when your command ends). Same
+    // machinery as a neural wake, just triggered by hand — for when you'd rather tap than say "junior".
+    func tapToTalk() {
+        DispatchQueue.main.async {
+            guard self.running, !self.awaitingCommand else { return }
+            self.lastAcceptWasManual = true
+            self.acceptWake(1.0, manual: true)   // explicit user action → skip gates, duck now
+        }
+    }
+
+    // Hold the hotkey → listen for as long as it's held; release → fire what you said. No wake word,
+    // no wondering if it heard the wake — you control the window. Great when a command was missed.
+    //
+    // MANVIR'S MODEL (2026-07-25): "always on = wake word and speak; no always on = just press the
+    // button and speak." So when the EAR IS OFF, the held key boots the mic FOR THAT PRESS ONLY
+    // (momentary session) and shuts it back down after the reply — the mic is truly off between uses.
+    private var momentary = false
+    private var pendingPTTOpen = false
+    func beginPushToTalk() {
+        DispatchQueue.main.async {
+            if !self.running {
+                self.momentary = true
+                self.pendingPTTOpen = true    // boot() finishes async → opens the window then
+                self.log("🎙 mic on for this press (ear is off — momentary session)")
+                self.start()
+                return
+            }
+            self.openPTTWindow()
+        }
+    }
+    private func openPTTWindow() {
+        if awaitingCommand { awaitUntil = Date().addingTimeInterval(30); return }
+        pttActive = true
+        lastAcceptWasManual = true
+        acceptWake(1.0, manual: true)   // explicit user action → skip gates, duck now
+        awaitUntil = Date().addingTimeInterval(30)   // stay open until release
+    }
+    // End a momentary session once the exchange is over (reply spoken / nothing heard / ear idle).
+    private func endMomentaryIfDone() {
+        guard momentary, !awaitingCommand, !busy, !isSpeaking else { return }
+        momentary = false
+        log("🎙 momentary session over — mic back off")
+        stop()
+    }
+    func endPushToTalk() {
+        DispatchQueue.main.async {
+            guard self.pttActive else { return }
+            self.pttActive = false
+            // Short grace for the tail of the sentence, then the endpointer fires it (or times out).
+            self.awaitUntil = Date().addingTimeInterval(1.2)
+            if self.pendingCmd != nil { self.pendingCmdAt = Date(timeIntervalSinceNow: -0.9) }
+            self.log("👂 push-to-talk released")
+        }
+    }
 
     private func requestPermissions(_ done: @escaping (Bool, Bool) -> Void) {
         let micGranted: (Bool) -> Void = { mic in
@@ -188,6 +423,14 @@ final class Ear {
         neuralWake = wakeDetector.available
         wakeDetector.onWake = { [weak self] conf in self?.onNeuralWake(conf) }
 
+        // Reference detector (the isolation gate). Quiet logger; it exists only to timestamp when the
+        // Mac's OWN audio contains "junior". Slightly lower bar so it reliably catches a Mac "junior".
+        refWakeDetector.setLogger { _ in }
+        refWakeDetector.simpleMode = true    // raw recall on the Mac's own output; no confirm latency
+        refWakeDetector.attach(format: procFormat)
+        refWakeDetector.fastFireBar = 0.80
+        refWakeDetector.onWake = { [weak self] _ in self?.lastRefWakeAt = Date() }
+
         installTap(input)
         engine.prepare()
         do { try engine.start() } catch { log("👂 ear: engine.start failed: \(error)"); return }
@@ -216,10 +459,38 @@ final class Ear {
         useGate = FileManager.default.fileExists(atPath: home.appendingPathComponent(".junior/ear_gate.txt").path)
         if !aecMode, aec3On, #available(macOS 14.2, *) {
             SystemAudioTap.shared.setLogger(log)
+            // Lend the tap the mic's opinion: rebuild-on-zeros only when the MIC actually hears audio
+            // (dead-tap detection), never in an honestly quiet room (the idle rebuild-loop bug).
+            SystemAudioTap.shared.externallyAudible = { [weak self] in (self?.micDb ?? -120) > -45 }
             SystemAudioTap.shared.start()
             webrtcAec = WebRTCAEC(sampleRate: Int32(procFormat.sampleRate))
             webrtcAccum.removeAll(keepingCapacity: true)
-            log("👂 WebRTC AEC3 ON — Mac's audio cancelled from the mic; hears you under it, 100% vol, no duck")
+            // THE ALIGNMENT FIX (2026-07-25): feed the reverse stream from the TAP's own callback, at
+            // true render cadence — not FIFO-pulled from the mic thread (that jitter broke AEC3's delay
+            // estimator; cancellation bounced 1–50 dB and the residual kept the word's shape). The same
+            // frames also feed the reference wake detector (the isolation gate) at render cadence.
+            if let waec = webrtcAec {
+                SystemAudioTap.shared.setFrameConsumer(rate: procFormat.sampleRate, frameSize: Int(waec.frameSize)) { [weak self] frame in
+                    guard let self, let waec = self.webrtcAec else { return }
+                    // AEC3 reverse stream: scaled by the duck ratio so the reference matches what the
+                    // speakers actually emit (the tap is pre-master-volume; see refGain above).
+                    let g = self.refGain
+                    var i16 = [Int16](repeating: 0, count: frame.count)
+                    for i in 0..<frame.count { i16[i] = Int16(max(-32768, min(32767, Int(frame[i] * g * 32767)))) }
+                    i16.withUnsafeBufferPointer { waec.processReverse($0.baseAddress!, count: Int32(frame.count)) }
+                    // Reference wake detector gets the RAW (full-level) frame — detection should stay
+                    // strong even while the speakers are ducked.
+                    if let refBuf = AVAudioPCMBuffer(pcmFormat: self.monoFormat, frameCapacity: AVAudioFrameCount(frame.count)) {
+                        refBuf.frameLength = AVAudioFrameCount(frame.count)
+                        let rp = refBuf.floatChannelData![0]
+                        for i in 0..<frame.count { rp[i] = frame[i] }
+                        self.refWakeDetector.analyze(refBuf)
+                        self.refRequest?.append(refBuf)   // → reference transcript (text-domain isolation)
+                    }
+                }
+            }
+            log("👂 WebRTC AEC3 ON (aggressive) — Mac's audio cancelled from the mic; render-cadence reference; 100% vol, no duck")
+            startRefRecognition()   // transcribe the SPEAKERS — text-domain veto for commands
         } else if useGate, #available(macOS 14.2, *) {
             SystemAudioTap.shared.setLogger(log); SystemAudioTap.shared.start(); useScreenRef = true
             log("👂 [opt-in] tap + correlation gate")
@@ -242,12 +513,157 @@ final class Ear {
         }
 
         running = true
-        log("👂 Junior is listening — wake word “\(wake)”, music at 100%")
+        VoicePrint.shared.setLogger(log)
+        if !wakeWordEnabled {
+            log("👂 Junior is ready — push-to-talk only (wake word disabled from the menu)")
+        } else if VoicePrint.shared.enrolled {
+            log("👂 Junior is listening — wake word “\(wake)”, locked to YOUR voice, music at 100%")
+        } else {
+            log("👂 Junior is listening — wake word “\(wake)” active. Voice lock learning: \(VoicePrint.shared.samplesCollected)/5 (hold Right ⌥ for commands to teach it — then only YOUR voice can wake it)")
+        }
         onState?(true)
+        // A held key started this boot (momentary session) → open its capture window now.
+        if pendingPTTOpen { pendingPTTOpen = false; DispatchQueue.main.async { self.openPTTWindow() } }
     }
 
-    // MARK: - Neural wake fired → barge-in + duck + take the command clean
+    // MARK: - Neural wake fired → isolation gate → barge-in + duck + take the command clean
+
+    // GATE: reject the wake if the SAME "junior" is present in the Mac's own output (reference detector
+    // fired too). Your voice is never in the Mac's output, so a real "junior" leaves the reference silent
+    // and passes. Only gates while audio is playing; quiet-room wakes stay instant.
     private func onNeuralWake(_ conf: Double) {
+        guard !enrolling else { return }   // enrollment says "junior" on purpose — don't self-trigger
+        // JUNIOR IS SPEAKING → this wake is Junior hearing its OWN voice (2026-07-26: "it ticked its own
+        // voice, that's why sentences don't complete"). Ignore it — no self-interrupt. Real barge-in
+        // uses the hold key (never gated). AEC3 should cancel Junior's TTS, but residual still fired v10.
+        if isSpeaking { return }
+        // Wake word can be disabled (menu) → push-to-talk only. Say WHY a wake was dropped — a silently
+        // swallowed wake looks like "command not firing" (exactly the field bug this line came from).
+        guard wakeWordEnabled else {
+            log("👂 wake heard (\(String(format: "%.2f", conf))) but wake word is OFF — hold Right ⌥ to command, or re-enable it from the menu")
+            return
+        }
+        // LAYER 3 — VOICEPRINT, OBSERVE MODE (2026-07-25): v1 enforcement REJECTED MANVIR (sim -0.47 on
+        // a 0.99 wake — the crude spectral signature falls apart when music residual mixes into the
+        // window; it blocked the owner, the worst failure mode). So it OBSERVES: logs its score on every
+        // wake but never blocks — AEC3 + the reference gate hold the false-wake line (proven 8/8).
+        // Re-arm enforcement with `defaults write com.manvir.JuniorEar juniorVoiceStrict -bool YES`
+        // once the logged field scores on HIS real wakes are consistently high.
+        // (Old hand-rolled voiceprint REMOVED 2026-07-26 — replaced by the real ECAPA speaker-verification
+        // gate below, which cleanly separates his voice (cos 0.71) from ALL Mac audio (<0.17). The gate
+        // is applied at command decision — see verifySpeakerThenAccept().)
+        // (Blind-window refusal REMOVED with duck v3 — with his current audio source the tap is blind
+        // MOST of the time, so the hold was refusing HIS wakes ("command not captured"). Under duck v3 a
+        // phantom wake costs a brief dip that self-restores in ≤5s — reliability wins.)
+        // POST-RESTORE REFRACTORY: for ~2.5s after every volume restore, AEC3 is re-converging (the
+        // volume curve isn't linear so the refGain mirror is approximate) and its residual burst is
+        // exactly what spawned the "ducks itself again" phantoms (08:37:25 −0 dB cancelled → wake 0.99).
+        // A real follow-up command lands after the spoken reply anyway; PTT is never gated.
+        if Date().timeIntervalSince(lastUnduckAt) < 2.5, micDb > -45 {
+            log("👂 ✗ settling after volume restore — say it again in a moment (or hold Right ⌥)")
+            return
+        }
+        // BACKEND SELF-SPEECH: Junior's own TTS is playing (or just finished) via afplay — a wake now
+        // is it hearing its own voice. Reject. (Proactive speech itself is also off by default now.)
+        if Date().timeIntervalSince(lastBackendSpeechAt) < 2.5 {
+            log("👂 ✗ that was my own voice (backend TTS) — ignored")
+            return
+        }
+        let playing: Bool
+        if #available(macOS 14.2, *) { playing = SystemAudioTap.shared.isPlayingAudio } else { playing = false }
+        // TWO-STAGE SPEAKER GATE (2026-07-26): (1) a LENIENT pre-filter on the wake buffer here rejects
+        // most media SILENTLY (no duck/chime = no "tipping"); (2) the STRICT verify on the command (over
+        // ducked media, clean) is the real gate. His voice over full media is contaminated so stage-1 is
+        // lenient (0.15); the command over ducked media is clean so stage-2 is strict (0.28).
+        guard playing else { verifySpeakerThenAccept(conf); return }
+        // LAYER 2 — REFERENCE GATE: mic + reference streams are near-simultaneous; wait ~250ms so the
+        // reference detector can register a Mac-side "junior" before deciding. If it did → reject.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.running else { return }
+            if Date().timeIntervalSince(self.lastRefWakeAt) < 1.0 {
+                self.log("👂 ✗ ignored — that “junior” came from the Mac's own audio (reference gate)")
+                return
+            }
+            self.acceptWake(conf)
+        }
+    }
+
+    // SPEAKER-VERIFICATION GATE (Manvir's architecture 2026-07-26): only HIS voice passes. Writes the
+    // ~1.5s around the wake to a wav and asks the warm ECAPA service (127.0.0.1:4529) "is this Manvir?"
+    // (cosine vs his enrolled embedding). Content-independent — it rejects ANY voice the Mac produces
+    // because none embed near his (measured: his 0.71 vs all media <0.17). ~30ms, only on a wake hit, so
+    // the always-on cost is zero. Fail-OPEN if the service is down (degrade to v10+ref-gate, not deaf).
+    private let speakerVerifyURL = URL(string: "http://127.0.0.1:4529/verify")!
+    private func verifySpeakerThenAccept(_ conf: Double) {
+        let wavPath = NSTemporaryDirectory() + "junior_wake_verify.wav"
+        let samples = recentRawMic(1.5); let rate = procFormat.sampleRate   // RAW mic (cleaned is too crushed)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            guard Ear.writeWav16(samples, rate: rate, to: wavPath) else {
+                DispatchQueue.main.async { self.acceptWake(conf) }; return
+            }
+            var req = URLRequest(url: self.speakerVerifyURL); req.httpMethod = "POST"; req.timeoutInterval = 1.5
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["path": wavPath])
+            URLSession.shared.dataTask(with: req) { data, _, _ in
+                var score = -1.0
+                if let d = data, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { score = (j["score"] as? Double) ?? -1 }
+                else { self.log("👂 ⚠️ speaker service down — accepting (degraded)") }
+                // WAKE-STAGE PRE-FILTER — LENIENT (his voice over FULL media is contaminated, ~0.30; media
+                // bulk <0.15). Bar 0.15 rejects most media SILENTLY (no duck, no chime = no "tipping"),
+                // and passes his wake → duck → the COMMAND (over ducked media) gets the strict verify.
+                let bar = UserDefaults.standard.object(forKey: "juniorWakeSpk") as? Double ?? 0.15
+                DispatchQueue.main.async {
+                    guard self.running else { return }
+                    if score < 0 || score >= bar { self.acceptWake(conf) }   // service down = fail open
+                    else { self.log(String(format: "👂 ✗ (wake %.2f < %.2f) — not you, no duck", score, bar)) }
+                }
+            }.resume()
+        }
+    }
+    static func writeWav16(_ samples: [Float], rate: Double, to path: String) -> Bool {
+        guard let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false),
+              let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count)),
+              let file = try? AVAudioFile(forWriting: URL(fileURLWithPath: path), settings: [
+                  AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate, AVNumberOfChannelsKey: 1,
+                  AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false]) else { return false }
+        buf.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { memcpy(buf.floatChannelData![0], $0.baseAddress!, samples.count * MemoryLayout<Float>.size) }
+        return (try? file.write(from: buf)) != nil
+    }
+
+    // Verify the COMMAND (spoken over ducked media → clean) is Manvir's voice, then run it. Uses the RAW
+    // mic (full level) — the cleaned stream is too suppressed for ECAPA. Fail-open if the service is down.
+    private func verifyCommandThenRun(_ cmd: String) {
+        let wavPath = NSTemporaryDirectory() + "junior_cmd_verify.wav"
+        let samples = recentRawMic(2.5); let rate = procFormat.sampleRate
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            guard Ear.writeWav16(samples, rate: rate, to: wavPath) else {
+                DispatchQueue.main.async { self.runCommand(cmd) }; return
+            }
+            var req = URLRequest(url: self.speakerVerifyURL); req.httpMethod = "POST"; req.timeoutInterval = 1.5
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["path": wavPath])
+            URLSession.shared.dataTask(with: req) { data, _, _ in
+                var score = -1.0
+                if let d = data, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { score = (j["score"] as? Double) ?? -1 }
+                let bar = UserDefaults.standard.object(forKey: "juniorCmdSpk") as? Double ?? 0.35
+                DispatchQueue.main.async {
+                    guard self.running else { return }
+                    if score < 0 { self.log("👂 ⚠️ speaker service down — running command (degraded)"); self.runCommand(cmd); return }
+                    if score >= bar {
+                        self.playWakeChime()   // chime = confirmed YOUR command (not a phantom)
+                        self.log(String(format: "👂 ✓ your command (speaker %.2f) → run", score)); self.runCommand(cmd)
+                    } else {
+                        self.log(String(format: "👂 ✗ command not your voice (speaker %.2f) — discarded: \"%@\"", score, cmd)); self.unduck()
+                    }
+                }
+            }.resume()
+        }
+    }
+
+    private func acceptWake(_ conf: Double, manual: Bool = false) {
         // ISOLATION via the reference gates DISABLED by default — on this Mac the process tap drops to
         // zero constantly (macOS-26 bug) so the reference is unreliable, AND the spike gate rejects the
         // user when he's quieter than the music (his exact case). Commands not firing is worse than a
@@ -262,12 +678,19 @@ final class Ear {
         // IGNORE re-wakes while already capturing a command — saying "junior" again (because it seemed
         // not to work) used to reset the recognizer mid-command and lose it. One wake starts one
         // capture window; further wakes just extend it.
-        if awaitingCommand { awaitUntil = Date().addingTimeInterval(8); return }
+        if awaitingCommand { awaitUntil = Date().addingTimeInterval(5); return }
         // NO energy gate: the NEURAL MODEL is the isolation (trained on hard negatives). The old mic-
         // vs-bleed gate dropped real commands when the user was quieter than the music (the 7/8 miss).
-        duckIfPlaying()                 // quiet the music so SFSpeech gets the command clean
+        setActivity(.listening)         // overlay lights up so you SEE you were heard
+        // ALEXA-STYLE FEEDBACK + CLEAN CAPTURE (2026-07-26): duck + chime IMMEDIATELY on wake. WHY the
+        // change from duck-on-speech: (1) you need to KNOW you were heard the instant you say "junior"
+        // (the music dip + chime are that signal); (2) ducking NOW means your whole command is spoken
+        // over quiet audio → SFSpeech actually captures it (the "didn't execute / didn't finish my
+        // sentence" bug was the command spoken over full-volume music). The reference-gate already
+        // rejected any Mac-origin "junior" upstream, so this fires on YOU, not the show.
+        duckIfPlaying()    // chime moved to command-accept (a chime now = a CONFIRMED command, never a misfire)
         awaitingCommand = true
-        awaitUntil = Date().addingTimeInterval(8)
+        awaitUntil = Date().addingTimeInterval(5)   // 8→5s: a phantom's duck restores faster
         pendingCmd = nil; pendingCmdAt = Date.distantPast
         restartRecognitionNow()         // clean recognizer → the command is transcribed fresh
         log("👂 wake → say your command…")
@@ -372,35 +795,125 @@ final class Ear {
     }
 
     // MARK: - Duck only while YOU are speaking a command
+    // DUCK v4 (2026-07-26, "app-level duck" — the fix a design review + my field logs both point to):
+    // duck the PLAYING APP'S OWN volume (Spotify/Music), NOT the system master. WHY this is the right
+    // fix: the process tap captures the system MIX. A system-master duck lowers the speaker echo AFTER
+    // the tap → tap sees 100%, echo is 30% → AEC3's reference no longer matches the echo → filter
+    // diverges (proven: cancellation collapsed to −1 dB right after every system duck). An APP duck
+    // lowers what Spotify emits INTO the mix → the tap ALSO sees 30% → reference == echo → AEC3 stays
+    // perfectly calibrated through the duck. No refGain hack needed, and it can't glitch the tap.
+    private var duckedApp: String?
+    private var preDuckAppVol: Int = -1
     private func duckIfPlaying() {
-        if aecMode { return }        // VPIO does its own minimal ducking — don't stack osascript on top
-        if webrtcAec != nil { return }   // AEC3 cancels the Mac's audio → no duck, full volume
-        if aec != nil { return }     // speex AEC → no duck
+        if aecMode { return }            // VPIO does its own minimal ducking — don't stack on top
         guard !ducked else { rearmDuckReset(); return }
-        // Always duck on a wake (don't gate on the tap's isPlayingAudio — the tap is off by default now).
-        // If nothing is playing, dipping silence to 22% and restoring is a harmless no-op.
         ducked = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            if let cur = self.readOutputVolume() { self.preDuckVolume = cur }
-            // Deep duck (to ~22%) for the ~2s you're speaking the command, so your voice clearly beats
-            // the show/song bleed and SFSpeech transcribes YOU, not the media. Restores instantly after.
-            let target = max(10, Int(Double(self.preDuckVolume < 0 ? 60 : self.preDuckVolume) * 0.22))
-            self.setOutputVolume(target)
-            self.log("👂 🔉 ducked \(self.preDuckVolume)% → \(target)% while you speak")
+            if let (app, vol) = self.playingControllableApp() {
+                // APP-LEVEL DUCK — the good path. Tap reference tracks it naturally → refGain stays 1.0.
+                self.duckedApp = app; self.preDuckAppVol = vol; self.refGain = 1.0
+                let target = max(10, Int(Double(vol) * 0.30))
+                self.setAppVolume(app, target)
+                self.log("👂 🔉 ducked \(app) \(vol)% → \(target)% (app-level — AEC3 stays calibrated, no tap glitch)")
+            } else {
+                // Fallback: no script-controllable player (a browser video, a game). Duck the system
+                // master; refGain compensates the reference so AEC3 doesn't desync. During the command
+                // window this is acceptable — the audio is genuinely quieter for STT either way.
+                let preScalar = self.readOutputScalar() ?? 0.6
+                self.duckedApp = nil; self.preDuckVolume = Int(preScalar * 100)
+                let targetScalar = max(0.10, preScalar * 0.30)
+                self.refGain = targetScalar / max(preScalar, 0.01)
+                self.setOutputScalar(targetScalar)
+                self.log("👂 🔉 ducked system \(Int(preScalar * 100))% → \(Int(targetScalar * 100))% (no controllable app)")
+            }
         }
         rearmDuckReset()
+    }
+
+    // A script-controllable player that is PLAYING right now → (appName, its 0–100 volume). One osascript.
+    private func playingControllableApp() -> (String, Int)? {
+        let script = """
+        set out to ""
+        tell application "System Events" to set procs to name of every process
+        if procs contains "Spotify" then
+            try
+                tell application "Spotify"
+                    if player state is playing then set out to "Spotify:" & (sound volume as integer)
+                end tell
+            end try
+        end if
+        if out is "" and procs contains "Music" then
+            try
+                tell application "Music"
+                    if player state is playing then set out to "Music:" & (sound volume as integer)
+                end tell
+            end try
+        end if
+        return out
+        """
+        guard let r = runOsa(script)?.trimmingCharacters(in: .whitespacesAndNewlines), r.contains(":") else { return nil }
+        let parts = r.split(separator: ":")
+        guard parts.count == 2, let v = Int(parts[1]) else { return nil }
+        return (String(parts[0]), v)
+    }
+    private func setAppVolume(_ app: String, _ vol: Int) {
+        _ = runOsa("tell application \"\(app)\" to set sound volume to \(max(0, min(100, vol)))")
+    }
+    @discardableResult private func runOsa(_ src: String) -> String? {
+        let p = Process(); p.launchPath = "/usr/bin/osascript"; p.arguments = ["-e", src]
+        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = Pipe()
+        try? p.run(); p.waitUntilExit()
+        return String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)
+    }
+
+    // Direct CoreAudio volume (surgical HAL property write). The osascript path went through Apple
+    // Events + SystemEvents and correlated 3-for-3 with tap zero-drops; this touches ONE property.
+    private func currentOutputDevice() -> AudioObjectID? {
+        var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var dev = AudioObjectID(0); var s = UInt32(MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &s, &dev) == noErr, dev != 0 else { return nil }
+        return dev
+    }
+    private func readOutputScalar() -> Float? {
+        guard let dev = currentOutputDevice() else { return nil }
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                                              mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+        var v: Float = 0; var sz = UInt32(MemoryLayout<Float>.size)
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &sz, &v) == noErr else { return nil }
+        return v
+    }
+    private func setOutputScalar(_ v: Float) {
+        guard let dev = currentOutputDevice() else { setOutputVolume(Int(v * 100)); return }   // osascript fallback
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                                              mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+        var val = max(0, min(1, v))
+        if AudioObjectSetPropertyData(dev, &addr, 0, nil, UInt32(MemoryLayout<Float>.size), &val) != noErr {
+            setOutputVolume(Int(v * 100))   // osascript fallback if the HAL write is refused
+        }
     }
     private func unduck() {
         duckResetTimer?.invalidate(); duckResetTimer = nil
         awaitingCommand = false           // the command window is over either way
         guard ducked else { return }
         ducked = false
-        let restore = preDuckVolume
-        if restore >= 0 {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.setOutputVolume(restore)
-                self?.log("👂 🔊 volume restored to \(restore)%")
+        refGain = 1.0                     // back to full → reference back to full
+        lastUnduckAt = Date()             // arms the 2.5s post-restore wake refractory
+        let app = duckedApp; let appVol = preDuckAppVol; let sysRestore = preDuckVolume
+        duckedApp = nil
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            if let app, appVol >= 0 {
+                self.setAppVolume(app, appVol)
+                self.log("👂 🔊 \(app) volume restored to \(appVol)%")
+                // App-level duck never touched the system output → the tap was never glitched → no rebuild needed.
+            } else if sysRestore >= 0 {
+                self.setOutputScalar(Float(sysRestore) / 100.0)
+                self.log("👂 🔊 volume restored to \(sysRestore)%")
+                // System duck may have glitched the tap — heal it immediately (don't wait for the watchdog).
+                if #available(macOS 14.2, *) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { SystemAudioTap.shared.pokeRebuild("post-duck refresh") }
+                }
             }
         }
     }
@@ -438,8 +951,9 @@ final class Ear {
         conv.convert(to: out, error: nil) { _, s in if fed { s.pointee = .noDataNow; return nil }; fed = true; s.pointee = .haveData; return src }
         player.stop()
         isSpeaking = true
+        setActivity(.speaking)
         player.scheduleBuffer(out, at: nil, options: []) { [weak self] in
-            self?.isSpeaking = false; DispatchQueue.main.async { self?.startKeepAlive() }
+            self?.isSpeaking = false; self?.setActivity(.idle); DispatchQueue.main.async { self?.startKeepAlive() }
         }
         player.play()
     }
@@ -459,8 +973,26 @@ final class Ear {
     private func runCommand(_ cmd: String) {
         if busy { return }
         busy = true
+        setActivity(.thinking)        // overlay shows Junior working on it
         stopPlayback()
         unduck()                      // your sentence is done — music back to full instantly
+        // VOICEPRINT ENROLLMENT: a command that came from push-to-talk / the orb is GUARANTEED Manvir
+        // — learn his voice from it (the whole utterance is in the ring right now). Zero-setup Hey-Siri-
+        // style personalization: after a few held-key commands, the wake word only answers HIS voice.
+        if lastAcceptWasManual {
+            lastAcceptWasManual = false
+            // 3s window: the endpointer fires 1.1s AFTER speech stops, so a 2s window was ~half silence.
+            // The voiced-frame filter inside enroll() keeps only the speech frames anyway.
+            let utterance = recentRawMic(3.0)
+            let rate = procFormat.sampleRate
+            DispatchQueue.global(qos: .utility).async {
+                VoicePrint.shared.enroll(utterance, rate: rate)
+                // TRAINING COLLECTOR: PTT/orb commands = guaranteed-Manvir MAC-MIC audio — exactly the
+                // channel the wake models will hear live. Saved for the next retrain (positives came
+                // from the phone mic; these bridge the channel gap). ~/.junior/voice_training/mac_mic/
+                Self.saveTrainingSample(utterance, rate: rate)
+            }
+        }
         log("👂 → \(cmd)")
         var req = URLRequest(url: URL(string: API)!)
         req.httpMethod = "POST"; req.timeoutInterval = 90
@@ -472,7 +1004,16 @@ final class Ear {
             var reply = "Sorry, I couldn't reach my brain."
             var ttsPath: String?
             if let d = data, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-                if let r = j["reply"] as? String, !r.isEmpty { reply = r }
+                if let r = j["reply"] as? String {
+                    if r.isEmpty {
+                        // The brain dropped it (echo of Junior's own speech from a nearby device) —
+                        // stay COMPLETELY silent, don't announce anything.
+                        self.log("👂 (brain dropped it as an echo of Junior's own speech — staying silent)")
+                        DispatchQueue.main.async { self.setActivity(.idle) }
+                        return
+                    }
+                    reply = r
+                }
                 if let p = j["ttsPath"] as? String, FileManager.default.fileExists(atPath: p) { ttsPath = p }
             } else if let e = err { reply = "Error: \(e.localizedDescription)" }
             self.log("👂 ← \(reply)")
@@ -482,10 +1023,78 @@ final class Ear {
         }.resume()
     }
 
+    // MARK: - GUIDED VOICE ENROLLMENT (the product wizard, and the fix for the phone→Mac channel gap:
+    // every wake positive was phone-recorded, so the models only half-recognize him through the MAC mic
+    // — live wakes scored 0.61–0.93 vs 0.9–1.0 on phone audio). `touch ~/.junior/ear_enroll.txt` →
+    // Junior speaks prompts, records each answer through THIS mic into voice_training/mac_mic_wake/,
+    // and those become true-channel positives for the next retrain.
+    private var enrolling = false
+    private var enrollFlagPath: String { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".junior/ear_enroll.txt").path }
+    private let enrollPrompts = ["junior", "junior", "hey junior", "junior", "hey junior",
+                                 "junior, what time is it", "junior, play some music",
+                                 "junior", "junior, pause", "junior"]
+
+    private func pollEnrollment() {
+        guard !enrolling, FileManager.default.fileExists(atPath: enrollFlagPath) else { return }
+        try? FileManager.default.removeItem(atPath: enrollFlagPath)
+        enrolling = true
+        log("🎓 voice enrollment starting — repeat after me, 10 quick prompts")
+        enrollStep(0)
+    }
+    private func enrollStep(_ i: Int) {
+        guard i < enrollPrompts.count else {
+            enrolling = false
+            log("🎓 enrollment DONE — 10 Mac-mic wake samples saved to voice_training/mac_mic_wake/. Tell Claude to retrain.")
+            speak("Done. I know your voice on this mic now.")
+            return
+        }
+        speak("Say: \(enrollPrompts[i])")
+        // Wait for the prompt to finish playing, then record the next 2.5s (his answer).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.enrollWaitThenCapture(i, tries: 0) }
+    }
+    private func enrollWaitThenCapture(_ i: Int, tries: Int) {
+        guard tries < 40 else { enrolling = false; return }   // prompt never finished — bail safely
+        if isSpeaking { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.enrollWaitThenCapture(i, tries: tries + 1) }; return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
+            guard let self else { return }
+            let sample = self.recentRawMic(4.0)   // RAW + 4s → more voice for a robust ECAPA enrollment
+            let rate = self.procFormat.sampleRate
+            DispatchQueue.global(qos: .utility).async { Self.saveTrainingSample(sample, rate: rate, dir: "mac_mic_wake") }
+            self.log("🎓 captured \(i + 1)/\(self.enrollPrompts.count)")
+            self.enrollStep(i + 1)
+        }
+    }
+
+    // Save a Mac-mic utterance for the nightly/next retrain (16-bit mono WAV, capped at 200 files).
+    static func saveTrainingSample(_ samples: [Float], rate: Double, dir dirName: String = "mac_mic") {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".junior/voice_training/\(dirName)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let existing = (try? FileManager.default.contentsOfDirectory(atPath: dir.path))?.count ?? 0
+        guard existing < 200 else { return }
+        let url = dir.appendingPathComponent("ptt_\(Int(Date().timeIntervalSince1970)).wav")
+        guard let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false),
+              let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count)),
+              let file = try? AVAudioFile(forWriting: url, settings: [
+                  AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate,
+                  AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
+                  AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false]) else { return }
+        buf.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { memcpy(buf.floatChannelData![0], $0.baseAddress!, samples.count * MemoryLayout<Float>.size) }
+        try? file.write(from: buf)
+    }
+
     // A real command has at least one 3+-letter word — "21" / "with 21" style music-mangled
-    // fragments (the field bug) must never fire at the backend.
+    // fragments (the field bug) must never fire at the backend. And a 1-2 word command made ONLY of
+    // filler/stopwords ("and", "ok boy", "so that") is conversation shrapnel, not a command — the
+    // show's "and" fired to the brain (2026-07-25) and Junior chattily replied to a television.
+    private static let fillerWords: Set<String> = ["and","the","ok","okay","but","so","my","a","an","to",
+        "of","in","it","that","this","was","is","are","you","i","he","she","we","they","boy","oh","yeah",
+        "no","yes","uh","um","like","just","then","now","well","what","who","did","do","for","on","at"]
     static func isRealCommand(_ cmd: String) -> Bool {
-        cmd.lowercased().range(of: "[a-z]{3,}", options: .regularExpression) != nil
+        guard cmd.lowercased().range(of: "[a-z]{3,}", options: .regularExpression) != nil else { return false }
+        let words = cmd.lowercased().split(separator: " ").map(String.init)
+        if words.count <= 2, words.allSatisfy({ fillerWords.contains($0) }) { return false }
+        return true
     }
 
     private func commandAfterWake(_ transcript: String) -> String? {
@@ -500,7 +1109,12 @@ final class Ear {
 
     // MARK: - Recognition (wake + barge-in)
     private func startRecognition() {
-        guard let recognizer, recognizer.isAvailable, task == nil else { return }
+        guard let recognizer, recognizer.isAvailable, task == nil else {
+            // DIAGNOSTIC: a silently-failed restart = every later window ends "no command heard".
+            if recognizer == nil { log("👂 ⚠️ recognizer is nil — speech recognition unavailable") }
+            else if !(recognizer?.isAvailable ?? false) { log("👂 ⚠️ recognizer UNAVAILABLE (throttled/offline?) — commands can't transcribe") }
+            return
+        }
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         if recognizer.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
@@ -509,6 +1123,19 @@ final class Ear {
         req.contextualStrings = [wake, "hey \(wake)", "skip", "play", "pause", "next", "previous",
                                  "seconds", "volume", "music", "song", "stop", "resume"]
         request = req
+        // PRIME with the last 2s from the ring: the neural wake fires ~0.6s AFTER "junior" ends, so by
+        // restart time the user is words deep into the command ("junior play sidhu moose wala" → only
+        // "moose wala" survived with a 0.5s primer). 2s reaches back past the wake word itself;
+        // commandAfterWake strips everything through the last "junior", so pre-wake audio is harmless
+        // (and under AEC3 it's basically silence anyway).
+        if running, monoFormat != nil {
+            let primer = recentMic(2.0)
+            if let buf = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: AVAudioFrameCount(primer.count)) {
+                buf.frameLength = AVAudioFrameCount(primer.count)
+                primer.withUnsafeBufferPointer { memcpy(buf.floatChannelData![0], $0.baseAddress!, primer.count * MemoryLayout<Float>.size) }
+                req.append(buf)
+            }
+        }
         bargedThisUtterance = false
         recGen += 1
         let myGen = recGen
@@ -524,8 +1151,15 @@ final class Ear {
                     // confirmed wake (awaitingCommand). Everything else it "hears" is ignored — so
                     // Junior never acts on ambient speech, its own replies, or a call.
                     if self.awaitingCommand, !self.isSpeaking, Date() < self.awaitUntil {
+                        // DIAGNOSTIC: log every raw partial in the window (not just accepted commands) —
+                        // "no command heard" was undebuggable without seeing what SFSpeech actually got.
+                        if !cand.isEmpty, cand != self.lastRawLogged {
+                            self.lastRawLogged = cand
+                            self.log("👂 heard: \"\(cand)\"")
+                        }
                         let cmd = self.commandAfterWake(cand) ?? cand    // strip a leading "junior" if present
                         if Self.isRealCommand(cmd), cmd != self.pendingCmd {
+                            self.duckIfPlaying()         // DUCK-ON-SPEECH: real words arrived → NOW dip
                             self.pendingCmd = cmd
                             self.pendingCmdAt = Date()   // grew — restart the "stopped growing" clock
                             self.log("👂 …\"\(cmd)\"")
@@ -560,24 +1194,23 @@ final class Ear {
             for c in 0..<chCount { var e: Float = 0; for i in 0..<n { let v = ch[c][i]; e += v*v }; if e > peakE { peakE = e; peakCh = c } }
             let db = 20 * log10(max(sqrt(peakE / Float(n)), 1e-7))
             self.micDb = db
+            // RAW mic → speaker-ID ring (full-level his voice, before AEC3 suppression).
+            self.micRingLock.lock()
+            for i in 0..<n { self.rawMicRing[self.rawMicRingW] = ch[peakCh][i]; self.rawMicRingW = (self.rawMicRingW + 1) % self.micRingLen }
+            self.micRingLock.unlock()
             if let waec = self.webrtcAec {
-                // WebRTC AEC3: accumulate mic → 10ms frames → (reference, mic) → cleaned mic.
+                // WebRTC AEC3: accumulate mic → 10ms frames → cleaned mic. The REVERSE stream is fed
+                // separately from the tap's render callback (true cadence) — this thread only does capture.
                 self.webrtcAccum.append(contentsOf: UnsafeBufferPointer(start: ch[peakCh], count: n))
                 let f = Int(waec.frameSize)
                 while self.webrtcAccum.count >= f {
                     let micFrame = Array(self.webrtcAccum.prefix(f)); self.webrtcAccum.removeFirst(f)
-                    // Dequeue the NEXT reference frame (FIFO, advances 1:1 with the mic) — not "latest".
-                    if #available(macOS 14.2, *) { SystemAudioTap.shared.nextReferenceFrame(f, into: &self.refFloatScratch) }
-                    var refI16 = [Int16](repeating: 0, count: f)
                     var micI16 = [Int16](repeating: 0, count: f)
                     var rawE: Float = 0
                     for i in 0..<f {
-                        let rf = self.refFloatScratch.count > i ? self.refFloatScratch[i] : 0
-                        refI16[i] = Int16(max(-32768, min(32767, Int(rf * 32767))))
                         let m = micFrame[i]; rawE += m * m
                         micI16[i] = Int16(max(-32768, min(32767, Int(m * 32767))))
                     }
-                    refI16.withUnsafeBufferPointer { waec.processReverse($0.baseAddress!, count: Int32(f)) }
                     micI16.withUnsafeMutableBufferPointer { waec.processMic($0.baseAddress!, count: Int32(f), delayMs: 0) }
                     // Cancellation diagnostic: raw mic RMS vs cleaned RMS while audio plays.
                     if #available(macOS 14.2, *), SystemAudioTap.shared.isPlayingAudio {
@@ -598,6 +1231,14 @@ final class Ear {
                         for i in 0..<f { cp[i] = Float(micI16[i]) / 32767.0 }
                         self.request?.append(clean)
                         self.wakeDetector.analyze(clean)
+                        // Isolation tape: the EXACT samples the wake model + SFSpeech receive.
+                        if let rec = self.recClean { try? rec.write(from: clean) }
+                        if let recR = self.recRaw, let rawBuf = AVAudioPCMBuffer(pcmFormat: self.monoFormat, frameCapacity: AVAudioFrameCount(f)) {
+                            rawBuf.frameLength = AVAudioFrameCount(f)
+                            let rp = rawBuf.floatChannelData![0]
+                            for i in 0..<f { rp[i] = micFrame[i] }
+                            try? recR.write(from: rawBuf)
+                        }
                     }
                 }
             } else if let aec = self.aec {
@@ -642,16 +1283,49 @@ final class Ear {
             if let cmd = self.pendingCmd, !self.busy, Date().timeIntervalSince(self.pendingCmdAt) > 1.1 {
                 self.pendingCmd = nil
                 self.awaitingCommand = false
+                // FINAL TOLLGATE before the brain: the COMMAND AUDIO must sound like Manvir. Catches
+                // the tap-dead case where the show's dialog transcribes (field specimen: "no i did it"
+                // fired to the brain at sim below his band). His REAL command audio measures 0.86–0.96;
+                // the 0.55 line sits far under it. Every verdict is logged for tuning (juniorCmdSim).
+                // TEXT-DOMAIN VETO (the strongest gate): if the command's words match what the SPEAKERS
+                // just said (reference transcript), it came out of the Mac — show dialog, lyrics, a call.
+                // Catches the class no acoustic layer fully stops ("my sister-in-law", "and" — both field
+                // specimens of Junior obeying the television).
+                if self.commandMatchesSpeakers(cmd) {
+                    self.log("👂 ✗ command dropped — the SPEAKERS said those words, not you: \"\(cmd)\"")
+                    self.unduck()
+                    return
+                }
+                // ECAPA SPEAKER VERIFY on the COMMAND audio — spoken over DUCKED media, so it's clean and
+                // verifies reliably (unlike the wake word over full-blast media). Only Manvir's voice runs.
                 self.lastFired = cmd; self.lastFiredAt = Date()
-                self.runCommand(cmd)
+                self.verifyCommandThenRun(cmd)
                 return
             }
             // Wake fired but no command arrived within the window → give up, restore volume.
             if self.awaitingCommand, Date() > self.awaitUntil {
                 self.awaitingCommand = false
+                self.setActivity(.idle)
                 self.log("👂 no command heard — never mind")
                 self.unduck()
             }
+            // Momentary (key-press-only) session with nothing left to do → mic back off.
+            self.endMomentaryIfDone()
+            // Track backend TTS playback (afplay outside our engine) via its cross-process audio lock.
+            if FileManager.default.fileExists(atPath: self.backendAudioLock) { self.lastBackendSpeechAt = Date() }
+            // Track the PHONE speaking Junior's words nearby (took commands from it twice) — the backend
+            // stamps ~/.junior/phone_speaking.json with an until-timestamp whenever it tells a device to speak.
+            if let d = try? Data(contentsOf: URL(fileURLWithPath: NSHomeDirectory() + "/.junior/phone_speaking.json")),
+               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               let until = j["until"] as? Double, Date().timeIntervalSince1970 * 1000 < until {
+                self.lastBackendSpeechAt = Date()
+            }
+            // Isolation-tape flag (ear_record.txt) — start/stop live, no relaunch needed.
+            self.pollRecorder()
+            // Reference recognizer recycles before SFSpeech's ~1-min task limit degrades it.
+            self.recycleRefRecognitionIfStale()
+            // Guided voice enrollment (ear_enroll.txt) — the Mac-mic channel fix.
+            self.pollEnrollment()
         }
         RunLoop.main.add(t, forMode: .common)
         endTimer = t

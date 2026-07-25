@@ -2014,6 +2014,21 @@ app.post('/internal/command', async (req, res) => {
   if (!isTrulyLocal(req)) return res.status(403).json({ error: 'local only' })
   const message = String(req.body?.message || '').trim()
   if (!message) return res.json({ reply: '' })
+  // ECHO GUARD (2026-07-26): the Mac ear can hear JUNIOR'S OWN WORDS spoken by the PHONE sitting next
+  // to it (notification read-alouds, spoken replies) — twice it took commands from them. The backend
+  // knows exactly what it told any device to speak (recordSpoken via deliver/tts) — if this "command"
+  // is mostly Junior's own recent words, it's an echo, not Manvir. Empty reply = the ear stays silent.
+  try {
+    const { isEcho } = await import('../voice/echoGuard.js')
+    if (isEcho(message)) {
+      console.log('[internal/command] echo of Junior\'s own speech — dropped:', message.slice(0, 60))
+      try {
+        const { appendMessage } = await import('../dashboard/chatStore.js')
+        appendMessage('user', message, { source: 'voice', device: 'mac_ear', dropped: 'echo-of-own-speech' })
+      } catch {}
+      return res.json({ reply: '' })
+    }
+  } catch {}
   try {
     const agentLoop = await getAgentLoop()
     const responses = []
@@ -2026,6 +2041,14 @@ app.post('/internal/command', async (req, res) => {
       rich,
     })
     const replyText = String(reply || responses.join('\n') || '✓')
+    // Log EVERY voice turn into the app conversation (Manvir: "every voice command should be registered
+    // in convo so I know what Junior did + why — easy to debug"). Tagged source:'voice' so mic turns are
+    // identifiable — and if a false wake ever slips through, the bogus command shows up here as evidence.
+    try {
+      const { appendMessage } = await import('../dashboard/chatStore.js')
+      appendMessage('user', message, { source: 'voice', device: 'mac_ear' })
+      if (replyText && replyText !== '✓') appendMessage('assistant', replyText, { source: 'voice', device: 'mac_ear' })
+    } catch (e) { console.warn('[internal/command] chat log:', e.message) }
     // Synthesize the reply in JUNIOR'S OWN voice (Kokoro) → a WAV the ear plays through its echo-cancelling
     // engine. Far better than the ear's fallback `say`. Best-effort; ear falls back to `say` if no path.
     let ttsPath = null
@@ -2074,6 +2097,14 @@ export function nudgeDevice(deviceId) {
 
 export function sendToPhone(event, payload) {
   if (sseClients.size === 0) return false
+  // NEARBY-VOICE WINDOW: a live 'speak' = the phone is about to talk, possibly right next to the Mac —
+  // stamp the window so the Mac ear ignores wakes while Junior's words play from the phone.
+  if (event === 'speak' && payload?.text) {
+    try {
+      const secs = Math.min(20, Math.ceil(String(payload.text).length / 12) + 3)
+      fss.writeFileSync(path.join(JUNIOR_DIR, 'phone_speaking.json'), JSON.stringify({ until: Date.now() + secs * 1000 }))
+    } catch {}
+  }
   const line = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`
   let delivered = 0
   for (const res of sseClients) {

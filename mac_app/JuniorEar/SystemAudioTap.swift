@@ -39,10 +39,59 @@ final class SystemAudioTap {
     private var refWrite = 0
     private(set) var refSampleRate: Double = 48000
 
+    // RENDER-CADENCE CONSUMER (the AEC3 fix): hand the reference to the echo canceller from THIS
+    // thread, as the frames arrive — not FIFO-pulled from the mic thread. AEC3's delay estimator needs
+    // the reverse stream at true render cadence; the old pull-from-mic-thread jittered it, which is why
+    // cancellation bounced 1–50 dB. Includes a cheap linear resampler for when the output device runs
+    // at a different rate than the mic engine (AirPods at 24/44.1k vs mic 48k).
+    private var consumerFrame = 480
+    private var consumerRate: Double = 48000
+    private var consumerAccum: [Float] = []
+    private var consumerPhase: Double = 0
+    private var consumerPrev: Float = 0
+    private var frameConsumer: (([Float]) -> Void)?
+    func setFrameConsumer(rate: Double, frameSize: Int, _ f: @escaping ([Float]) -> Void) {
+        refLock.lock(); defer { refLock.unlock() }
+        consumerRate = rate; consumerFrame = frameSize
+        consumerAccum.removeAll(keepingCapacity: true); consumerPhase = 0; consumerPrev = 0
+        frameConsumer = f
+    }
+    // Called with each mono sample inside the IOProc (refLock held). Emits fixed-size frames.
+    private func consumerFeed(_ s: Float) {
+        guard frameConsumer != nil else { return }
+        if abs(refSampleRate - consumerRate) < 1 {
+            consumerAccum.append(s)
+        } else {
+            consumerPhase += consumerRate / refSampleRate
+            while consumerPhase >= 1 {
+                consumerPhase -= 1
+                let frac = Float(1 - consumerPhase)
+                consumerAccum.append(consumerPrev + (s - consumerPrev) * frac)
+            }
+            consumerPrev = s
+        }
+        while consumerAccum.count >= consumerFrame {
+            let frame = Array(consumerAccum.prefix(consumerFrame))
+            consumerAccum.removeFirst(consumerFrame)
+            frameConsumer?(frame)
+        }
+    }
+
     // Zero-run watchdog (macOS 26 intermittent drop-to-zero regression)
     private var lastNonZeroAt = Date()
+    private var lastRebuildAt = Date.distantPast
+    private(set) var lastLieAt = Date.distantPast    // tap read zeros WHILE the mic heard audio
     private var watchdog: Timer?
     private var outputListenerAdded = false
+    // While (or just after) the tap is lying/rebuilding, AEC3 and the reference gate are BLIND — the
+    // ear must not trust a wake in that window (field: every tap death → phantom wake from the show).
+    var referenceRecentlyBlind: Bool {
+        Date().timeIntervalSince(lastLieAt) < 2.5 || Date().timeIntervalSince(lastRebuildAt) < 2.5
+    }
+    // The tap can't tell "quiet room" from "dead tap" by itself — both read zero. The Ear lends it the
+    // mic's opinion: if the MIC hears sustained loud audio while the tap reads zero, the tap is lying
+    // (the macOS-26 bug) → rebuild. In true silence, no rebuild churn.
+    var externallyAudible: (() -> Bool)?
 
     func setLogger(_ f: @escaping (String) -> Void) { log = f }
 
@@ -144,6 +193,7 @@ final class SystemAudioTap {
                     for c in 0..<ch { s += f[i * ch + c] }
                     let mono = s / Float(max(1, ch))
                     self.refRing[self.refWrite] = mono; self.refWrite = (self.refWrite + 1) % cap
+                    self.consumerFeed(mono)   // → AEC3 reverse stream at true render cadence
                     sum += mono * mono; count += 1
                     i += 1
                 }
@@ -182,10 +232,18 @@ final class SystemAudioTap {
         teardown()
     }
 
+    // External nudge (e.g. right after a duck-restore): rebuild NOW if the tap is currently silent —
+    // don't wait for the watchdog's multi-second detection while the isolation sits blind.
+    func pokeRebuild(_ why: String) {
+        guard running, refDb < -110 else { return }   // alive tap → nothing to heal
+        rebuild(why)
+    }
+
     // Rebuild the whole stack — for the macOS-26 drop-to-zero regression + output-device changes.
     private func rebuild(_ why: String) {
         guard running else { return }
         log("👂 tap: rebuilding (\(why))")
+        lastRebuildAt = Date()
         teardown()
         lastNonZeroAt = Date()
         _ = buildStack()
@@ -193,10 +251,17 @@ final class SystemAudioTap {
 
     private func startWatchdog() {
         watchdog?.invalidate()
-        watchdog = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+        // Rebuild ONLY when the tap reads zero while the MIC hears sustained audio (= the tap is lying,
+        // the macOS-26 drop-to-zero bug). A silent tap in a quiet room is normal. Field 2026-07-25: the
+        // tap dies every ~15s during Manvir's show — recover FAST (3s zeros, 4s spacing), and stamp
+        // lastLieAt so the ear refuses wakes while the isolation is provably blind.
+        watchdog = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self, self.running else { return }
-            // If an output device is active but we've had only zeros for >6s, the 26.x regression hit.
-            if Date().timeIntervalSince(self.lastNonZeroAt) > 12 { self.rebuild("zero-run watchdog") }
+            guard Date().timeIntervalSince(self.lastNonZeroAt) > 3 else { return }
+            guard self.externallyAudible?() ?? true else { return }   // quiet room → tap zeros are honest
+            self.lastLieAt = Date()                                    // blind RIGHT NOW — ear must know
+            guard Date().timeIntervalSince(self.lastRebuildAt) > 4 else { return }
+            self.rebuild("tap silent while mic hears audio")
         }
     }
 
