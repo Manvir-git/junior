@@ -82,6 +82,10 @@ final class Ear {
 
     // Isolation gate state
     private var micDb: Float = -120          // rolling mic level (written on the tap thread)
+    // NOISE FLOOR (dynamic gates, 2026-07-26): tracks the ambient level the mic ACTUALLY sees AFTER VPIO
+    // (so it's low for suppressed music, but rises for wind / un-cancelled noise that really buries his
+    // voice). Snaps down to a new quiet low, creeps up slowly through his speech → approximates the floor.
+    private var noiseFloorDb: Float = -60
     private var bleedDb: Float = -120        // learned speaker-bleed level at the mic while audio plays
     private let bleedMargin: Float = 8       // you must be this many dB above bleed to be "talking over it"
 
@@ -251,6 +255,12 @@ final class Ear {
     private var awaitingCommand = false
     private var awaitUntil = Date.distantPast
     private var pendingCmdAt = Date.distantPast   // when pendingCmd last GREW — fire when it stops growing
+    // WORD GATE (Manvir's "both gates" 2026-07-26): the neural model is only a fast CANDIDATE; the
+    // speech transcript is the real word detector. A wake only fires if SFSpeech actually heard the wake
+    // word — otherwise the neural model triggering on his normal speech (it's non-specific) + the speaker
+    // gate passing (it IS his voice) = false wake. lastHeardText holds the rolling transcript.
+    private var lastHeardText = ""
+    private var lastHeardAt = Date.distantPast
 
     func setLogger(_ f: @escaping (String) -> Void) { log = f }
 
@@ -598,13 +608,20 @@ final class Ear {
     // because none embed near his (measured: his 0.71 vs all media <0.17). ~30ms, only on a wake hit, so
     // the always-on cost is zero. Fail-OPEN if the service is down (degrade to v10+ref-gate, not deaf).
     private let speakerVerifyURL = URL(string: "http://127.0.0.1:4529/verify")!
+    // DYNAMIC GATE (Manvir 2026-07-26): the louder the ambient the mic actually sees (post-VPIO), the more
+    // his voice is buried and the lower his speaker score, so relax the bar with the noise — but never
+    // below 0.22 (media/impostors top out ~0.19, so they stay rejected in ANY noise). Quiet room = full bar.
+    private func dynamicBar(_ base: Double) -> Double {
+        let over = max(0, Double(noiseFloorDb) - (-55.0))   // dB above a quiet-room floor
+        return max(0.22, min(base, base - 0.006 * over))
+    }
     private func verifySpeakerThenAccept(_ conf: Double) {
         let wavPath = NSTemporaryDirectory() + "junior_wake_verify.wav"
         let samples = recentRawMic(1.5); let rate = procFormat.sampleRate   // RAW mic (cleaned is too crushed)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             guard Ear.writeWav16(samples, rate: rate, to: wavPath) else {
-                DispatchQueue.main.async { self.acceptWake(conf) }; return
+                DispatchQueue.main.async { self.requireWakeWordThenAccept(conf) }; return
             }
             var req = URLRequest(url: self.speakerVerifyURL); req.httpMethod = "POST"; req.timeoutInterval = 1.5
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -616,15 +633,54 @@ final class Ear {
                 // WAKE-STAGE PRE-FILTER — LENIENT (his voice over FULL media is contaminated, ~0.30; media
                 // bulk <0.15). Bar 0.15 rejects most media SILENTLY (no duck, no chime = no "tipping"),
                 // and passes his wake → duck → the COMMAND (over ducked media) gets the strict verify.
-                let bar = UserDefaults.standard.object(forKey: "juniorWakeSpk") as? Double ?? 0.15
+                let bar = self.dynamicBar(UserDefaults.standard.object(forKey: "juniorWakeSpk") as? Double ?? 0.30)
                 DispatchQueue.main.async {
                     guard self.running else { return }
                     if score < 0 || score >= bar {
-                        if score >= 0 { self.log(String(format: "👂 wake✓ passed pre-filter (speaker %.2f ≥ %.2f) → duck+listen", score, bar)) }
-                        self.acceptWake(conf)   // service down = fail open
-                    } else { self.log(String(format: "👂 ✗ (wake %.2f < %.2f) — not you, no duck", score, bar)) }
+                        if score >= 0 { self.log(String(format: "👂 speaker ✓ (%.2f ≥ %.2f, noise %.0fdB) — confirming the word…", score, bar, Double(self.noiseFloorDb))) }
+                        self.requireWakeWordThenAccept(conf)   // WORD GATE next (speaker fail-open still needs the word)
+                    } else { self.log(String(format: "👂 ✗ (speaker %.2f < %.2f) — not you, no duck", score, bar)) }
                 }
             }.resume()
+        }
+    }
+    // WORD GATE (Manvir's "both gates" — 2026-07-26): the neural model fires on his normal speech
+    // (it's not word-specific), and the speaker gate can't reject his OWN voice — so a real wake and a
+    // sentence of conversation look identical to those two. The DECIDER is the actual word: only accept
+    // if SFSpeech transcribed the wake word. Polls the rolling transcript for up to ~1.1s (SFSpeech lags
+    // the neural fire by a few hundred ms), accepts the instant the word appears, else vetoes silently.
+    private func requireWakeWordThenAccept(_ conf: Double, deadline: Date? = nil) {
+        let dl = deadline ?? Date().addingTimeInterval(1.6)   // give SFSpeech time — it lags the neural fire
+        guard running, wakeWordEnabled, !isSpeaking else { return }
+        if heardWakeWord() { acceptWake(conf); return }
+        if Date() < dl {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.requireWakeWordThenAccept(conf, deadline: dl)
+            }
+        } else {
+            self.log("👂 ✗ heard you, but no “\(wake)” in it — that was conversation, not the wake word")
+        }
+    }
+    // Did SFSpeech actually hear the wake word recently? Fuzzy + position-aware:
+    //  • multi-word wake ("hey junior") → the words must appear TOGETHER (punctuation-tolerant), so a bare
+    //    "junior" mid-sentence doesn't fire.
+    //  • single-word wake ("junior") → only at the START of the utterance (again, not mid-sentence).
+    // Fuzzy on the final syllable ("juni") absorbs SFSpeech mangling (junior/junia/etc.) so real commands
+    // aren't dropped.
+    private func heardWakeWord() -> Bool {
+        guard Date().timeIntervalSince(lastHeardAt) < 2.5 else { return false }
+        let norm = lastHeardText.lowercased()
+        let words = wake.split(separator: " ").map(String.init)
+        func esc(_ s: String) -> String { NSRegularExpression.escapedPattern(for: s) }
+        func stem(_ s: String) -> String { esc(String(s.prefix(max(3, s.count - 2)))) }  // fuzzy: drop ~2 trailing chars
+        if words.count >= 2, let last = words.last {
+            // "hey junior" → "hey\W*juni" : words adjacent (punctuation-tolerant), final word fuzzy
+            let head = words.dropLast().map(esc).joined(separator: "\\W*")
+            let pat = head + "\\W*" + stem(last)
+            return norm.range(of: pat, options: .regularExpression) != nil
+        } else {
+            // single word → only at the start of the utterance (not mid-sentence)
+            return norm.range(of: "^\\W*" + stem(wake), options: .regularExpression) != nil
         }
     }
     static func writeWav16(_ samples: [Float], rate: Double, to path: String) -> Bool {
@@ -654,7 +710,7 @@ final class Ear {
             URLSession.shared.dataTask(with: req) { data, _, _ in
                 var score = -1.0
                 if let d = data, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { score = (j["score"] as? Double) ?? -1 }
-                let bar = UserDefaults.standard.object(forKey: "juniorCmdSpk") as? Double ?? 0.35
+                let bar = self.dynamicBar(UserDefaults.standard.object(forKey: "juniorCmdSpk") as? Double ?? 0.35)
                 DispatchQueue.main.async {
                     guard self.running else { return }
                     if score < 0 { self.log("👂 ⚠️ speaker service down — running command (degraded)"); self.runCommand(cmd); return }
@@ -698,6 +754,7 @@ final class Ear {
         awaitingCommand = true
         awaitUntil = Date().addingTimeInterval(2.8)   // his spec: close ~2s after wake if no command's duck restores faster
         pendingCmd = nil; pendingCmdAt = Date.distantPast
+        lastHeardText = ""              // consumed this wake's word — don't let it satisfy the NEXT wake's word gate
         restartRecognitionNow()         // clean recognizer → the command is transcribed fresh
         log("👂 wake → say your command…")
     }
@@ -1107,7 +1164,9 @@ final class Ear {
         // Slice from the lowercased copy (indices from one string must not index another; commands
         // are case-insensitive anyway).
         let t = transcript.lowercased()
-        guard let r = t.range(of: wake, options: .backwards) else { return nil }
+        // slice after the LAST word of the wake ("junior" of "hey junior") — tolerant of "hey, junior"
+        let core = wake.split(separator: " ").last.map(String.init) ?? wake
+        guard let r = t.range(of: core, options: .backwards) else { return nil }
         var cmd = String(t[r.upperBound...])
         cmd = cmd.trimmingCharacters(in: CharacterSet(charactersIn: " ,.!?…-").union(.whitespacesAndNewlines))
         return cmd.count >= 2 ? cmd : nil
@@ -1151,6 +1210,9 @@ final class Ear {
                 let t = r.bestTranscription.formattedString
                 if !t.isEmpty { self.lastResultAt = Date() }
                 let cand = t.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+                // WORD GATE feed: always keep the rolling transcript (even before a wake) so a neural-wake
+                // candidate can be confirmed against what SFSpeech actually heard.
+                if !cand.isEmpty { self.lastHeardText = cand; self.lastHeardAt = Date() }
 
                 if self.neuralWake {
                     // Neural model owns the wake. SFSpeech ONLY supplies the command, and ONLY after a
@@ -1200,6 +1262,8 @@ final class Ear {
             for c in 0..<chCount { var e: Float = 0; for i in 0..<n { let v = ch[c][i]; e += v*v }; if e > peakE { peakE = e; peakCh = c } }
             let db = 20 * log10(max(sqrt(peakE / Float(n)), 1e-7))
             self.micDb = db
+            if db < self.noiseFloorDb { self.noiseFloorDb = db }            // snap to a new quiet low
+            else { self.noiseFloorDb += 0.003 * (db - self.noiseFloorDb) }  // creep up slowly (track the floor)
             // RAW mic → speaker-ID ring (full-level his voice, before AEC3 suppression).
             self.micRingLock.lock()
             for i in 0..<n { self.rawMicRing[self.rawMicRingW] = ch[peakCh][i]; self.rawMicRingW = (self.rawMicRingW + 1) % self.micRingLen }
