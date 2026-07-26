@@ -89,8 +89,42 @@ def do_enroll():
         print(f"[speaker] enrolled gallery {_gallery.shape}; self-cosine mean {np.nanmean(sims):.2f}", flush=True)
     return len(embs)
 
+# ADAPTIVE gallery (Manvir 2026-07-26): grow from his real high-confidence commands over time — but
+# CAPPED so it never grows unbounded. The original enrollment stays as a stable base; adaptive rolls.
+ADAPT_FILE = f"{HOME}/.junior/speaker_adaptive.npy"
+MAX_ADAPT = 20          # HARD CAP — keep only the newest N auto-added samples
+ADD_MIN = 0.45          # only enroll a command that ALREADY matches him well (never pollute on a weak one)
+_adaptive = None        # np.array [M, D] or None
+
+def full_gallery():
+    if _adaptive is not None and len(_adaptive):
+        return _adaptive if _gallery is None else np.vstack([_gallery, _adaptive])
+    return _gallery
+
+def load_adaptive():
+    global _adaptive
+    if os.path.exists(ADAPT_FILE):
+        _adaptive = np.load(ADAPT_FILE)
+        print(f"[speaker] loaded adaptive {_adaptive.shape} (cap {MAX_ADAPT})", flush=True)
+
+def add_sample(path):
+    global _adaptive
+    e = embed(path)
+    if e is None:
+        return {"ok": False, "note": "no voice"}
+    g = full_gallery()
+    sc = float(np.max(g @ e)) if g is not None else 1.0
+    if sc < ADD_MIN:                        # not clearly him → don't drift the gallery
+        return {"ok": False, "score": round(sc, 3), "note": "below add threshold"}
+    _adaptive = e[None, :] if _adaptive is None else np.vstack([_adaptive, e[None, :]])
+    if len(_adaptive) > MAX_ADAPT:
+        _adaptive = _adaptive[-MAX_ADAPT:]  # CAP: keep the newest N only
+    np.save(ADAPT_FILE, _adaptive)
+    return {"ok": True, "adaptive": len(_adaptive), "score": round(sc, 3)}
+
 def verify(path):
-    if _gallery is None:
+    G = full_gallery()
+    if G is None:
         return {"accept": True, "score": 1.0, "note": "not enrolled — fail open"}
     y = _load_trim(path)
     if len(y) < 8000:
@@ -108,7 +142,7 @@ def verify(path):
         e = _encode(seg)
         if e is None:
             continue
-        sims = _gallery @ e
+        sims = G @ e
         sc = float(np.max(sims))
         if sc > best:
             best, bestmean = sc, float(np.mean(sims))
@@ -125,6 +159,7 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/health":
             self._send({"ok": True, "enrolled": _gallery is not None,
                         "gallery": (0 if _gallery is None else len(_gallery)),
+                        "adaptive": (0 if _adaptive is None else len(_adaptive)), "adaptive_cap": MAX_ADAPT,
                         "samples": len(glob.glob(f"{ENROLL_DIR}/*.wav")), "threshold": THRESHOLD})
         else: self._send({"error": "not found"}, 404)
     def do_POST(self):
@@ -135,11 +170,15 @@ class H(BaseHTTPRequestHandler):
             p = body.get("path", "")
             if not p or not os.path.exists(p): self._send({"accept": True, "score": 1.0, "note": "no path — fail open"})
             else: self._send(verify(p))
+        elif self.path == "/add":                       # capped auto-grow from a confirmed real command
+            p = body.get("path", "")
+            self._send(add_sample(p) if p and os.path.exists(p) else {"ok": False, "note": "no path"})
         elif self.path == "/enroll":
             self._send({"ok": True, "samples": do_enroll()})
         else: self._send({"error": "not found"}, 404)
 
 if __name__ == "__main__":
     load_enroll()
+    load_adaptive()
     print(f"[speaker] verify service on 127.0.0.1:{PORT} (threshold {THRESHOLD})", flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()

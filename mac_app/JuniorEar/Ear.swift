@@ -72,7 +72,8 @@ final class Ear {
     var wakeWordActive: Bool { wakeWordEnabled }   // for the menu checkmark
 
     // Engine
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()   // var: replaced with a fresh instance on stop() so VPIO's audio
+                                           // unit fully deallocates (releasing the mic indicator + the duck)
     private let player = AVAudioPlayerNode()
     private var playFormat: AVAudioFormat!
     private var procFormat: AVAudioFormat!
@@ -284,9 +285,17 @@ final class Ear {
         refTask?.cancel(); refTask = nil; refRequest = nil
         engine.inputNode.removeTap(onBus: 0)
         player.stop()
-        engine.stop()
-        // VPIO (legacy mode) ducks ALL system audio while enabled — release it or music stays dipped.
+        // Release VPIO BEFORE stopping the engine. Disabling voice-processing on an ALREADY-STOPPED
+        // engine silently no-ops (Apple), so VPIO kept holding the mic + the duck → "the mic won't turn
+        // off" bug. Toggle it off while the engine is still live, THEN stop. (This is why the mic/duck
+        // persisted after turning the ear off — it was VPIO, not our capture.)
         if vpEnabled { try? engine.inputNode.setVoiceProcessingEnabled(false); vpEnabled = false }
+        engine.stop()
+        // Toggling VPIO off + engine.stop() was NOT enough — the voice-processing audio unit stayed alive,
+        // so the macOS mic indicator AND VPIO's duck persisted ("mic still working" after turning it off).
+        // Replace the engine with a fresh instance: the old one (and its VPIO AU) deallocates, releasing
+        // the mic + the duck. start() rebuilds the whole graph (attach player, VPIO, tap) on the new engine.
+        engine = AVAudioEngine()
         if #available(macOS 14.2, *) { SystemAudioTap.shared.stop() }
         unduck()
         setActivity(.idle)
@@ -717,6 +726,10 @@ final class Ear {
                     if score >= bar {
                         self.playWakeChime()   // chime = confirmed YOUR command (not a phantom)
                         self.log(String(format: "👂 ✓ your command (speaker %.2f) → run", score)); self.runCommand(cmd)
+                        // CAPPED AUTO-GROW: only a HIGH-confidence command (clearly him) broadens the
+                        // gallery; the service caps it (newest 20). Keeps recognition fresh across
+                        // sessions/conditions without ever polluting or growing unbounded.
+                        if score >= 0.50 { self.growGallery(wavPath) }
                     } else {
                         self.log(String(format: "👂 ✗ command not your voice (speaker %.2f) — discarded: \"%@\"", score, cmd)); self.unduck()
                     }
@@ -725,6 +738,15 @@ final class Ear {
         }
     }
 
+    // Capped auto-grow: hand a confirmed high-confidence command buffer to the speaker service, which
+    // adds it to a CAPPED adaptive gallery (newest N). Fire-and-forget; the buffer is stable for seconds.
+    private func growGallery(_ wavPath: String) {
+        guard let url = URL(string: "http://127.0.0.1:4529/add") else { return }
+        var req = URLRequest(url: url); req.httpMethod = "POST"; req.timeoutInterval = 2
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["path": wavPath])
+        URLSession.shared.dataTask(with: req).resume()
+    }
     private func acceptWake(_ conf: Double, manual: Bool = false) {
         // ISOLATION via the reference gates DISABLED by default — on this Mac the process tap drops to
         // zero constantly (macOS-26 bug) so the reference is unreliable, AND the spike gate rejects the
