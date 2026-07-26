@@ -418,8 +418,12 @@ final class Ear {
         }()
 
         // Neural wake — fires on the SOUND of "junior" (works over loud music, unlike transcript match).
+        // MUST attach with monoFormat (1ch): the tap ALWAYS feeds the detector mono buffers (peakCh →
+        // monoFormat). In raw-mic mode procFormat happened to be mono so attaching with it worked; in
+        // VPIO mode procFormat is MULTICHANNEL (e.g. 9ch/48k), and a mono buffer into a multichannel
+        // analyzer is silently rejected → zero wake results (the "VPIO on, but nothing fires" bug).
         wakeDetector.setLogger(log)
-        wakeDetector.attach(format: procFormat)
+        wakeDetector.attach(format: monoFormat)
         neuralWake = wakeDetector.available
         wakeDetector.onWake = { [weak self] conf in self?.onNeuralWake(conf) }
 
@@ -427,7 +431,7 @@ final class Ear {
         // Mac's OWN audio contains "junior". Slightly lower bar so it reliably catches a Mac "junior".
         refWakeDetector.setLogger { _ in }
         refWakeDetector.simpleMode = true    // raw recall on the Mac's own output; no confirm latency
-        refWakeDetector.attach(format: procFormat)
+        refWakeDetector.attach(format: monoFormat)
         refWakeDetector.fastFireBar = 0.80
         refWakeDetector.onWake = { [weak self] _ in self?.lastRefWakeAt = Date() }
 
@@ -615,8 +619,10 @@ final class Ear {
                 let bar = UserDefaults.standard.object(forKey: "juniorWakeSpk") as? Double ?? 0.15
                 DispatchQueue.main.async {
                     guard self.running else { return }
-                    if score < 0 || score >= bar { self.acceptWake(conf) }   // service down = fail open
-                    else { self.log(String(format: "👂 ✗ (wake %.2f < %.2f) — not you, no duck", score, bar)) }
+                    if score < 0 || score >= bar {
+                        if score >= 0 { self.log(String(format: "👂 wake✓ passed pre-filter (speaker %.2f ≥ %.2f) → duck+listen", score, bar)) }
+                        self.acceptWake(conf)   // service down = fail open
+                    } else { self.log(String(format: "👂 ✗ (wake %.2f < %.2f) — not you, no duck", score, bar)) }
                 }
             }.resume()
         }
@@ -690,7 +696,7 @@ final class Ear {
         // rejected any Mac-origin "junior" upstream, so this fires on YOU, not the show.
         duckIfPlaying()    // chime moved to command-accept (a chime now = a CONFIRMED command, never a misfire)
         awaitingCommand = true
-        awaitUntil = Date().addingTimeInterval(5)   // 8→5s: a phantom's duck restores faster
+        awaitUntil = Date().addingTimeInterval(2.8)   // his spec: close ~2s after wake if no command's duck restores faster
         pendingCmd = nil; pendingCmdAt = Date.distantPast
         restartRecognitionNow()         // clean recognizer → the command is transcribed fresh
         log("👂 wake → say your command…")
@@ -813,7 +819,7 @@ final class Ear {
             if let (app, vol) = self.playingControllableApp() {
                 // APP-LEVEL DUCK — the good path. Tap reference tracks it naturally → refGain stays 1.0.
                 self.duckedApp = app; self.preDuckAppVol = vol; self.refGain = 1.0
-                let target = max(10, Int(Double(vol) * 0.30))
+                let target = max(8, Int(Double(vol) * 0.15))   // deeper duck → clean command
                 self.setAppVolume(app, target)
                 self.log("👂 🔉 ducked \(app) \(vol)% → \(target)% (app-level — AEC3 stays calibrated, no tap glitch)")
             } else {
@@ -822,7 +828,7 @@ final class Ear {
                 // window this is acceptable — the audio is genuinely quieter for STT either way.
                 let preScalar = self.readOutputScalar() ?? 0.6
                 self.duckedApp = nil; self.preDuckVolume = Int(preScalar * 100)
-                let targetScalar = max(0.10, preScalar * 0.30)
+                let targetScalar = max(0.08, preScalar * 0.15)   // deeper duck → clean command
                 self.refGain = targetScalar / max(preScalar, 0.01)
                 self.setOutputScalar(targetScalar)
                 self.log("👂 🔉 ducked system \(Int(preScalar * 100))% → \(Int(targetScalar * 100))% (no controllable app)")
