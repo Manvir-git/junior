@@ -7,50 +7,100 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0DD2942E5E0E76DEC46E20BB /* PresenceController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55FC1147E4736D52DFBAE05F /* PresenceController.swift */; };
+		161C771B5327CA9455170E9C /* JuniorAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC255A3745946FA3108DBFC7 /* JuniorAPI.swift */; };
+		1D1080CCEDA89F0C996CCA9A /* support.js in Resources */ = {isa = PBXBuildFile; fileRef = 4E8FFDE402B499D3777DFFE7 /* support.js */; };
 		1F9463F598E05E4EB50C73A6 /* SystemAudioTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8228BBDFC9A03F94E6811F7F /* SystemAudioTap.swift */; };
+		1FE7AD92C908D8BBC41A607D /* CapturedSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 800DA2A3319A4EFD5BD22BC7 /* CapturedSheetView.swift */; };
 		1FF6E1BA3970E9DB08D06D78 /* JuniorWakeV9.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = 2B82D7FD2BD8D266BB19ED55 /* JuniorWakeV9.mlmodel */; };
+		33CEFC4D67048236F5731F73 /* LayerColumn.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0F0080F3EA5BE26167D9409 /* LayerColumn.swift */; };
+		3D5D6470B76E21E53DB3A794 /* presence.dc.html in Resources */ = {isa = PBXBuildFile; fileRef = D5EA30115EB7F3C4BF59F5BD /* presence.dc.html */; };
 		439E6646E9615480A862C7AD /* MacWakeDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC525D9031DB3CFAFD902A0F /* MacWakeDetector.swift */; };
 		5849CD3F2B739485CD0187EF /* Ear.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D03520BDF2CE2ACB91DC387 /* Ear.swift */; };
+		64BF89ABF48378B3557A3E09 /* OrbRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D07D8BC0CDB2EA7108363206 /* OrbRenderer.swift */; };
+		71D908F5B3232CDE72CAD82F /* bridge.js in Resources */ = {isa = PBXBuildFile; fileRef = 00D01531B9364FA8AE2B5EDF /* bridge.js */; };
 		71FD063BBB84963D37362387 /* JuniorOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F402DA20A4C33978CE4884A /* JuniorOverlay.swift */; };
 		74D4D174BF27972D04503C80 /* PushToTalkHotKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1DF724D6918844153F03534 /* PushToTalkHotKey.swift */; };
+		7603D7940C2FED7B777C1006 /* SheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC064FB29C84672C4339DE72 /* SheetView.swift */; };
 		76F7E399DA33B2E199FBA118 /* JuniorWake.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = A143E1D4580AD2F42581EB22 /* JuniorWake.mlmodel */; };
+		78D641EF0F24824B475E6EB0 /* ambient-field.js in Resources */ = {isa = PBXBuildFile; fileRef = D19E1DD99407948653EDAFCF /* ambient-field.js */; };
+		7BC74E740BBD56B54875DF45 /* image-slot.js in Resources */ = {isa = PBXBuildFile; fileRef = CEFF3812E81049F3FD374B2C /* image-slot.js */; };
+		7CEDF705F53E294DB01E51A5 /* PresenceSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 063F1356DF4D37967EE98B8F /* PresenceSheet.swift */; };
+		7E1A04836B92818C0FEC86F2 /* PresenceOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 691211C3DF9EDE2790787C81 /* PresenceOverlay.swift */; };
 		80F2F71593D23D82239213F3 /* VoicePrint.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F9CCFAA249F264297AD876A /* VoicePrint.swift */; };
 		81AF88A98F3A3B161AE61984 /* JuniorWakeV8.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = E0B2D8BD9EADFC5BF242FD09 /* JuniorWakeV8.mlmodel */; };
+		83EBA12EF0677FAFDF10E963 /* JuniorMark.dc.html in Resources */ = {isa = PBXBuildFile; fileRef = C141574601D1F00999FAA367 /* JuniorMark.dc.html */; };
+		86F9E8B83D2451D3E7F8AC7A /* Surfaces.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3758CDDF5CAE66CEB9EEF075 /* Surfaces.swift */; };
+		8B16097953ADD126AF165836 /* react.js in Resources */ = {isa = PBXBuildFile; fileRef = E58CB48F7EBBD73DDA103DC9 /* react.js */; };
 		8E75D32174690100B7E2CACC /* JuniorWakeV10.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = 66182028572FE200018908D4 /* JuniorWakeV10.mlmodel */; };
+		8EBC4BA75A3409FDC23FF7B1 /* BackdropProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5DF328A7B2088330492360C1 /* BackdropProbe.swift */; };
 		94BABB50BC840AD7607705DA /* JuniorWakeCB.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = 6742B5B403A5C80D801ABDCC /* JuniorWakeCB.mlmodel */; };
+		9A9A98E60AAE22BD4798B7D4 /* controls.html in Resources */ = {isa = PBXBuildFile; fileRef = 034738EA3A75CC90315028A2 /* controls.html */; };
+		9AEF3F8711C8089CB32A9FDC /* react-dom.js in Resources */ = {isa = PBXBuildFile; fileRef = 18274EED1CD8581EE97C6475 /* react-dom.js */; };
 		A097B26AAF5AF442CF9CC1B4 /* SpeexAEC.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DD2064E99009E653833EDFA /* SpeexAEC.swift */; };
 		A7E2644653D05416038D5690 /* WebRTCAEC.mm in Sources */ = {isa = PBXBuildFile; fileRef = 8654FC9B77CDFC31A0AC51BB /* WebRTCAEC.mm */; };
 		B3ABD996D4EB30FE6A22D9EA /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92F4B26269D01AFA1A2F66C4 /* main.swift */; };
 		B5805D4DCDB83C2DAED7EED8 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDDFB6C07A0860282B2C98F6 /* AppDelegate.swift */; };
+		B70CB80CFD5B52D32FD2CF6D /* JuniorOrb.dc.html in Resources */ = {isa = PBXBuildFile; fileRef = EF29FA6EF681ED17A94A9917 /* JuniorOrb.dc.html */; };
+		C028D4AD4B231A0892CE0E8D /* Panels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5590577DD8CEB77D4831A55 /* Panels.swift */; };
 		C58261002B7D64ACCDEE9D4F /* JuniorWakeV7.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = 81A96ED6C64B9B665B1BD0E8 /* JuniorWakeV7.mlmodel */; };
+		CC5512AD33F92F6B73A57387 /* presence.stale.bak in Resources */ = {isa = PBXBuildFile; fileRef = A7D17903E6C76029308005F3 /* presence.stale.bak */; };
+		CEB60359C8A217D4B628EADF /* OrbView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D8FD12849551307A33CB455 /* OrbView.swift */; };
+		CFE3496AF8B548C9E27C34E4 /* JuniorWakeV11.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = 73D4CF282B8E623B3FBEFEA0 /* JuniorWakeV11.mlmodel */; };
+		D5B0F6B1829B5277CE365860 /* PresenceState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 738235AB76236E5E14E9EBDC /* PresenceState.swift */; };
 		DBD55D4C45A08E2AB5AAF3EE /* JuniorWakeCA.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = D25F1C70BF170C962977707D /* JuniorWakeCA.mlmodel */; };
 		EA31954ABAA3FB68A906CEEC /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8E822BC4A373C0E8BF5DE2EE /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		00D01531B9364FA8AE2B5EDF /* bridge.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = bridge.js; sourceTree = "<group>"; };
+		034738EA3A75CC90315028A2 /* controls.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = controls.html; sourceTree = "<group>"; };
+		063F1356DF4D37967EE98B8F /* PresenceSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresenceSheet.swift; sourceTree = "<group>"; };
+		18274EED1CD8581EE97C6475 /* react-dom.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = "react-dom.js"; sourceTree = "<group>"; };
 		1A54FFE181F71340CAA283F6 /* JuniorEar.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = JuniorEar.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		2B82D7FD2BD8D266BB19ED55 /* JuniorWakeV9.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWakeV9.mlmodel; sourceTree = "<group>"; };
 		2D03520BDF2CE2ACB91DC387 /* Ear.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ear.swift; sourceTree = "<group>"; };
 		34C21344948264DE66E9C0D1 /* WebRTCAEC.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = WebRTCAEC.h; sourceTree = "<group>"; };
+		3758CDDF5CAE66CEB9EEF075 /* Surfaces.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Surfaces.swift; sourceTree = "<group>"; };
+		3D8FD12849551307A33CB455 /* OrbView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbView.swift; sourceTree = "<group>"; };
+		4E8FFDE402B499D3777DFFE7 /* support.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = support.js; sourceTree = "<group>"; };
 		4F402DA20A4C33978CE4884A /* JuniorOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JuniorOverlay.swift; sourceTree = "<group>"; };
+		55FC1147E4736D52DFBAE05F /* PresenceController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresenceController.swift; sourceTree = "<group>"; };
+		5DF328A7B2088330492360C1 /* BackdropProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackdropProbe.swift; sourceTree = "<group>"; };
 		66182028572FE200018908D4 /* JuniorWakeV10.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWakeV10.mlmodel; sourceTree = "<group>"; };
 		6742B5B403A5C80D801ABDCC /* JuniorWakeCB.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWakeCB.mlmodel; sourceTree = "<group>"; };
+		691211C3DF9EDE2790787C81 /* PresenceOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresenceOverlay.swift; sourceTree = "<group>"; };
 		6DD2064E99009E653833EDFA /* SpeexAEC.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeexAEC.swift; sourceTree = "<group>"; };
+		738235AB76236E5E14E9EBDC /* PresenceState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresenceState.swift; sourceTree = "<group>"; };
+		73D4CF282B8E623B3FBEFEA0 /* JuniorWakeV11.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWakeV11.mlmodel; sourceTree = "<group>"; };
 		79F1C36B0AAEF527C11C5B61 /* JuniorEar.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = JuniorEar.entitlements; sourceTree = "<group>"; };
+		800DA2A3319A4EFD5BD22BC7 /* CapturedSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CapturedSheetView.swift; sourceTree = "<group>"; };
 		81A96ED6C64B9B665B1BD0E8 /* JuniorWakeV7.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWakeV7.mlmodel; sourceTree = "<group>"; };
 		8228BBDFC9A03F94E6811F7F /* SystemAudioTap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemAudioTap.swift; sourceTree = "<group>"; };
 		8654FC9B77CDFC31A0AC51BB /* WebRTCAEC.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = WebRTCAEC.mm; sourceTree = "<group>"; };
 		8E822BC4A373C0E8BF5DE2EE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		92F4B26269D01AFA1A2F66C4 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
 		9F9CCFAA249F264297AD876A /* VoicePrint.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoicePrint.swift; sourceTree = "<group>"; };
+		A0F0080F3EA5BE26167D9409 /* LayerColumn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayerColumn.swift; sourceTree = "<group>"; };
 		A143E1D4580AD2F42581EB22 /* JuniorWake.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWake.mlmodel; sourceTree = "<group>"; };
 		A1DF724D6918844153F03534 /* PushToTalkHotKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushToTalkHotKey.swift; sourceTree = "<group>"; };
 		A364AA9ABED95BCD20F8D09C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		A7D17903E6C76029308005F3 /* presence.stale.bak */ = {isa = PBXFileReference; path = presence.stale.bak; sourceTree = "<group>"; };
 		AB364D772EC164747A0E018F /* JuniorEar-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "JuniorEar-Bridging-Header.h"; sourceTree = "<group>"; };
 		AC525D9031DB3CFAFD902A0F /* MacWakeDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacWakeDetector.swift; sourceTree = "<group>"; };
+		C141574601D1F00999FAA367 /* JuniorMark.dc.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = JuniorMark.dc.html; sourceTree = "<group>"; };
 		CDDFB6C07A0860282B2C98F6 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		CEFF3812E81049F3FD374B2C /* image-slot.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = "image-slot.js"; sourceTree = "<group>"; };
+		D07D8BC0CDB2EA7108363206 /* OrbRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbRenderer.swift; sourceTree = "<group>"; };
+		D19E1DD99407948653EDAFCF /* ambient-field.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = "ambient-field.js"; sourceTree = "<group>"; };
 		D25F1C70BF170C962977707D /* JuniorWakeCA.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWakeCA.mlmodel; sourceTree = "<group>"; };
+		D5EA30115EB7F3C4BF59F5BD /* presence.dc.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = presence.dc.html; sourceTree = "<group>"; };
 		E0B2D8BD9EADFC5BF242FD09 /* JuniorWakeV8.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = JuniorWakeV8.mlmodel; sourceTree = "<group>"; };
+		E58CB48F7EBBD73DDA103DC9 /* react.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = react.js; sourceTree = "<group>"; };
+		EC064FB29C84672C4339DE72 /* SheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SheetView.swift; sourceTree = "<group>"; };
+		EC255A3745946FA3108DBFC7 /* JuniorAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JuniorAPI.swift; sourceTree = "<group>"; };
+		EF29FA6EF681ED17A94A9917 /* JuniorOrb.dc.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = JuniorOrb.dc.html; sourceTree = "<group>"; };
+		F5590577DD8CEB77D4831A55 /* Panels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Panels.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -70,6 +120,36 @@
 			);
 			sourceTree = "<group>";
 		};
+		D8B0E8503ABFD0264ABB8187 /* presence */ = {
+			isa = PBXGroup;
+			children = (
+				D19E1DD99407948653EDAFCF /* ambient-field.js */,
+				5DF328A7B2088330492360C1 /* BackdropProbe.swift */,
+				00D01531B9364FA8AE2B5EDF /* bridge.js */,
+				800DA2A3319A4EFD5BD22BC7 /* CapturedSheetView.swift */,
+				034738EA3A75CC90315028A2 /* controls.html */,
+				CEFF3812E81049F3FD374B2C /* image-slot.js */,
+				EC255A3745946FA3108DBFC7 /* JuniorAPI.swift */,
+				C141574601D1F00999FAA367 /* JuniorMark.dc.html */,
+				EF29FA6EF681ED17A94A9917 /* JuniorOrb.dc.html */,
+				A0F0080F3EA5BE26167D9409 /* LayerColumn.swift */,
+				D07D8BC0CDB2EA7108363206 /* OrbRenderer.swift */,
+				3D8FD12849551307A33CB455 /* OrbView.swift */,
+				F5590577DD8CEB77D4831A55 /* Panels.swift */,
+				D5EA30115EB7F3C4BF59F5BD /* presence.dc.html */,
+				A7D17903E6C76029308005F3 /* presence.stale.bak */,
+				55FC1147E4736D52DFBAE05F /* PresenceController.swift */,
+				063F1356DF4D37967EE98B8F /* PresenceSheet.swift */,
+				738235AB76236E5E14E9EBDC /* PresenceState.swift */,
+				18274EED1CD8581EE97C6475 /* react-dom.js */,
+				E58CB48F7EBBD73DDA103DC9 /* react.js */,
+				EC064FB29C84672C4339DE72 /* SheetView.swift */,
+				4E8FFDE402B499D3777DFFE7 /* support.js */,
+				3758CDDF5CAE66CEB9EEF075 /* Surfaces.swift */,
+			);
+			path = presence;
+			sourceTree = "<group>";
+		};
 		F6FE92ADB69662E5852FAA1F /* JuniorEar */ = {
 			isa = PBXGroup;
 			children = (
@@ -87,14 +167,17 @@
 				E0B2D8BD9EADFC5BF242FD09 /* JuniorWakeV8.mlmodel */,
 				2B82D7FD2BD8D266BB19ED55 /* JuniorWakeV9.mlmodel */,
 				66182028572FE200018908D4 /* JuniorWakeV10.mlmodel */,
+				73D4CF282B8E623B3FBEFEA0 /* JuniorWakeV11.mlmodel */,
 				AC525D9031DB3CFAFD902A0F /* MacWakeDetector.swift */,
 				92F4B26269D01AFA1A2F66C4 /* main.swift */,
+				691211C3DF9EDE2790787C81 /* PresenceOverlay.swift */,
 				A1DF724D6918844153F03534 /* PushToTalkHotKey.swift */,
 				6DD2064E99009E653833EDFA /* SpeexAEC.swift */,
 				8228BBDFC9A03F94E6811F7F /* SystemAudioTap.swift */,
 				9F9CCFAA249F264297AD876A /* VoicePrint.swift */,
 				34C21344948264DE66E9C0D1 /* WebRTCAEC.h */,
 				8654FC9B77CDFC31A0AC51BB /* WebRTCAEC.mm */,
+				D8B0E8503ABFD0264ABB8187 /* presence */,
 			);
 			path = JuniorEar;
 			sourceTree = "<group>";
@@ -160,6 +243,17 @@
 			buildActionMask = 2147483647;
 			files = (
 				EA31954ABAA3FB68A906CEEC /* Assets.xcassets in Resources */,
+				83EBA12EF0677FAFDF10E963 /* JuniorMark.dc.html in Resources */,
+				B70CB80CFD5B52D32FD2CF6D /* JuniorOrb.dc.html in Resources */,
+				78D641EF0F24824B475E6EB0 /* ambient-field.js in Resources */,
+				71D908F5B3232CDE72CAD82F /* bridge.js in Resources */,
+				9A9A98E60AAE22BD4798B7D4 /* controls.html in Resources */,
+				7BC74E740BBD56B54875DF45 /* image-slot.js in Resources */,
+				3D5D6470B76E21E53DB3A794 /* presence.dc.html in Resources */,
+				CC5512AD33F92F6B73A57387 /* presence.stale.bak in Resources */,
+				9AEF3F8711C8089CB32A9FDC /* react-dom.js in Resources */,
+				8B16097953ADD126AF165836 /* react.js in Resources */,
+				1D1080CCEDA89F0C996CCA9A /* support.js in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -171,18 +265,32 @@
 			buildActionMask = 2147483647;
 			files = (
 				B5805D4DCDB83C2DAED7EED8 /* AppDelegate.swift in Sources */,
+				8EBC4BA75A3409FDC23FF7B1 /* BackdropProbe.swift in Sources */,
+				1FE7AD92C908D8BBC41A607D /* CapturedSheetView.swift in Sources */,
 				5849CD3F2B739485CD0187EF /* Ear.swift in Sources */,
+				161C771B5327CA9455170E9C /* JuniorAPI.swift in Sources */,
 				71FD063BBB84963D37362387 /* JuniorOverlay.swift in Sources */,
 				76F7E399DA33B2E199FBA118 /* JuniorWake.mlmodel in Sources */,
 				DBD55D4C45A08E2AB5AAF3EE /* JuniorWakeCA.mlmodel in Sources */,
 				94BABB50BC840AD7607705DA /* JuniorWakeCB.mlmodel in Sources */,
 				8E75D32174690100B7E2CACC /* JuniorWakeV10.mlmodel in Sources */,
+				CFE3496AF8B548C9E27C34E4 /* JuniorWakeV11.mlmodel in Sources */,
 				C58261002B7D64ACCDEE9D4F /* JuniorWakeV7.mlmodel in Sources */,
 				81AF88A98F3A3B161AE61984 /* JuniorWakeV8.mlmodel in Sources */,
 				1FF6E1BA3970E9DB08D06D78 /* JuniorWakeV9.mlmodel in Sources */,
+				33CEFC4D67048236F5731F73 /* LayerColumn.swift in Sources */,
 				439E6646E9615480A862C7AD /* MacWakeDetector.swift in Sources */,
+				64BF89ABF48378B3557A3E09 /* OrbRenderer.swift in Sources */,
+				CEB60359C8A217D4B628EADF /* OrbView.swift in Sources */,
+				C028D4AD4B231A0892CE0E8D /* Panels.swift in Sources */,
+				0DD2942E5E0E76DEC46E20BB /* PresenceController.swift in Sources */,
+				7E1A04836B92818C0FEC86F2 /* PresenceOverlay.swift in Sources */,
+				7CEDF705F53E294DB01E51A5 /* PresenceSheet.swift in Sources */,
+				D5B0F6B1829B5277CE365860 /* PresenceState.swift in Sources */,
 				74D4D174BF27972D04503C80 /* PushToTalkHotKey.swift in Sources */,
+				7603D7940C2FED7B777C1006 /* SheetView.swift in Sources */,
 				A097B26AAF5AF442CF9CC1B4 /* SpeexAEC.swift in Sources */,
+				86F9E8B83D2451D3E7F8AC7A /* Surfaces.swift in Sources */,
 				1F9463F598E05E4EB50C73A6 /* SystemAudioTap.swift in Sources */,
 				80F2F71593D23D82239213F3 /* VoicePrint.swift in Sources */,
 				A7E2644653D05416038D5690 /* WebRTCAEC.mm in Sources */,

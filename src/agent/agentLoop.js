@@ -3671,6 +3671,21 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
         } catch (e) { console.warn('[agent] screenshot→chat failed:', e.message) }
       }
 
+      // showMedia → inline card. The tool returned a {__mediaBlock} sentinel; render it as a card block
+      // (the app + presence overlay both understand type:'cards') and swap the model-facing text so the
+      // model narrates instead of echoing JSON.
+      if (rich && /^(showMedia|showImage|playVideo)$/i.test(name)) {
+        try {
+          const mb = JSON.parse(String(toolResult))?.__mediaBlock
+          if (mb?.src) {
+            const card = mb.kind === 'image' ? { title: mb.caption || 'Image', image: mb.src }
+                                             : { title: mb.caption || 'Video', url: mb.src }
+            rich.blocks.push({ type: 'cards', cards: [card] })
+            toolResult = mb.caption ? `Here's ${mb.caption} — on screen.` : `Here it is — on screen.`
+          }
+        } catch {}
+      }
+
       // #4 learning loop: remember that this phrasing led to this tool, so selection ranks it
       // higher next time a similar request comes in. Skip on errors (don't learn from failures).
       if (!lastCallWasError) {

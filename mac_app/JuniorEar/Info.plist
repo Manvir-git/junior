@@ -18,5 +18,11 @@
     <!-- System-audio process tap (macOS 14.4+): the ISOLATION reference — Junior compares the mic against
          what the Mac is playing so it never obeys audio coming from its own speakers (music, calls, TTS). -->
     <key>NSAudioCaptureUsageDescription</key>      <string>Junior senses what the Mac is playing so it only obeys YOU — never music, calls, or its own voice.</string>
+    <!-- The presence overlay (origin junior://) loads media it serves at http://127.0.0.1:4521/media/…;
+         NSAllowsLocalNetworking permits cleartext loopback without weakening ATS globally. -->
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key> <true/>
+    </dict>
 </dict>
 </plist>

@@ -43,6 +43,10 @@ final class Ear {
     enum Activity { case idle, listening, thinking, speaking }
     private(set) var activity: Activity = .idle
     var onActivity: ((Activity) -> Void)?
+    var onMicLevel: ((Float) -> Void)?             // 0..1 while listening → overlay orb breathe
+    var onTranscript: ((String, Bool) -> Void)?    // (text, done) → overlay live caption
+    // Structured result → the presence overlay (reply text, blocks[], per-kind card|nil, category|nil).
+    var onResult: ((String, [[String: Any]], [String: Any]?, String?) -> Void)?
     private func setActivity(_ a: Activity) {
         activity = a
         DispatchQueue.main.async { self.onActivity?(a) }
@@ -338,6 +342,9 @@ final class Ear {
             self.acceptWake(1.0, manual: true)   // explicit user action → skip gates, duck now
         }
     }
+
+    // Programmatic command entry — overlay choice-chip taps POST the chosen command through here.
+    func runText(_ cmd: String) { DispatchQueue.main.async { guard !self.busy else { return }; self.runCommand(cmd) } }
 
     // Hold the hotkey → listen for as long as it's held; release → fire what you said. No wake word,
     // no wondering if it heard the wake — you control the window. Great when a command was missed.
@@ -1088,6 +1095,9 @@ final class Ear {
             defer { self.busy = false }
             var reply = "Sorry, I couldn't reach my brain."
             var ttsPath: String?
+            var blocks: [[String: Any]] = []
+            var card: [String: Any]?
+            var category: String?
             if let d = data, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
                 if let r = j["reply"] as? String {
                     if r.isEmpty {
@@ -1100,8 +1110,12 @@ final class Ear {
                     reply = r
                 }
                 if let p = j["ttsPath"] as? String, FileManager.default.fileExists(atPath: p) { ttsPath = p }
+                blocks   = (j["blocks"] as? [[String: Any]]) ?? []
+                card     = j["card"] as? [String: Any]
+                category = j["category"] as? String
             } else if let e = err { reply = "Error: \(e.localizedDescription)" }
             self.log("👂 ← \(reply)")
+            DispatchQueue.main.async { self.onResult?(reply, blocks, card, category) }   // structured → overlay
             DispatchQueue.main.async {
                 if self.useKokoro, let p = ttsPath { self.playWav(URL(fileURLWithPath: p)) } else { self.speak(reply) }
             }
@@ -1253,6 +1267,7 @@ final class Ear {
                             self.pendingCmd = cmd
                             self.pendingCmdAt = Date()   // grew — restart the "stopped growing" clock
                             self.log("👂 …\"\(cmd)\"")
+                            DispatchQueue.main.async { self.onTranscript?(cmd, false) }   // live caption
                         }
                     }
                 } else {
@@ -1372,9 +1387,14 @@ final class Ear {
     private func startEndpointer() {
         let t = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             guard let self else { return }
+            if self.awaitingCommand {           // live mic level → overlay orb breathe
+                let lvl = max(Float(0), min(Float(1), (self.micDb + 60) / 60))
+                DispatchQueue.main.async { self.onMicLevel?(lvl) }
+            }
             if let cmd = self.pendingCmd, !self.busy, Date().timeIntervalSince(self.pendingCmdAt) > 1.1 {
                 self.pendingCmd = nil
                 self.awaitingCommand = false
+                DispatchQueue.main.async { self.onTranscript?(cmd, true) }   // final caption
                 // FINAL TOLLGATE before the brain: the COMMAND AUDIO must sound like Manvir. Catches
                 // the tap-dead case where the show's dialog transcribes (field specimen: "no i did it"
                 // fired to the brain at sim below his band). His REAL command audio measures 0.86–0.96;

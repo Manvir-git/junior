@@ -57,7 +57,7 @@ final class MacWakeDetector: NSObject, SNResultsObserving {
         // cA/cB retrained 2026-07-26 WITH his mac-channel voice (score his real wakes 9/9 — the old v8/v7
         // scored them ~0 and vetoed every real wake) AND with Junior's own TTS as negatives (reject it
         // 0/18 → no self-interrupt). Falls back to v8/v7 then v9 if the new models aren't bundled.
-        let primaryModel = bundledModel("JuniorWakeV10") ?? bundledModel("JuniorWakeV9")
+        let primaryModel = bundledModel("JuniorWakeV11") ?? bundledModel("JuniorWakeV10") ?? bundledModel("JuniorWakeV9")
         let confA = bundledModel("JuniorWakeCA") ?? bundledModel("JuniorWakeV8")
         let confB = bundledModel("JuniorWakeCB") ?? bundledModel("JuniorWakeV7")
         if let v10 = primaryModel, let v8 = confA, let v7 = confB,

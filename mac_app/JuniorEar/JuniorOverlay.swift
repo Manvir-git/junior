@@ -50,7 +50,7 @@ final class JuniorOverlay {
         p.becomesKeyOnlyIfNeeded = true
         p.ignoresMouseEvents = false
 
-        let root = OrbView(
+        let root = LegacyOrbView(
             model: model,
             onTap: { Ear.shared.tapToTalk() },
             onDragChanged: { [weak self] t in self?.dragChanged(t) },
@@ -102,7 +102,7 @@ final class JuniorOverlay {
 }
 
 // MARK: - The orb view (SwiftUI, TimelineView-driven so animation is smooth and glitch-free)
-struct OrbView: View {
+struct LegacyOrbView: View {
     @ObservedObject var model: OrbModel
     var onTap: () -> Void
     var onDragChanged: (CGSize) -> Void

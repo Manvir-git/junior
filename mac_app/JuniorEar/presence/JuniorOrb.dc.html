@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet><style>
+@keyframes jo-spin{to{transform:rotate(360deg)}}
+@keyframes jo-spinr{to{transform:rotate(-360deg)}}
+@keyframes jo-pulse{0%,100%{opacity:.32}50%{opacity:1}}
+@keyframes jo-shake{0%,100%{transform:translateX(0)}22%{transform:translateX(-2.5px)}45%{transform:translateX(2.5px)}70%{transform:translateX(-1.5px)}}
+@keyframes jo-breath{0%,100%{transform:translate(-50%,-50%) scale(1)}50%{transform:translate(-50%,-50%) scale(1.055)}}
+@keyframes jo-in{from{opacity:0;transform:scale(.78)}to{opacity:1;transform:scale(1)}}
+</style></helmet>
+<div ref="{{ rootRef }}" style="{{ rootStyle }}">
+  <div style="{{ sheetStyle }}"></div>
+  <svg width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden;pointer-events:none" aria-hidden="true">
+    <filter id="jo-points" x="-40%" y="-40%" width="180%" height="180%" color-interpolation-filters="sRGB">
+      <feComponentTransfer><feFuncA type="linear" slope="4.1" intercept="-.92"></feFuncA></feComponentTransfer>
+    </filter>
+  </svg>
+  <sc-if value="{{ hasHalo }}" hint-placeholder-val="{{ true }}">
+    <div style="{{ haloStyle }}"></div>
+  </sc-if>
+  <div style="{{ groundStyle }}"></div>
+  <sc-if value="{{ hasHalo }}" hint-placeholder-val="{{ true }}">
+    <div style="{{ specStyle }}"></div>
+  </sc-if>
+  <div style="{{ clipStyle }}">
+    <div style="{{ fieldStyle }}">
+      <x-import component-from-global-scope="AmbientField" w="{{ cpx }}" h="{{ cpx }}" gr="{{ gr }}" state="{{ orbState }}" mode="orb" dark="{{ isDark }}" a="{{ ca }}" b="{{ cb }}" c="{{ cc }}" hint-size="56px,56px"></x-import>
+    </div>
+  </div>
+  <sc-if value="{{ hasRing }}" hint-placeholder-val="{{ false }}">
+    <svg viewBox="0 0 100 100" style="position:absolute;inset:0;width:100%;height:100%;overflow:visible;display:block;pointer-events:none;filter:{{ ringRim }}">
+      <sc-if value="{{ hasTrack }}" hint-placeholder-val="{{ false }}">
+        <circle cx="50" cy="50" r="45" fill="none" stroke="{{ trackCol }}" strokeWidth="1"></circle>
+      </sc-if>
+      <g style="{{ ringSpin }}">
+        <circle cx="50" cy="50" r="45" fill="none" stroke="{{ ringColor }}" strokeWidth="{{ ringW }}" strokeDasharray="{{ ringDash }}" strokeLinecap="round" style="{{ ringExtra }}"></circle>
+      </g>
+    </svg>
+  </sc-if>
+  <sc-if value="{{ isMuted }}" hint-placeholder-val="{{ false }}">
+    <div style="{{ badgeStyle }}">
+      <svg viewBox="0 0 24 24" style="width:60%;height:60%;display:block" fill="none" stroke="{{ badgeInk }}" stroke-width="2.4" stroke-linecap="round"><path d="M5 12h14"></path></svg>
+    </div>
+  </sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props="{&quot;$preview&quot;:{&quot;width&quot;:200,&quot;height&quot;:200},&quot;state&quot;:{&quot;editor&quot;:&quot;enum&quot;,&quot;options&quot;:[&quot;idle&quot;,&quot;wake&quot;,&quot;listening&quot;,&quot;thinking&quot;,&quot;speaking&quot;,&quot;working&quot;,&quot;result&quot;,&quot;asking&quot;,&quot;error&quot;,&quot;muted&quot;,&quot;offline&quot;],&quot;default&quot;:&quot;idle&quot;,&quot;tsType&quot;:&quot;string&quot;},&quot;size&quot;:{&quot;editor&quot;:&quot;int&quot;,&quot;default&quot;:68,&quot;min&quot;:24,&quot;max&quot;:220,&quot;unit&quot;:&quot;px&quot;,&quot;tsType&quot;:&quot;number&quot;},&quot;rings&quot;:{&quot;editor&quot;:&quot;boolean&quot;,&quot;default&quot;:true,&quot;tsType&quot;:&quot;boolean&quot;},&quot;boxed&quot;:{&quot;editor&quot;:&quot;boolean&quot;,&quot;default&quot;:true,&quot;tsType&quot;:&quot;boolean&quot;,&quot;section&quot;:&quot;Surface&quot;},&quot;onLight&quot;:{&quot;editor&quot;:&quot;boolean&quot;,&quot;default&quot;:false,&quot;tsType&quot;:&quot;boolean&quot;,&quot;section&quot;:&quot;Surface&quot;},&quot;progress&quot;:{&quot;editor&quot;:&quot;float&quot;,&quot;default&quot;:0,&quot;min&quot;:0,&quot;max&quot;:1,&quot;step&quot;:0.05,&quot;tsType&quot;:&quot;number&quot;},&quot;motion&quot;:{&quot;editor&quot;:&quot;range&quot;,&quot;default&quot;:40,&quot;min&quot;:0,&quot;max&quot;:100,&quot;step&quot;:5,&quot;tsType&quot;:&quot;number&quot;},&quot;live&quot;:{&quot;editor&quot;:null,&quot;default&quot;:false,&quot;tsType&quot;:&quot;boolean&quot;},&quot;lens&quot;:{&quot;editor&quot;:&quot;boolean&quot;,&quot;default&quot;:true,&quot;tsType&quot;:&quot;boolean&quot;,&quot;section&quot;:&quot;Surface&quot;}}">
+// Solar — Manvir's locked 5a scheme. Gold particle star (orbDarkA → orbDarkB), ivory chrome.
+// C_LIGHTGOLD was #fffbe2 (near-white ivory) — it made the shining particles read white on a bright
+// page. The palette now runs brass → gold → light gold: the range is in shade, never toward white.
+const C_GOLD = '#ffd75e', C_IVORY = '#ffdf90', C_BRASS = '#f6c95f';
+const ACCENT = { idle:C_BRASS, wake:C_GOLD, listening:C_GOLD, thinking:C_BRASS, speaking:C_GOLD,
+  working:'#6bd6f2', result:'#66de8f', asking:'#efe7d6', error:'#f7554e', muted:'#878794', offline:'#878794' };
+const RGB = { '#e4b45a':'228,180,90', '#ffc94d':'255,201,77', '#6bd6f2':'107,214,242',
+  '#66de8f':'102,222,143', '#efe7d6':'239,231,214', '#f7554e':'247,85,78', '#878794':'135,135,148' };
+// The canvas field only implements idle / listening / thinking / error — the rest map onto those moods.
+const FIELD = { idle:'idle', wake:'listening', listening:'listening', thinking:'thinking',
+  speaking:'thinking', working:'thinking', result:'idle', asking:'idle', error:'error', muted:'idle', offline:'idle' };
+const ACCENT_L = { idle:'#8a5a12', wake:'#7d4d06', listening:'#7d4d06', thinking:'#8a5a12', speaking:'#7d4d06',
+  working:'#0e6f8c', result:'#1c7f45', asking:'#6b5a3c', error:'#b3241d', muted:'#6f6f7b', offline:'#6f6f7b' };
+const C = 282.74;
+
+class Component extends DCLogic {
+  state = { gen: 0 };
+  rootRef = (el) => { this.rootEl = el; };
+  componentDidMount(){ if (this.props.live) this.loop(); this.wd = setInterval(this.checkField, 1500); }
+  componentWillUnmount(){
+    cancelAnimationFrame(this.raf); clearTimeout(this.idleTimer); clearInterval(this.wd);
+    if (this.props.live) { try { window.__orbUseLevel = false; window.__orbLevel = 0; } catch(e) {} }
+  }
+  // Self-healing: host reloads/streaming races can leave the field's render loop unbound from the DOM
+  // canvas (it stays transparent). If the canvas is on screen and blank on two consecutive checks, bump
+  // `gen` — it feeds the field's `gr` prop (an effect dependency), forcing the loop to rebind. Root
+  // cause lives in the host runtime; this makes the mark immune to it.
+  checkField = () => {
+    const cv = (this.rootEl && this.rootEl.querySelector('canvas')) || (this.props.live ? document.querySelector('[data-jhud] canvas') : null);
+    if (!cv || !cv.isConnected || !cv.width || document.hidden) return;
+    try {
+      const x = cv.getContext('2d');
+      let on = false;
+      for (const fy of [.5, .42, .58]) {
+        const d = x.getImageData(0, (cv.height * fy) | 0, cv.width, 1).data;
+        for (let i = 3; i < d.length; i += 4) if (d[i] > 0) { on = true; break; }
+        if (on) break;
+      }
+      if (!on) { this.blankN = (this.blankN || 0) + 1; if (this.blankN >= 2) { this.blankN = 0; this.setState(s => ({gen: (s.gen || 0) + 1})); } }
+      else this.blankN = 0;
+    } catch(e) {}
+  };
+  // Only the live mark runs a loop, and only while it is actually being spoken to — the mic envelope
+  // is the one thing CSS cannot express. Everything else is transform-only keyframes.
+  loop = () => {
+    const st = this.props.state;
+    const talking = st === 'listening' || st === 'wake' || st === 'speaking';
+    if (talking) {
+      const m = (this.props.motion ?? 40) / 100;
+      this.t = (this.t || 0) + 0.05 + m * 0.05;
+      const a = Math.sin(this.t) * .5 + Math.sin(this.t * 2.31) * .3 + Math.sin(this.t * 4.7) * .2;
+      window.__orbUseLevel = true;
+      window.__orbLevel = Math.max(0, Math.min(1, (0.5 + a * 0.5) * (0.5 + m * 0.7)));
+      clearTimeout(this.idleTimer);
+      this.raf = requestAnimationFrame(this.loop);
+    } else {
+      if (window.__orbUseLevel) { window.__orbUseLevel = false; window.__orbLevel = 0; }
+      cancelAnimationFrame(this.raf);
+      this.idleTimer = setTimeout(this.loop, 260);   // cheap idle poll instead of a 60fps spin
+    }
+  };
+  renderVals(){
+    const st = FIELD[this.props.state] ? this.props.state : 'idle';
+    const px = Number(this.props.size) || 56;
+    const cpx = Math.round(px * 1.55);
+    const rings = this.props.rings !== false;
+    const prog = Math.max(0, Math.min(1, Number(this.props.progress) || 0));
+    const dim = st === 'muted' ? .44 : st === 'offline' ? .38 : 1;
+    const hot = !(st === 'idle' || st === 'muted' || st === 'offline');
+    const OL = !!this.props.onLight;
+    const ac = ACCENT[st] || C_BRASS;
+
+    const GA = (() => {
+      const st = [];
+      for (let i = 0; i <= 22; i++) {
+        const t = i / 22;
+        const u = Math.max(0, Math.min(1, (t - .17) / .83));
+        const a = (1 - u * u * (3 - 2 * u)) * (hot ? .99 : .96);
+        st.push(`rgba(3,3,8,${a.toFixed(3)}) ${(t * 100).toFixed(1)}%`);
+      }
+      return st.join(',');
+    })();
+    const lens = this.props.lens !== false;
+    const boxed = this.props.boxed !== false;   // unboxed = plateless emissive orb, no dark tile
+    const RW = 1;
+    const R = {
+      idle:      { dash:'58 224.74', w:1, col:ac, a:.34, spin: 26 },
+      wake:      { dash:'120 162.74', w:1.4, col:ac, a:.78, spin: 10 },
+      listening: { dash:'150 132.74', w:1.5, col:ac, a:.72, spin: 9 },
+      working:   { dash:`${(C*prog).toFixed(1)} ${C}`, w:1.8, col:ac, a:.92, spin:0, track:true, rot:true },
+      result:    { dash:'281 1.74',   w:1.4, col:ac, a:.82, spin: 90 },
+      asking:    { dash:'58 224.74',  w:1.4, col:ac, a:.75, spin: 18, pulse:true },
+      offline:   { dash:'3 9',        w:1,   col:ac, a:.4,  spin: 120 }
+    }[st];
+
+    return {
+      // Per-state motion is back (listening rush-in, thinking waves, error embers) — safe now that the
+      // renderer no longer paints the golden halo wash; the moods move particles, not the background.
+      // Same star, same palette, same motion — only the PAINT changes. Plated, the tile is dark so the
+      // field burns additively. Plateless on a bright page, additive light can only tint white, so the
+      // particles switch to pigment (source-over) and hold their gold.
+      px, cpx, isDark: boxed ? true : !OL, orbState: FIELD[st], gr: (this.state.gen || 0) * 0.0001,
+      ca: C_GOLD, cb: C_IVORY, cc: C_BRASS,
+      rootStyle: `position:relative;isolation:isolate;flex:none;width:${px}px;height:${px}px;animation:${st === 'error' ? 'jo-shake .4s cubic-bezier(.36,.07,.19,.97) 1' : 'none'}`,
+      // Unboxed: an un-edged see-through blur sheet behind the star for contrast (orbSheetStyle).
+      // Transparent — blurs the bg a little; the radial mask feathers it to nothing so it has no edge.
+      sheetStyle: boxed ? 'display:none' : `position:absolute;left:50%;top:50%;width:${Math.round(px*1.06)}px;height:${Math.round(px*1.06)}px;margin:${Math.round(-px*.53)}px 0 0 ${Math.round(-px*.53)}px;border-radius:50%;z-index:-1;pointer-events:none;background:transparent;backdrop-filter:blur(10px) saturate(.9);-webkit-backdrop-filter:blur(10px) saturate(.9);-webkit-mask-image:radial-gradient(circle closest-side,#000 38%,rgba(0,0,0,.62) 64%,rgba(0,0,0,.18) 84%,transparent 100%);mask-image:radial-gradient(circle closest-side,#000 38%,rgba(0,0,0,.62) 64%,rgba(0,0,0,.18) 84%,transparent 100%)`,
+      // The mark carries its own smoked-glass lens so one identical orb reads over a bright doc, a dark
+      // editor or fullscreen film. Gradient stack: aurora conic → orbiting specular → glass top-light.
+      // The lens is a body, not fog: one blurred solid disc + hairline + specular. Deep graphite on
+      // dark surfaces (where deep = invisible), warm smoked quartz on bright ones (where near-black
+      // would be an ink blot). The star burns additively inside either way — one render path.
+      // The star is CLIPPED to the tile: on a dark editor the additive haze used to spill past the edge
+      // (invisible on white, a gold bloom on black). Clipping at the tile radius makes the two identical.
+      clipStyle: boxed
+        ? `position:absolute;inset:${(-px*.015).toFixed(1)}px;border-radius:${(px*.34).toFixed(1)}px;overflow:hidden;pointer-events:none`
+        : `position:absolute;inset:0;overflow:visible;pointer-events:none`,   // unboxed: let the star bloom past its bounds
+      // Sized to the canvas EXACTLY and centred on the orb. Percentage insets made the box a different
+      // size from the cpx canvas, so the star sat top-left of its own halo — the asymmetry.
+      fieldStyle: `position:absolute;left:50%;top:50%;width:${cpx}px;height:${cpx}px;transform:translate(-50%,-50%);opacity:${dim};filter:${boxed ? 'none' : 'saturate(1.16) brightness(1.14)'};transition:opacity .5s ease`,
+
+      // ONE orb, every surface. The tile used to be .93-alpha graphite over a live blur, so on paper it
+      // read as a crisp object and on a dark editor it dissolved into the wall. It is now the flat colour
+      // that stack resolved to on white (#1B1A22) with no backdrop-filter at all — identical silhouette,
+      // identical value, on paper, code or film. The rim carries the edge on dark; the drop shadow on light.
+      // Dead flat, per Manvir: no dome, no bevel ramp — one solid colour and a single hairline rim.
+      // Boxed: the flat graphite tile (identical silhouette on any surface). Unboxed: no plate at all.
+      groundStyle: boxed
+        ? `position:absolute;inset:${(-px*.015).toFixed(1)}px;border-radius:${(px*.34).toFixed(1)}px;pointer-events:none;background:#0B0A10;box-shadow:inset 0 0 0 1px rgba(255,255,255,.07),0 6px 20px rgba(4,3,10,.34)`
+        : 'display:none',
+
+      // Unboxed: no plate, no gold. Just a soft neutral scrim that fades to nothing well before its
+      // own edge — enough to seat an additive star against a bright wall, with no perceivable boundary.
+      haloStyle: !boxed
+        ? `position:absolute;left:50%;top:50%;width:${Math.round(px*1.18)}px;height:${Math.round(px*1.18)}px;margin:${Math.round(-px*.59)}px 0 0 ${Math.round(-px*.59)}px;border-radius:50%;pointer-events:none;background:radial-gradient(circle closest-side,rgba(3,2,6,${OL?.86:.90}) 0%,rgba(3,2,6,${OL?.74:.79}) 32%,rgba(3,2,6,${OL?.44:.48}) 56%,rgba(3,2,6,.16) 76%,rgba(3,2,6,.03) 90%,rgba(3,2,6,0) 100%);filter:blur(${(px*.07).toFixed(2)}px);opacity:${dim};transition:opacity .5s ease`
+        : (lens ? `position:absolute;left:50%;top:50%;width:${Math.round(px*1.2)}px;height:${Math.round(px*1.2)}px;margin:${Math.round(-px*.6)}px 0 0 ${Math.round(-px*.6)}px;border-radius:50%;pointer-events:none;background:radial-gradient(circle closest-side,rgba(6,5,12,${OL?.06:.2}) 52%,rgba(6,5,12,${OL?.03:.1}) 72%,rgba(6,5,12,.01) 87%,rgba(6,5,12,0) 100%);filter:blur(${(px*.05).toFixed(2)}px);opacity:${dim}` : 'display:none'),
+      hasHalo: !boxed ? false : lens,
+      specStyle: 'display:none',   // no glass sheen — it read as a light patch on the tile
+
+
+      ringRim: 'drop-shadow(0 0 .7px rgba(6,5,12,.92)) drop-shadow(0 0 2px rgba(6,5,12,.7)) drop-shadow(0 0 4px rgba(6,5,12,.42))',
+      trackCol: 'rgba(255,255,255,.1)',
+      hasRing: rings && !!R,
+      hasTrack: !!(R && R.track),
+      ringColor: R ? R.col : 'transparent',
+      ringW: R ? +(R.w * RW).toFixed(2) : 1,
+      ringDash: R ? R.dash : '0 999',
+      ringExtra: R ? `opacity:${(R.a * dim).toFixed(2)};transition:stroke-dasharray .45s linear,opacity .4s,stroke .4s;${R.rot ? 'transform:rotate(-90deg);transform-origin:50% 50%;' : ''}${R.pulse ? 'animation:jo-pulse 1.7s ease-in-out infinite;' : ''}` : '',
+      ringSpin: `transform-origin:50% 50%;animation:${!R || !R.spin ? 'none' : `${R.spin < 0 ? 'jo-spinr' : 'jo-spin'} ${Math.abs(R.spin)}s linear infinite`}`,
+      badgeInk: '#0c0b12',
+      isMuted: st === 'muted',
+      badgeStyle: `position:absolute;right:${(px*0.14).toFixed(0)}px;bottom:${(px*0.14).toFixed(0)}px;width:${(px*0.25).toFixed(0)}px;height:${(px*0.25).toFixed(0)}px;border-radius:50%;background:#cfcbc0;display:flex;align-items:center;justify-content:center;box-shadow:0 0 0 2px #0a0810,0 2px 6px rgba(0,0,0,.5)`
+    };
+  }
+}
+</script>
+</body>
+</html>

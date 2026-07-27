@@ -1195,6 +1195,22 @@ export const tools = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'showMedia',
+      description: 'Show an image/photo/screenshot, or play a video, on screen (the presence overlay). Use when the user asks to see a picture or play a local media file — "show me…", "put X on screen", "play that clip". src = an absolute local file path (~ allowed) OR a full http(s) URL. Aliases: showImage, playVideo.',
+      parameters: {
+        type: 'object',
+        properties: {
+          src:     { type: 'string', description: 'Absolute local path (e.g. /Users/you/pic.png, ~ allowed) or full http(s) URL' },
+          kind:    { type: 'string', enum: ['image', 'video'], description: 'Inferred from extension if omitted' },
+          caption: { type: 'string', description: 'Optional caption/title shown under the media' },
+        },
+        required: ['src'],
+      },
+    },
+  },
 ]
 
 // Tool relevance is now decided PER-QUERY by embedding selection (src/agent/toolSelector.js)

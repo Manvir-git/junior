@@ -650,6 +650,26 @@ async function dispatchTool(name, args, userId) {
       return `Screenshot saved: ${filePath}`
     }
 
+    case 'showMedia': case 'showImage': case 'playVideo': {
+      const { registerMedia } = await import('./mediaRegistry.js')
+      const fsx = await import('fs'); const os = await import('os')
+      const raw = String(args.src || '').trim()
+      const isUrl = /^https?:\/\//i.test(raw)
+      let src = raw
+      if (!isUrl) {
+        const p = raw.replace(/^~(?=\/|$)/, os.homedir())
+        if (!p.startsWith(os.homedir())) return `I can only show files inside your home folder.`
+        if (!fsx.existsSync(p)) return `That file doesn't exist: ${p}`
+        const token = registerMedia(p)                 // copies into ~/.junior media store, returns token|null
+        if (!token) return `Couldn't package that media for the screen.`
+        src = `/media/${token}`                         // relative — the Mac rewrites to absolute loopback
+      }
+      const ext = (raw.split('.').pop() || '').toLowerCase()
+      const kind = args.kind || (/mp4|mov|m4v|webm/.test(ext) ? 'video' : 'image')
+      const caption = args.caption || (isUrl ? '' : raw.split('/').pop())
+      return JSON.stringify({ __mediaBlock: { kind, src, caption } })
+    }
+
     case 'getProcessInfo':
       return await getProcessInfo(args)
 

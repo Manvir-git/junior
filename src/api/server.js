@@ -2060,7 +2060,16 @@ app.post('/internal/command', async (req, res) => {
         ttsPath = p
       }
     } catch (e) { console.warn('[internal/command] kokoro synth:', e.message) }
-    res.json({ reply: replyText, ttsPath })
+    // STRUCTURED PAYLOAD for the presence overlay (+ app): kind tag + per-kind card. rich.blocks is
+    // already populated by the agent (e.g. showMedia pushes a media card). Purely additive — existing
+    // callers read only reply/ttsPath.
+    let category = null, card = null
+    try {
+      category = classifyMsgKind(message, replyText)
+      const { buildCard } = await import('./cards.js')
+      card = await buildCard(category, message, replyText, rich.blocks)
+    } catch (e) { console.warn('[internal/command] card:', e.message) }
+    res.json({ reply: replyText, ttsPath, blocks: rich.blocks, category, card })
   } catch (e) {
     console.warn('[internal/command]', e.message)
     res.status(500).json({ reply: `Error: ${e.message}` })

@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var itemDock:   NSMenuItem?
     private var itemPTT:    NSMenuItem?
     private var itemWakeWord: NSMenuItem?
+    private var presence: PresenceController?   // native presence layer (Manvir's Swift port) — the real orb
 
     // Show a real Dock icon with the Junior app icon (Manvir: "dock icon — junior app should be there").
     // Default ON now. Toggle off from the menu if the Dock slot isn't wanted. Persisted.
@@ -81,9 +82,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Siri-like floating orb — the always-visible access point AND the "did Junior hear me?"
         // feedback (it lights up on wake, spins while thinking, pulses while speaking). Hovers over any
         // app, drag to move, tap to talk, hide from the menu.
-        JuniorOverlay.shared.install()
-        JuniorOverlay.shared.setEarOn(earOn)
-        Ear.shared.onActivity = { a in JuniorOverlay.shared.setActivity(a) }
+        // Native presence layer (Manvir's Swift port) is the orb + surfaces now — the ear drives junior.*.
+        let presence = PresenceController()
+        self.presence = presence
+        presence.log = { [weak self] s in self?.log("🔵presence " + s) }
+        presence.install()
+        let junior = presence.junior
+        junior.on("choice")  { d in if let c = d["choice"] as? String { Ear.shared.runText(c) } }
+        junior.on("compose") { d in if let t = d["text"]   as? String { Ear.shared.runText(t) } }
+        junior.on("tap")     { _ in Ear.shared.tapToTalk() }          // tap the orb → push-to-talk
+        Ear.shared.onActivity = { [weak self] a in MainActor.assumeIsolated {
+            self?.log("🔵ear activity=\(a)")
+            switch a {
+            case .idle:      junior.idle()
+            case .listening: junior.listen()
+            case .thinking:  junior.think()
+            case .speaking:  junior.state(.speaking)
+            }
+        } }
+        Ear.shared.onMicLevel   = { lvl in MainActor.assumeIsolated { junior.level(Double(lvl)) } }
+        Ear.shared.onTranscript = { text, done in MainActor.assumeIsolated { junior.hear(text, final: done) } }
+        Ear.shared.onResult     = { [weak self] reply, blocks, card, category in
+            MainActor.assumeIsolated { self?.renderPresence(junior, reply: reply, blocks: blocks, card: card, category: category) }
+        }
 
         // Hold-to-talk (Right ⌥) via CGEventTap — tapCreate is the real permission test (macOS 26 needs
         // INPUT MONITORING for keyboard events; Accessibility alone leaves NSEvent monitors silently
@@ -271,6 +292,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Siri-like orb + access points.
         let orb = NSMenuItem(title: "Show Junior orb", action: #selector(toggleOrb), keyEquivalent: "")
         orb.target = self; itemOrb = orb; menu.addItem(orb)
+        let presence = NSMenuItem(title: "Presence overlay (beta)", action: #selector(togglePresence), keyEquivalent: "")
+        presence.target = self; menu.addItem(presence)
+        let presenceCtl = NSMenuItem(title: "Presence settings (UI)", action: #selector(togglePresenceControls), keyEquivalent: "")
+        presenceCtl.target = self; menu.addItem(presenceCtl)
         let ptt = NSMenuItem(title: "Hold-to-talk: Right ⌥", action: #selector(enablePTT), keyEquivalent: "")
         ptt.target = self; itemPTT = ptt; menu.addItem(ptt)
         let dock = NSMenuItem(title: "Show icon in Dock", action: #selector(toggleDock), keyEquivalent: "")
@@ -282,6 +307,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshExtras()
     }
 
+    @objc private func togglePresence() {
+        PresenceOverlay.shared.setLogger { [weak self] s in self?.log(s) }
+        PresenceOverlay.shared.toggle()
+    }
+    @objc private func togglePresenceControls() {
+        PresenceOverlay.shared.setLogger { [weak self] s in self?.log(s) }
+        PresenceOverlay.shared.toggleControls()
+    }
+
+    // Route a structured command result to ONE native surface: question/confirm → ask, else a text card.
+    // (Media + per-kind answer projection come next.)
+    @MainActor
+    private func renderPresence(_ junior: Junior, reply: String, blocks: [[String: Any]], card: [String: Any]?, category: String?) {
+        for b in blocks {
+            switch b["type"] as? String {
+            case "question":
+                var q = Card(); q.eyebrow = "Junior"; q.title = (b["question"] as? String) ?? reply
+                q.sub = (b["summary"] as? String) ?? ""
+                q.choices = ((b["options"] as? [[String: Any]]) ?? []).compactMap { ($0["label"] as? String) ?? ($0["command"] as? String) }
+                if !q.choices.isEmpty { junior.ask(q); return }
+            case "confirm":
+                var q = Card(); q.eyebrow = "Confirm"; q.title = (b["summary"] as? String) ?? reply
+                q.choices = ((b["actions"] as? [[String: Any]]) ?? []).compactMap { ($0["label"] as? String) ?? ($0["command"] as? String) }
+                if !q.choices.isEmpty { junior.ask(q); return }
+            default: break
+            }
+        }
+        var c = Card(); c.eyebrow = "Junior"; c.title = reply; c.life = 6
+        junior.card(c)
+    }
     @objc private func setACAlways() { acMode = "always"; applyPolicy() }
     @objc private func setACWake()   { acMode = "wake";   applyPolicy() }
     @objc private func toggleEar() {
