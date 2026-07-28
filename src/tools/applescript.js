@@ -51,6 +51,16 @@ async function getCalendarEvents({ date, days = 1 }) {
   const year = d.getFullYear()
   const span = Math.min(Math.max(parseInt(days, 10) || 1, 1), 14)
 
+  // Calendar must be RUNNING for any AppleScript query (error -600 red-gated the nightly harness).
+  // In-script `launch` proved flaky from a cold quit; `open -gja` starts it hidden reliably.
+  try {
+    const { execSync } = await import('child_process')
+    if (!String(execSync('pgrep -x Calendar || true').toString()).trim()) {
+      execSync('open -gja Calendar')
+      await new Promise(r => setTimeout(r, 2500))   // let it load its database
+    }
+  } catch {}
+
   const script = `
     set targetDate to date "${month}/${day}/${year}"
     set endWindow to targetDate + (${span} * 60 * 60 * 24)

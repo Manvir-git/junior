@@ -14,6 +14,9 @@ import { homedir } from 'os'
 
 const PORT = process.env.JUNIOR_PORT || 4521
 let TOKEN = process.env.JUNIOR_API_TOKEN
+// secrets moved to ~/.junior/secrets.json (per-machine, 0600) — the old ecosystem-literal regex went
+// stale and the nightly harness silently failed auth for days (found 2026-07-28).
+if (!TOKEN) { try { TOKEN = JSON.parse(readFileSync(join(homedir(), '.junior', 'secrets.json'), 'utf8')).JUNIOR_API_TOKEN } catch {} }
 if (!TOKEN) { try { TOKEN = readFileSync(join(homedir(), 'Documents/junior/.env'), 'utf8').match(/JUNIOR_API_TOKEN=(.+)/)?.[1]?.trim() } catch {} }
 if (!TOKEN) { try { TOKEN = readFileSync(join(homedir(), 'Documents/junior/ecosystem.config.cjs'), 'utf8').match(/JUNIOR_API_TOKEN:\s*'([^']+)'/)?.[1] } catch {} }
 
