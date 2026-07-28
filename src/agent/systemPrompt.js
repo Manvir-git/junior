@@ -1,4 +1,5 @@
 import dotenv from 'dotenv'
+import { recentUiEvents } from './uiEvents.js'
 import { readFileSync, writeFileSync, existsSync } from 'fs'
 import { fileURLToPath } from 'url'
 import path from 'path'
@@ -809,6 +810,13 @@ ${_greetExamples}
     const { world, activity: fallbackActivity } = _liveCtx
     const prefs = loadPrefs()
     const parts = []
+
+    // PRESENCE UI — what he just did on Junior's own surfaces (closed the video, paused it by
+    // hand, dismissed a card). Junior must never talk about a surface the user already closed.
+    try {
+      const ui = recentUiEvents()
+      if (ui) parts.push(`His recent actions on your on-screen UI: ${ui}`)
+    } catch {}
 
     // WEATHER — always in the live section when fresh (<2h). It previously lived only inside
     // one Today-So-Far branch; when that branch didn't fire, Junior claimed "no weather info"

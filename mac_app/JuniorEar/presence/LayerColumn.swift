@@ -151,11 +151,15 @@ struct LayerColumn: View {
             }
         case .card:
             if let c = model.card {
-                CardView(card: c, palette: palette) { choice in
+                CardView(card: c, palette: palette, onChoice: { choice in
                     junior.emit("choice", ["choice": choice])
                     model.card = nil
                     model.settle()
-                }
+                }, onDismiss: {
+                    junior.emit("dismissed")
+                    model.card = nil
+                    model.settle()
+                })
             }
         case .answer:
             if let a = model.answer {

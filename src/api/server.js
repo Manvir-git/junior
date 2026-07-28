@@ -2044,11 +2044,8 @@ app.post('/internal/command', async (req, res) => {
     // Log EVERY voice turn into the app conversation (Manvir: "every voice command should be registered
     // in convo so I know what Junior did + why — easy to debug"). Tagged source:'voice' so mic turns are
     // identifiable — and if a false wake ever slips through, the bogus command shows up here as evidence.
-    try {
-      const { appendMessage } = await import('../dashboard/chatStore.js')
-      appendMessage('user', message, { source: 'voice', device: 'mac_ear' })
-      if (replyText && replyText !== '✓') appendMessage('assistant', replyText, { source: 'voice', device: 'mac_ear' })
-    } catch (e) { console.warn('[internal/command] chat log:', e.message) }
+    // (chat log moved BELOW the card build so the assistant line can carry blocks + card — without
+    // them, "show me a picture of X" reached the presence layer as text-only and no carousel showed.)
     // Synthesize the reply in JUNIOR'S OWN voice (Kokoro) → a WAV the ear plays through its echo-cancelling
     // engine. Far better than the ear's fallback `say`. Best-effort; ear falls back to `say` if no path.
     let ttsPath = null
@@ -2069,6 +2066,20 @@ app.post('/internal/command', async (req, res) => {
       const { buildCard } = await import('./cards.js')
       card = await buildCard(category, message, replyText, rich.blocks)
     } catch (e) { console.warn('[internal/command] card:', e.message) }
+    // Chat log — the assistant line CARRIES the riches (blocks/category/card), because chat is how
+    // the presence layer and the apps consume turns: without them a voice "show me a picture of X"
+    // arrived text-only and the carousel never showed.
+    try {
+      const { appendMessage } = await import('../dashboard/chatStore.js')
+      appendMessage('user', message, { source: 'voice', device: 'mac_ear' })
+      if (replyText && replyText !== '✓') {
+        const extras = {}
+        if (rich.blocks.length) extras.blocks = rich.blocks
+        if (category) extras.category = category
+        if (card) extras.card = card
+        appendMessage('assistant', replyText, { source: 'voice', device: 'mac_ear', ...extras })
+      }
+    } catch (e) { console.warn('[internal/command] chat log:', e.message) }
     res.json({ reply: replyText, ttsPath, blocks: rich.blocks, category, card })
   } catch (e) {
     console.warn('[internal/command]', e.message)
@@ -2644,6 +2655,113 @@ app.get('/butler', auth, async (req, res) => {
     const { buildButlerCards } = await import('./butlerCards.js')
     res.json({ cards: await buildButlerCards(), at: new Date().toISOString() })
   } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
+// Tokenless twin of /feed for the Mac ear/presence layer (127.0.0.1 only, same trust as /internal/command).
+// Returns the recent PROACTIVE notices in Notice shape so the native overlay can surface everything Junior
+// says on its own — morning brief, proactive voice, alerts — as a UI notice, not just spoken.
+app.get('/internal/feed', async (req, res) => {
+  if (!isTrulyLocal(req)) return res.status(403).json({ error: 'local only' })
+  try {
+    const raw = await fs.readFile(FILES.MOBILE_CHAT, 'utf-8').catch(() => '')
+    const items = raw.trim().split('\n').filter(Boolean)
+      .map(l => { try { return JSON.parse(l) } catch { return null } })
+      .filter(m => m?.role === 'proactive')
+      .slice(-12)
+      .map(m => {
+        const c = String(m.content || '')
+        const dot = c.indexOf('. ')
+        const title = (m.title || (dot > 4 && dot < 66 ? c.slice(0, dot) : c.slice(0, 66))).trim()
+        const body = (m.title ? c : (dot > 0 ? c.slice(dot + 2) : '')).trim()
+        return { id: String(m.id || m.ts || c.slice(0, 48)), app: String(m.topic || m.category || 'Junior'), title, body }
+      })
+    res.json({ items })
+  } catch (e) { res.json({ items: [] }) }
+})
+
+// What the user just did on the presence UI (Mac posts each action). Recorded for the brain's
+// live context, and deterministic sessions sync off it — closing the video by hand must free the
+// bare "pause"/"play" verbs back to music immediately, not 30 minutes later.
+app.post('/internal/ui-event', async (req, res) => {
+  if (!isTrulyLocal(req)) return res.status(403).json({ error: 'local only' })
+  try {
+    const { pushUiEvent } = await import('../agent/uiEvents.js')
+    const event = String(req.body?.event || '').trim()
+    if (event) {
+      pushUiEvent(event, String(req.body?.detail || ''))
+      if (event === 'video_closed' || event === 'video_ended') globalThis.__videoSessionAt = 0
+      if (event === 'video_play_manual') globalThis.__videoSessionAt = Date.now()
+    }
+    res.json({ ok: true })
+  } catch (e) { res.json({ ok: false }) }
+})
+
+// Local HD video cache — sendFile handles Range requests natively, AVPlayer seeks freely.
+app.get('/videofile/:name', (req, res) => {
+  if (!isTrulyLocal(req)) return res.status(403).json({ error: 'local only' })
+  const name = String(req.params.name || '')
+  if (!/^[a-f0-9]{12}\.mp4$/.test(name)) return res.status(400).end()
+  const fp = path.join(os.homedir(), '.junior', 'video_cache', name)
+  if (!fss.existsSync(fp)) return res.status(404).end()
+  res.sendFile(fp)
+})
+
+// HD video streaming proxy: AVFoundation cannot negotiate with googlevideo directly (its probe
+// pattern stalls), but plain ranged GETs work — so the player talks to localhost and we forward
+// the ranges. Local-only + host-allowlisted (googlevideo/ytimg), no open proxy.
+app.get('/videoproxy', async (req, res) => {
+  if (!isTrulyLocal(req)) return res.status(403).json({ error: 'local only' })
+  try {
+    const url = Buffer.from(String(req.query.u || ''), 'base64url').toString()
+    const host = new URL(url).hostname
+    if (!/(\.googlevideo\.com|\.ytimg\.com)$/.test(host)) return res.status(400).json({ error: 'host not allowed' })
+    const headers = {}
+    if (req.headers.range) headers.Range = req.headers.range
+    const upstream = await fetch(url, { headers })
+    res.status(upstream.status)
+    for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+      const v = upstream.headers.get(h)
+      if (v) res.setHeader(h, v)
+    }
+    const { Readable } = await import('stream')
+    Readable.fromWeb(upstream.body).pipe(res)
+  } catch (e) { try { res.status(502).end() } catch {} }
+})
+
+// Running work, for the presence orb's task panel. percent is 0–100 (null = indeterminate/running).
+app.get('/internal/tasks', async (req, res) => {
+  if (!isTrulyLocal(req)) return res.status(403).json({ error: 'local only' })
+  try {
+    const [{ currentTask }, { plate }] = await Promise.all([
+      import('../agent/liveTask.js'),
+      import('../agent/taskBrain.js'),
+    ])
+    const rows = []
+    const seen = new Set()
+    const push = (name, percent) => {
+      name = String(name || '').trim()
+      if (!name) return
+      const k = name.toLowerCase()
+      if (seen.has(k)) return
+      seen.add(k)
+      rows.push({ name, percent })
+    }
+    // 1) The live multi-step task — real step-by-step progress
+    const lt = currentTask()
+    if (lt && !lt.endedAt) {
+      const steps = Array.isArray(lt.steps) ? lt.steps : []
+      const done = steps.filter(s => s.done).length
+      const pct = lt.approval ? null : (steps.length ? Math.round(done / steps.length * 100) : null)
+      push(lt.title, pct)
+    }
+    // 2) The task-brain plate — background work Junior is juggling
+    let p = { active: [], queued: [], parked: [] }
+    try { p = plate() || p } catch {}
+    for (const t of (p.active || [])) push(t.title || t.goal, null)              // running
+    for (const t of (p.queued || [])) push(t.title || t.goal, 0)                 // waiting to start
+    for (const t of (p.parked || [])) push((t.title || t.goal || '') + ' (waiting)', null)
+    res.json({ tasks: rows.slice(0, 6) })
+  } catch (e) { res.json({ tasks: [] }) }
 })
 
 app.get('/feed', auth, async (req, res) => {

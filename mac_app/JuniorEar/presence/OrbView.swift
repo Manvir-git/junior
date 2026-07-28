@@ -21,6 +21,8 @@ final class OrbView: NSView {
     private var link: DisplayLink?
     private var lastFrame = CACurrentMediaTime()
     private var probeTimer: Timer?
+    /// nil = sample the wall live (auto); true/false = the user forced dark/light via appearance.
+    var forcedDark: Bool? = nil { didSet { if let f = forcedDark { renderer.dark = f } } }
 
     var renderer: OrbRenderer { orb.renderer }
 
@@ -65,6 +67,7 @@ final class OrbView: NSView {
 
     // The star is additive on dark walls, pigment on bright ones — flip it as the wall changes under it.
     private func probe() {
+        if let f = forcedDark { renderer.dark = f; return }   // user pinned light/dark → don't sample
         guard let window = window else { return }
         let screen = window.convertToScreen(convert(bounds, to: nil))
         if let wall = BackdropProbe.sample(rect: screen, below: window) {
@@ -146,7 +149,7 @@ struct JuniorOrb: View {
         ZStack {
             CapturedOrbSheet(size: size, running: running)
                 .frame(width: size * 1.06, height: size * 1.06)
-            OrbSurface(size: size, mode: mode, level: level, running: running)
+            OrbSurface(size: size, mode: mode, level: level, running: running, ink: ink)
                 .frame(width: size, height: size)
         }
         .allowsHitTesting(false)
@@ -158,9 +161,11 @@ struct OrbSurface: NSViewRepresentable {
     var mode: Mode
     var level: Double
     var running: Bool
+    var ink: SheetAdaptor.Ink = .auto
 
     func makeNSView(context: Context) -> OrbView {
         let v = OrbView(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        v.forcedDark = forced(ink)
         v.setRunning(running)
         return v
     }
@@ -169,8 +174,12 @@ struct OrbSurface: NSViewRepresentable {
         v.renderer.mood = OrbRenderer.Mood(rawValue: mode.field.rawValue) ?? .idle
         v.renderer.level = CGFloat(level)
         v.renderer.usesLevel = true
-        // dark/light is driven live by OrbView's own probe timer (no per-render capture).
+        v.forcedDark = forced(ink)   // auto → live probe; light/dark → pinned
         if v.isRunning != running { v.setRunning(running) }
+    }
+
+    private func forced(_ ink: SheetAdaptor.Ink) -> Bool? {
+        switch ink { case .light: return false; case .dark: return true; case .auto: return nil }
     }
 
     static func dismantleNSView(_ v: OrbView, coordinator: ()) { v.setRunning(false) }

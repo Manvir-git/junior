@@ -754,9 +754,29 @@ function dynamicNewsActions(rows) {
   return actions
 }
 
-export function newsCard(reply = '') {
+// Give the top headlines a face: one image each via the existing imageSearch, in parallel, capped
+// hard so news never feels slow, cached on the row so repeats are free. General mechanism — works
+// for any topic, no per-site anything.
+async function enrichNewsImages(rows, topN = 4, capMs = 3500) {
+  const need = rows.slice(0, topN).filter(r => !r.image)
+  if (!need.length) return rows
+  try {
+    const { imageSearch } = await import('../tools/webSearch.js')
+    await Promise.race([
+      Promise.allSettled(need.map(async r => {
+        const imgs = await imageSearch(`${r.title} ${r.source || ''}`.trim(), 1)
+        if (imgs?.[0]?.image || imgs?.[0]?.url) r.image = imgs[0].image || imgs[0].url
+      })),
+      new Promise(res => setTimeout(res, capMs)),
+    ])
+  } catch {}
+  return rows
+}
+
+export async function newsCard(reply = '') {
   // Prefer the freshly fetched rows (they carry URLs; the text reply doesn't)
   if (_newsCache.rows.length && Date.now() - _newsCache.at < 10 * 60 * 1000) {
+    await enrichNewsImages(_newsCache.rows)
     return { kind: 'news', news: _newsCache.rows, actions: dynamicNewsActions(_newsCache.rows) }
   }
   const lines = String(reply).split('\n').map(l => l.trim()).filter(Boolean)
@@ -774,7 +794,9 @@ export function newsCard(reply = '') {
     if (rest.length >= 10) items.push({ title: rest, source, url })
   }
   if (items.length < 2) return null
-  return { kind: 'news', news: items.slice(0, 10), actions: dynamicNewsActions(items) }
+  const rows = items.slice(0, 10)
+  await enrichNewsImages(rows)
+  return { kind: 'news', news: rows, actions: dynamicNewsActions(rows) }
 }
 
 // ── WEATHER: open-meteo now + 5-day, with real day/date labels ────────────────
@@ -969,7 +991,7 @@ export async function buildCard(category, cmd = '', reply = '', blocks = []) {
       case 'wifi':    return wifiCard()
       case 'weather': return await weatherCard(cmd)
       case 'calls':   return await callsCard()
-      case 'news':    return newsCard(reply)
+      case 'news':    return await newsCard(reply)
       case 'compare': return compareCard(reply)
       default:        return compareCard(reply)   // any reply with a real table gets the table UI
     }

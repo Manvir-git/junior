@@ -22,6 +22,7 @@
 // Toggles (no rebuild): ear_wake.txt · ear_voice.txt ("kokoro" or a macOS voice) · ear_aec.txt
 
 import AVFoundation
+import notify   // Darwin notes → the presence orb (same channel as jrpttd PTT)
 import Speech
 import Foundation
 import AppKit
@@ -45,8 +46,17 @@ final class Ear {
     var onActivity: ((Activity) -> Void)?
     var onMicLevel: ((Float) -> Void)?             // 0..1 while listening → overlay orb breathe
     var onTranscript: ((String, Bool) -> Void)?    // (text, done) → overlay live caption
+
+    /// Live "I hear you" for the presence orb (separate app): distributed notifications DO carry
+    /// payloads across processes — the words appear under the star as he speaks them.
+    static func streamHear(_ text: String, final: Bool) {
+        DistributedNotificationCenter.default().postNotificationName(
+            Notification.Name("com.junior.hear"), object: nil,
+            userInfo: ["text": text, "final": final], deliverImmediately: true)
+    }
     // Structured result → the presence overlay (reply text, blocks[], per-kind card|nil, category|nil).
     var onResult: ((String, [[String: Any]], [String: Any]?, String?) -> Void)?
+    var suppressSpeech: () -> Bool = { false }   // whisper mode: reply is shown but not spoken
     private func setActivity(_ a: Activity) {
         activity = a
         DispatchQueue.main.async { self.onActivity?(a) }
@@ -312,6 +322,13 @@ final class Ear {
     // MARK: - Manual invocation (orb tap + hold-to-talk key) — listen WITHOUT the wake word.
     private var pttActive = false
     private var lastAcceptWasManual = false   // PTT/orb-tap accepts = guaranteed Manvir → voiceprint enrollment
+
+    // MARK: - Live re-enrollment (2026-07-27) — rebuild the speaker gallery from REAL wakes, captured on
+    // the EXACT verify path, so enrollment and verification finally share an acoustic distribution.
+    private var reenrolling = false
+    private var reenrollCount = 0
+    private let reenrollTarget = 6
+    private var lastReenrollAt = Date.distantPast
 
     // Pull the most recent `seconds` of (cleaned) mic audio out of the ring — for voiceprint enroll/verify.
     private func recentMic(_ seconds: Double) -> [Float] {
@@ -632,8 +649,13 @@ final class Ear {
         return max(0.22, min(base, base - 0.006 * over))
     }
     private func verifySpeakerThenAccept(_ conf: Double) {
+        if reenrolling { reenrollCapture(); return }   // re-train mode: capture this wake, don't gate/run
         let wavPath = NSTemporaryDirectory() + "junior_wake_verify.wav"
-        let samples = recentRawMic(1.5); let rate = procFormat.sampleRate   // RAW mic (cleaned is too crushed)
+        // TEXT-DEPENDENT (Siri-style): verify the WAKE PHRASE only, so enroll == verify content —
+        // phonetic/duration variance held constant, which is why few-shot works. 1.4s, because the
+        // detector fires MID-word: 0.85s caught fragments (self-cosine 0.58, live scores 0.2–1.0 vs a
+        // 1.44 bar = locked out). RAW mic (cleaned is crushed).
+        let samples = recentRawMic(1.4); let rate = procFormat.sampleRate
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             guard Ear.writeWav16(samples, rate: rate, to: wavPath) else {
@@ -643,19 +665,23 @@ final class Ear {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: ["path": wavPath])
             URLSession.shared.dataTask(with: req) { data, _, _ in
-                var score = -1.0
-                if let d = data, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { score = (j["score"] as? Double) ?? -1 }
-                else { self.log("👂 ⚠️ speaker service down — accepting (degraded)") }
-                // WAKE-STAGE PRE-FILTER — LENIENT (his voice over FULL media is contaminated, ~0.30; media
-                // bulk <0.15). Bar 0.15 rejects most media SILENTLY (no duck, no chime = no "tipping"),
-                // and passes his wake → duck → the COMMAND (over ducked media) gets the strict verify.
-                let bar = self.dynamicBar(UserDefaults.standard.object(forKey: "juniorWakeSpk") as? Double ?? 0.30)
+                var score = -1.0, thr = 0.0, accept: Bool? = nil
+                if let d = data, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                    score = (j["score"] as? Double) ?? -1
+                    thr = (j["threshold"] as? Double) ?? 0
+                    accept = j["accept"] as? Bool
+                } else { self.log("👂 ⚠️ speaker service down — accepting (degraded)") }
+                // AS-NORM + text-dependent: the SERVICE now decides (accept), with a data-calibrated
+                // threshold that transfers across rooms — so no more client-side cosine bar / dynamicBar
+                // hack. This wake-word verify is the AUTHORITATIVE "is it Manvir?" check.
+                let noData = (data == nil)
+                let pass = noData ? true : (accept ?? (score >= thr))   // service down → fail open
                 DispatchQueue.main.async {
                     guard self.running else { return }
-                    if score < 0 || score >= bar {
-                        if score >= 0 { self.log(String(format: "👂 speaker ✓ (%.2f ≥ %.2f, noise %.0fdB) — confirming the word…", score, bar, Double(self.noiseFloorDb))) }
+                    if pass {
+                        if !noData { self.log(String(format: "👂 speaker ✓ (%.2f ≥ %.2f, noise %.0fdB) — confirming the word…", score, thr, Double(self.noiseFloorDb))) }
                         self.requireWakeWordThenAccept(conf)   // WORD GATE next (speaker fail-open still needs the word)
-                    } else { self.log(String(format: "👂 ✗ (speaker %.2f < %.2f) — not you, no duck", score, bar)) }
+                    } else { self.log(String(format: "👂 ✗ (speaker %.2f < %.2f) — not you, no duck", score, thr)) }
                 }
             }.resume()
         }
@@ -713,34 +739,23 @@ final class Ear {
     // Verify the COMMAND (spoken over ducked media → clean) is Manvir's voice, then run it. Uses the RAW
     // mic (full level) — the cleaned stream is too suppressed for ECAPA. Fail-open if the service is down.
     private func verifyCommandThenRun(_ cmd: String) {
+        // TEXT-DEPENDENT design: the authoritative "is it Manvir?" decision is already made on the WAKE
+        // WORD (verifySpeakerThenAccept, ~0.85s). Verifying 2.5s of ARBITRARY command content against a
+        // fixed bar was the text-independent trap — it's what sagged below threshold in new rooms. So run
+        // the command NOW (no gate latency), and use the command audio only to GROW the gallery when it
+        // clearly matches (safe implicit enrollment). The word gate + text-veto still protect upstream.
+        runCommand(cmd)
         let wavPath = NSTemporaryDirectory() + "junior_cmd_verify.wav"
         let samples = recentRawMic(2.5); let rate = procFormat.sampleRate
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            guard Ear.writeWav16(samples, rate: rate, to: wavPath) else {
-                DispatchQueue.main.async { self.runCommand(cmd) }; return
-            }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self, Ear.writeWav16(samples, rate: rate, to: wavPath) else { return }
             var req = URLRequest(url: self.speakerVerifyURL); req.httpMethod = "POST"; req.timeoutInterval = 1.5
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: ["path": wavPath])
             URLSession.shared.dataTask(with: req) { data, _, _ in
                 var score = -1.0
                 if let d = data, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { score = (j["score"] as? Double) ?? -1 }
-                let bar = self.dynamicBar(UserDefaults.standard.object(forKey: "juniorCmdSpk") as? Double ?? 0.35)
-                DispatchQueue.main.async {
-                    guard self.running else { return }
-                    if score < 0 { self.log("👂 ⚠️ speaker service down — running command (degraded)"); self.runCommand(cmd); return }
-                    if score >= bar {
-                        self.playWakeChime()   // chime = confirmed YOUR command (not a phantom)
-                        self.log(String(format: "👂 ✓ your command (speaker %.2f) → run", score)); self.runCommand(cmd)
-                        // CAPPED AUTO-GROW: only a HIGH-confidence command (clearly him) broadens the
-                        // gallery; the service caps it (newest 20). Keeps recognition fresh across
-                        // sessions/conditions without ever polluting or growing unbounded.
-                        if score >= 0.50 { self.growGallery(wavPath) }
-                    } else {
-                        self.log(String(format: "👂 ✗ command not your voice (speaker %.2f) — discarded: \"%@\"", score, cmd)); self.unduck()
-                    }
-                }
+                if score >= 0.50 { self.growGallery(wavPath) }   // implicit enrollment on a clearly-him command
             }.resume()
         }
     }
@@ -754,6 +769,56 @@ final class Ear {
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["path": wavPath])
         URLSession.shared.dataTask(with: req).resume()
     }
+
+    // Tiny POST-JSON helper for the speaker service (returns the parsed body on the calling queue).
+    private func spkPost(_ pathComponent: String, _ body: [String: Any], _ done: @escaping ([String: Any]?) -> Void) {
+        guard let url = URL(string: "http://127.0.0.1:4529\(pathComponent)") else { done(nil); return }
+        var req = URLRequest(url: url); req.httpMethod = "POST"; req.timeoutInterval = 6
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            done(data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+        }.resume()
+    }
+
+    // Kick off a re-train: wipe the (broken) gallery, then capture the next `reenrollTarget` real wakes.
+    // The wake word itself still has to fire — but instead of gating, each fire is FORCE-enrolled. The
+    // prompt deliberately avoids the wake phrase so Junior's own voice can't self-trigger a capture.
+    func beginReenroll() {
+        guard running else { log("🎓 turn the ear on first (menu → Ear)"); return }
+        reenrolling = true; reenrollCount = 0; lastReenrollAt = Date.distantPast
+        spkPost("/reenroll_reset", [:]) { _ in }
+        log("🎓 RE-TRAIN: say the wake phrase \(reenrollTarget) times, ~2 seconds apart")
+        speak("Let's retrain my ears. Say the wake phrase \(reenrollTarget) times, a couple seconds apart.")
+    }
+
+    private func reenrollCapture() {
+        let now = Date()
+        guard !isSpeaking, now.timeIntervalSince(lastReenrollAt) > 1.2 else { return }   // debounce double-fires
+        lastReenrollAt = now
+        let idx = reenrollCount
+        let wavPath = NSTemporaryDirectory() + "junior_reenroll_\(idx).wav"
+        let samples = recentRawMic(0.85); let rate = procFormat.sampleRate              // wake-word segment — matches verify (text-dependent)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self, Ear.writeWav16(samples, rate: rate, to: wavPath) else { return }
+            self.spkPost("/reenroll_add", ["path": wavPath]) { obj in
+                DispatchQueue.main.async {
+                    guard self.reenrolling else { return }
+                    guard (obj?["ok"] as? Bool) == true else { self.log("🎓 no clear voice in that one — say it again"); return }
+                    self.reenrollCount += 1
+                    let sc = obj?["self_cosine"] as? Double
+                    self.log(String(format: "🎓 captured %d/%d%@", self.reenrollCount, self.reenrollTarget,
+                                     sc != nil ? String(format: " (self-cosine %.2f)", sc!) : ""))
+                    NSSound(named: "Pop")?.play()
+                    if self.reenrollCount >= self.reenrollTarget {
+                        self.reenrolling = false
+                        self.log("🎓 RE-TRAIN done — gallery rebuilt from your live voice. Try a command.")
+                        self.speak("Got it. My ears are retrained. Try me.")
+                    }
+                }
+            }
+        }
+    }
     private func acceptWake(_ conf: Double, manual: Bool = false) {
         // ISOLATION via the reference gates DISABLED by default — on this Mac the process tap drops to
         // zero constantly (macOS-26 bug) so the reference is unreliable, AND the spike gate rejects the
@@ -764,6 +829,9 @@ final class Ear {
         // mic audio at the wake IS the Mac's own output (show/song) → reject. When the user speaks over
         // it, his voice decorrelates the mic from the reference → passes.
         if useGate, useScreenRef, wakeIsFromMacAudio() { return }
+        // Tell the presence orb a GENUINE wake happened (all gates passed): it blooms + listens —
+        // the visible "I heard you, and it's you" signal. Same Darwin channel jrpttd uses.
+        notify_post("com.junior.ptt.start")
         // Barge-in: cut Junior off the instant the wake is heard while it's speaking.
         if isSpeaking { stopPlayback(); log("👂 ⏹ barge-in") }
         // IGNORE re-wakes while already capturing a command — saying "junior" again (because it seemed
@@ -1065,6 +1133,7 @@ final class Ear {
     private func runCommand(_ cmd: String) {
         if busy { return }
         busy = true
+        notify_post("com.junior.ptt.stop")   // presence orb: listening → thinking
         setActivity(.thinking)        // overlay shows Junior working on it
         stopPlayback()
         unduck()                      // your sentence is done — music back to full instantly
@@ -1117,6 +1186,7 @@ final class Ear {
             self.log("👂 ← \(reply)")
             DispatchQueue.main.async { self.onResult?(reply, blocks, card, category) }   // structured → overlay
             DispatchQueue.main.async {
+                if self.suppressSpeech() { return }   // whisper mode: show the reply, stay silent
                 if self.useKokoro, let p = ttsPath { self.playWav(URL(fileURLWithPath: p)) } else { self.speak(reply) }
             }
         }.resume()
@@ -1268,6 +1338,7 @@ final class Ear {
                             self.pendingCmdAt = Date()   // grew — restart the "stopped growing" clock
                             self.log("👂 …\"\(cmd)\"")
                             DispatchQueue.main.async { self.onTranscript?(cmd, false) }   // live caption
+                            Ear.streamHear(cmd, final: false)   // → presence orb, live, cross-process
                         }
                     }
                 } else {
@@ -1395,6 +1466,7 @@ final class Ear {
                 self.pendingCmd = nil
                 self.awaitingCommand = false
                 DispatchQueue.main.async { self.onTranscript?(cmd, true) }   // final caption
+                Ear.streamHear(cmd, final: true)
                 // FINAL TOLLGATE before the brain: the COMMAND AUDIO must sound like Manvir. Catches
                 // the tap-dead case where the show's dialog transcribes (field specimen: "no i did it"
                 // fired to the brain at sim below his band). His REAL command audio measures 0.86–0.96;

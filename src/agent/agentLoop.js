@@ -1461,6 +1461,21 @@ async function contactBookIntercept(userMessage, userId, rich = null) {
       return `Here's ${name} — right in the chat.`
     }
 
+    // "SHOW ME A PICTURE OF X" — web image search → inline image card(s). Deterministic, because the
+    // model refuses ("I can't display images"). Scoped to "…picture/image OF <subject>" so it never
+    // grabs "show me my photos" (a local file op handled above).
+    const pic = userMessage.match(/\b(?:show me|find|get me|pull up|search(?: for)?|bring up)\s+(?:a |an |some )?(?:pictures?|images?|photos?|pics?)\s+(?:of|for|showing)\s+(.+)/i)
+    if (pic && rich) {
+      const query = pic[1].replace(/[?.!]+$/, '').trim()
+      try {
+        const { imageSearch } = await import('../tools/webSearch.js')
+        const imgs = await imageSearch(query, 4)
+        const cards = (imgs || []).filter(i => i.image).slice(0, 4).map(i => ({ title: query, image: i.image }))
+        if (cards.length) { rich.blocks.push({ type: 'cards', cards }); return `Here's ${query}.` }
+        return `I couldn't find a good picture of ${query}.`
+      } catch (e) { return `Image search failed: ${e.message}` }
+    }
+
     // "OPEN </path with spaces>" — the row's Open-on-Mac choice; deterministic, no model parsing.
     const op = userMessage.match(/^open\s+((?:\/|~)\S[^\n]*?\.[A-Za-z0-9]{1,6})\s*$/i)
     if (op) {
@@ -1763,6 +1778,87 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   {
     const cbReply = await contactBookIntercept(userMessage, userId, rich)
     if (cbReply) return cbReply
+  }
+
+  // ── VIDEO gate: "play/show me a video of X" → resolve a real stream → the presence player
+  // (autoplay). While a video session is live, transport verbs steer THAT player — voice parity
+  // with the on-screen controls. Session-scoped so bare "pause" only hijacks while a video is up
+  // (the music gates keep it otherwise). Blocks ride chat like everything else.
+  if (!isUntrustedSource(userId) && rich?.blocks) {
+    const vv = userMessage.toLowerCase().trim().replace(/[.!?]+$/, '')
+    const sessionLive = Date.now() - (globalThis.__videoSessionAt || 0) < 30 * 60 * 1000
+    if (sessionLive) {
+      let b = null, say = null, m
+      if (/^(?:junior[,: ]+)?(pause|hold on|wait)( the)?( video)?$/.test(vv)) { b = { action: 'pause' }; say = 'Paused.' }
+      else if (/^(?:junior[,: ]+)?(resume|play|continue|unpause)( the)?( video)?$/.test(vv)) { b = { action: 'play' }; say = 'Playing.' }
+      else if (/^(?:junior[,: ]+)?(stop|close|dismiss)( the)?( video)?$/.test(vv)) { b = { action: 'close' }; say = 'Closed.'; globalThis.__videoSessionAt = 0 }
+      else if ((m = vv.match(/^(?:junior[,: ]+)?(?:seek |skip |go |jump )?(forward|ahead|back|backward)s?(?: (?:by )?(\d+))?(?: seconds| secs| sec)?$/))) {
+        const n = (m[2] ? parseInt(m[2], 10) : 10) * (/back/.test(m[1]) ? -1 : 1)
+        b = { action: 'seek', value: n }; say = n > 0 ? `Forward ${n}s.` : `Back ${-n}s.`
+      }
+      else if ((m = vv.match(/^(?:junior[,: ]+)?volume (?:to )?(\d+)%?$/))) { b = { action: 'volume', value: Math.min(100, parseInt(m[1], 10)) }; say = `Volume ${m[1]}.` }
+      else if (/^(?:junior[,: ]+)?volume up$/.test(vv)) { b = { action: 'volumeBy', value: 15 }; say = 'Louder.' }
+      else if (/^(?:junior[,: ]+)?volume down$/.test(vv)) { b = { action: 'volumeBy', value: -15 }; say = 'Quieter.' }
+      else if (/^(?:junior[,: ]+)?mute( the)?( video)?$/.test(vv)) { b = { action: 'mute' }; say = 'Muted.' }
+      else if (/^(?:junior[,: ]+)?unmute( the)?( video)?$/.test(vv)) { b = { action: 'unmute' }; say = 'Sound on.' }
+      else if ((m = vv.match(/^(?:junior[,: ]+)?(?:playback |play )?speed (?:to )?([\d.]+)x?$/))) { b = { action: 'rate', value: parseFloat(m[1]) }; say = `${m[1]}x.` }
+      else if (/^(?:junior[,: ]+)?full ?screen( the)?( video)?$/.test(vv)) { b = { action: 'fullscreen' }; say = 'Fullscreen.' }
+      else if (/^(?:junior[,: ]+)?(exit full ?screen|smaller|shrink( the)?( video)?)$/.test(vv)) { b = { action: 'exitFullscreen' }; say = 'Back down.' }
+      else if (/^(?:junior[,: ]+)?(restart|start over|from the beginning)( the)?( video)?$/.test(vv)) { b = { action: 'restart' }; say = 'From the top.' }
+      if (b) { rich.blocks.push({ type: 'video', ...b }); return say }
+    }
+    // ATTENTION verbs: one thing owns the screen; voice moves the spotlight.
+    {
+      let ft = null, m
+      if (/^(?:junior[,: ]+)?(?:focus(?: on)?(?: the)?|switch to(?: the)?) (video|clip)s?$/.test(vv)) ft = 'video'
+      else if (/^(?:junior[,: ]+)?(?:focus(?: on)?(?: the)?|switch to(?: the)?) (images?|pictures?|photos?|gallery)$/.test(vv)) ft = 'gallery'
+      else if ((m = vv.match(/^(?:junior[,: ]+)?(?:focus(?: on)?(?: the)?|switch to(?: the)?) (news)$/))) ft = 'news'
+      else if (/^(?:junior[,: ]+)?switch$/.test(vv)) ft = 'next'
+      if (ft) { rich.blocks.push({ type: 'focus', target: ft }); return 'Focused.' }
+    }
+
+    const play = vv.match(/^(?:junior[,: ]+)?(?:play|show me|put on)(?: a| some| the)? (?:video|clip|trailer)s? (?:of |about |on |for )?(.{2,80})$/)
+      || vv.match(/^(?:junior[,: ]+)?(?:play|show me|put on) (.{2,80}?) (?:video|clip|trailer)s?$/)
+    if (play) {
+      try {
+        const { resolveVideo } = await import('../tools/videoPlay.js')
+        const v = await resolveVideo(play[1].trim())
+        if (v) {
+          globalThis.__videoSessionAt = Date.now()
+          rich.blocks.push({ type: 'video', url: v.stream, hdUrl: v.hdUrl || undefined,
+                             title: v.title, page: v.page })
+          return `Playing: ${v.title}`
+        }
+        return `Couldn't find a playable video for "${play[1].trim()}".`
+      } catch (e) { console.warn('[video gate]', e.message) }
+    }
+  }
+
+  // ── POINT / ACT gate (deterministic, CONSERVATIVE): show or click an on-screen UI target.
+  //   point:  "point at/to X"  |  "where is the X <button|link|tab|field|icon|menu>"
+  //   act:    "click|press|tap|hit|push [on] [the] X"   (NOT "click a photo" — that's the camera)
+  // Runs before the planner so a short UI command isn't claimed as a task. "show me…"/"find…" are
+  // deliberately NOT here (image search + file search own those upstream). Emits a {type:'point'|'act',
+  // app, query} block the Mac resolves via AX subtree search — no per-site hardcoding.
+  if (!isUntrustedSource(userId) && rich?.blocks) {
+    const paMsg = userMessage.toLowerCase().trim().replace(/[.!?]+$/, '')
+    let paIntent = null, query = null, m
+    if ((m = paMsg.match(/^(?:junior[,: ]+)?(?:click|press|tap|hit|push)\s+(?:on\s+)?(?:the\s+|this\s+|that\s+)?(.+?)(?:\s+(?:button|link|field|tab|icon|menu))?$/i))
+        && !/^(?:a |an |the )?(?:photo|picture|pic|selfie|snap)\b/.test(m[1])) {
+      paIntent = 'act'; query = m[1]
+    } else if ((m = paMsg.match(/^(?:junior[,: ]+)?point\s+(?:at|to)\s+(?:the\s+|this\s+|that\s+)?(.+)$/i))) {
+      paIntent = 'point'; query = m[1]
+    } else if ((m = paMsg.match(/^(?:junior[,: ]+)?where(?:'?s| is)\s+(?:the\s+|my\s+)?(.+?)\s+(button|link|field|tab|icon|menu)$/i))) {
+      paIntent = 'point'; query = `${m[1]} ${m[2]}`
+    }
+    if (paIntent && query) {
+      query = query.trim().replace(/[.!?]+$/, '')
+      if (query && query.split(/\s+/).length <= 5) {
+        const app = (() => { try { return getLiveContext().activity?.now?.appName ?? null } catch { return null } })()
+        rich.blocks.push({ type: paIntent, app, query })
+        return paIntent === 'act' ? `Clicking ${query}.` : `Here — the ${query}.`
+      }
+    }
   }
 
   // Voice "going out" → instant deterministic bundle (no model wait when spoken).

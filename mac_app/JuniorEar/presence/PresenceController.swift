@@ -11,6 +11,7 @@ final class PresenceController {
 
     private var window: NSWindow?
     private var mouseMonitor: Any?
+    private var mouseMonitorLocal: Any?
     private var orbView: OrbView?
     var log: (String) -> Void = { NSLog("[JP] %@", $0) }
 
@@ -112,15 +113,24 @@ final class PresenceController {
 
     private func startTrackingCursor() {
         guard mouseMonitor == nil else { return }
+        // BOTH monitors, or the loop deadlocks: a GLOBAL monitor only sees events sent to OTHER apps —
+        // the instant the window goes interactive (ignoresMouseEvents = false), moves are delivered to
+        // US, the global monitor goes silent, and the window stays click-swallowing forever (the
+        // "clicks don't work / Mac unclickable" bug). The LOCAL monitor covers that half of the cycle.
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
             self?.updateClickThrough()
+        }
+        mouseMonitorLocal = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] e in
+            self?.updateClickThrough(); return e
         }
         updateClickThrough()
     }
 
     private func stopTrackingCursor() {
         if let m = mouseMonitor { NSEvent.removeMonitor(m) }
+        if let m = mouseMonitorLocal { NSEvent.removeMonitor(m) }
         mouseMonitor = nil
+        mouseMonitorLocal = nil
         window?.ignoresMouseEvents = true
     }
 
@@ -220,5 +230,206 @@ enum AXReader {
                let s = v as? String, !s.isEmpty { return s }
         }
         return ""
+    }
+
+    // MARK: - Subtree search (point / act target resolution)
+
+    /// A scored match: the element, its CG top-left rect (feed straight to junior.point/act),
+    /// its best-matching label, role, and the raw AXUIElement (for AXPress in the actuator).
+    struct Hit {
+        let element: AXUIElement
+        let rect: CGRect        // CG top-left, points — NO flip (renderer does fromAX)
+        let label: String
+        let role: String
+        let score: Double
+    }
+
+    /// Roles worth boosting — the things a "click/point at" almost always means.
+    private static let pressableRoles: Set<String> = [
+        "AXButton", "AXLink", "AXMenuItem", "AXMenuButton", "AXPopUpButton",
+        "AXCheckBox", "AXRadioButton", "AXTab", "AXTextField", "AXSearchField",
+        "AXComboBox", "AXTextArea", "AXCell", "AXRow", "AXStaticText", "AXImage"
+    ]
+
+    private static func rawAttr(_ el: AXUIElement, _ name: String) -> AnyObject? {
+        var v: CFTypeRef?
+        return AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success ? v : nil
+    }
+
+    /// Cheap relevance score in [0,1]: exact > prefix > substring > token-overlap.
+    private static func fuzzyScore(_ query: String, _ candidate: String) -> Double {
+        let a = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = candidate.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !a.isEmpty, !b.isEmpty else { return 0 }
+        if a == b { return 1.0 }
+        if b.hasPrefix(a) || a.hasPrefix(b) { return 0.92 }
+        if b.contains(a) { return 0.80 * Double(a.count) / Double(b.count) }
+        if a.contains(b) { return 0.60 }
+        let tok: (String) -> Set<Substring> = { Set($0.split { !$0.isLetter && !$0.isNumber }) }
+        let ta = tok(a), tb = tok(b)
+        guard !ta.isEmpty, !tb.isEmpty else { return 0 }
+        let inter = ta.intersection(tb).count
+        guard inter > 0 else { return 0 }
+        return 0.5 * Double(inter) / Double(ta.union(tb).count)
+    }
+
+    /// The AX element for a running app by (fuzzy) name, else the frontmost app.
+    static func appElement(named appHint: String?) -> AXUIElement? {
+        let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        if let hint = appHint?.lowercased(), !hint.isEmpty {
+            if let app = running.first(where: {
+                ($0.localizedName?.lowercased().contains(hint) ?? false) ||
+                ($0.bundleIdentifier?.lowercased().contains(hint) ?? false)
+            }) {
+                return AXUIElementCreateApplication(app.processIdentifier)
+            }
+        }
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        return AXUIElementCreateApplication(front.processIdentifier)
+    }
+
+    /// Descend into the largest on-screen AXWebArea (Chrome/Electron/Safari) to drop browser chrome.
+    private static func largestWebArea(_ root: AXUIElement, maxDepth: Int = 8) -> AXUIElement? {
+        var best: (AXUIElement, CGFloat)? = nil
+        func walk(_ el: AXUIElement, _ d: Int) {
+            if d > maxDepth { return }
+            if (rawAttr(el, kAXRoleAttribute as String) as? String) == "AXWebArea",
+               let f = frame(of: el) {
+                let area = f.width * f.height
+                if area > (best?.1 ?? 0) { best = (el, area) }
+            }
+            for c in (rawAttr(el, kAXChildrenAttribute as String) as? [AXUIElement]) ?? [] { walk(c, d + 1) }
+        }
+        walk(root, 0)
+        return best?.0
+    }
+
+    /// Recursive, fuzzy, role-aware, depth/breadth-capped best-element search.
+    static func findElement(matching query: String,
+                            inApp appHint: String? = nil,
+                            maxDepth: Int = 40,
+                            nodeBudget: Int = 8000) -> Hit? {
+        guard trusted, let app = appElement(named: appHint) else { return nil }
+        let root = largestWebArea(app) ?? app
+
+        let screenArea: CGFloat = {
+            let b = CGDisplayBounds(CGMainDisplayID()); return max(1, b.width * b.height)
+        }()
+        let screenUnion = NSScreen.screens.reduce(CGRect.null) { $0.union($1.frame) }
+
+        var best: Hit? = nil
+        var visited = 0
+
+        func walk(_ el: AXUIElement, _ depth: Int) {
+            if depth > maxDepth || visited >= nodeBudget { return }
+            if let b = best, b.score >= 0.99 { return }   // exact hit — stop
+            visited += 1
+
+            let role  = rawAttr(el, kAXRoleAttribute as String) as? String ?? ""
+            let f = frame(of: el)
+
+            let cands: [String] = [
+                rawAttr(el, kAXTitleAttribute as String) as? String,
+                rawAttr(el, kAXDescriptionAttribute as String) as? String,
+                rawAttr(el, kAXValueAttribute as String) as? String,
+                rawAttr(el, "AXHelp") as? String,
+                rawAttr(el, "AXPlaceholderValue") as? String
+            ].compactMap { $0 }.filter { !$0.isEmpty }
+
+            if let f = f, f.width >= 1, f.height >= 1 {
+                var textScore = 0.0, bestLabel = ""
+                for c in cands {
+                    let s = fuzzyScore(query, c)
+                    if s > textScore { textScore = s; bestLabel = c }
+                }
+                if textScore > 0 {
+                    let roleBoost   = pressableRoles.contains(role) ? 1.0 : 0.55
+                    let areaFrac    = min(1.0, (f.width * f.height) / screenArea)
+                    let sizePenalty = areaFrac > 0.5 ? 0.5 : 1.0   // a "match" on a whole window is usually wrong
+                    let final       = textScore * roleBoost * sizePenalty
+                    if final > (best?.score ?? 0) {
+                        best = Hit(element: el, rect: f, label: bestLabel.isEmpty ? label(of: el) : bestLabel,
+                                   role: role, score: final)
+                    }
+                }
+            }
+
+            let useVisibleRows = (role == "AXTable" || role == "AXOutline")
+            let kids = (useVisibleRows ? rawAttr(el, kAXVisibleRowsAttribute as String) as? [AXUIElement] : nil)
+                     ?? rawAttr(el, kAXChildrenAttribute as String) as? [AXUIElement]
+            guard let children = kids else { return }
+            for child in children {
+                if visited >= nodeBudget { break }
+                if let cf = frame(of: child), !screenUnion.isNull,
+                   !screenUnion.intersects(cf), cf.width > 0, cf.height > 0 { continue }
+                walk(child, depth + 1)
+            }
+        }
+        walk(root, 0)
+
+        guard let hit = best, hit.score >= 0.30 else { return nil }   // below this, say "couldn't find it"
+        return hit
+    }
+}
+
+// MARK: - Actuator (the hands behind junior.act)
+
+/// Performs the action for an "act" block: AXPress when the element supports it and we don't need a
+/// visible cursor; otherwise a synthesized CGEvent click at the element center. AX/CG mouse coords
+/// share the SAME top-left points space, so rect.mid* clicks with no flip.
+enum AXActuator {
+
+    @discardableResult
+    static func act(_ hit: AXReader.Hit, demonstrate: Bool = true) -> Bool {
+        AXUIElementPerformAction(hit.element, "AXScrollToVisible" as CFString)
+
+        var actionsRef: CFArray?
+        let hasPress = AXUIElementCopyActionNames(hit.element, &actionsRef) == .success
+            && ((actionsRef as? [String])?.contains(kAXPressAction as String) ?? false)
+
+        // AXPress is silent + reliable for NATIVE controls, but inside an AXWebArea it often reports
+        // success while doing nothing — so for web + demo we synthesize a real click.
+        let inWeb = isInsideWebArea(hit.element)
+        if hasPress && !demonstrate && !inWeb {
+            if AXUIElementPerformAction(hit.element, kAXPressAction as CFString) == .success { return true }
+        }
+        return clickAt(x: hit.rect.midX, y: hit.rect.midY)
+    }
+
+    private static func isInsideWebArea(_ el: AXUIElement, maxUp: Int = 30) -> Bool {
+        var cur: AXUIElement? = el, up = 0
+        while let c = cur, up < maxUp {
+            var v: CFTypeRef?
+            if AXUIElementCopyAttributeValue(c, kAXRoleAttribute as CFString, &v) == .success,
+               (v as? String) == "AXWebArea" { return true }
+            var p: CFTypeRef?
+            cur = AXUIElementCopyAttributeValue(c, kAXParentAttribute as CFString, &p) == .success
+                ? (p as! AXUIElement?) : nil
+            up += 1
+        }
+        return false
+    }
+
+    /// One shared HID event source for the whole gesture; move-then-settle-then-click.
+    @discardableResult
+    static func clickAt(x: CGFloat, y: CGFloat) -> Bool {
+        guard let src = CGEventSource(stateID: .hidSystemState) else { return false }
+        let p = CGPoint(x: x, y: y)   // CG top-left == AX == mouse coords — no conversion
+
+        CGEvent(mouseEventSource: src, mouseType: .mouseMoved,
+                mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+        usleep(12_000)
+
+        let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown,
+                           mouseCursorPosition: p, mouseButton: .left)
+        down?.setIntegerValueField(.mouseEventClickState, value: 1)
+        down?.post(tap: .cghidEventTap)
+        usleep(14_000)
+
+        let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp,
+                         mouseCursorPosition: p, mouseButton: .left)
+        up?.setIntegerValueField(.mouseEventClickState, value: 1)
+        up?.post(tap: .cghidEventTap)
+        return true
     }
 }

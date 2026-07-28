@@ -68,6 +68,9 @@ struct CardView: View {
     let card: Card
     var palette: Palette = .dark
     var onChoice: (String) -> Void = { _ in }
+    var onDismiss: () -> Void = { }
+
+    private var dismissable: Bool { card.choices.isEmpty }   // a question waits for a choice, not a dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -78,6 +81,14 @@ struct CardView: View {
                     Text(card.meta)
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(palette.muted2)
+                }
+                if dismissable {
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(palette.muted2)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss")
                 }
             }
 
@@ -104,6 +115,8 @@ struct CardView: View {
         }
         .frame(maxWidth: 320, alignment: .leading)
         .panelSheet()
+        .contentShape(Rectangle())
+        .onTapGesture { if dismissable { onDismiss() } }   // tap anywhere to dismiss a display card
     }
 }
 
@@ -330,6 +343,16 @@ struct PresenceView: View {
                               ink: inkSetting)
                         .position(centre)
                         .transition(.opacity.combined(with: .scale(scale: 0.86)))
+
+                    // The orb visual is non-interactive by design; THIS transparent disc over it is the
+                    // tap target → tap to talk (the "beta" behaviour). Without it, clicking the orb did
+                    // nothing because nothing ever emitted "tap".
+                    Circle()
+                        .fill(Color.white.opacity(0.001))
+                        .frame(width: orbSize * 1.1, height: orbSize * 1.1)
+                        .contentShape(Circle())
+                        .position(centre)
+                        .onTapGesture { junior.emit("tap") }
 
                     // Everything that stacks and can be dragged.
                     LayerColumn(model: model, junior: junior,
