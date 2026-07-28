@@ -76,9 +76,11 @@ function compactIfNeeded(idx) {
 }
 
 /// Remember one item. Idempotent by content hash. kind: 'fact' | 'utterance' | 'event'
+const CREDENTIAL_RX = /\b(password|passwd|passcode|pin|otp|cvv|cvc)\b\s*(?:is|was|[:=])?\s*\S+|\b(?:\d[ -]?){13,19}\b/i
 export async function remember(text, { kind = 'utterance', source = 'user' } = {}) {
   const t = String(text).trim()
   if (t.length < 8) return false
+  if (CREDENTIAL_RX.test(t)) { console.warn('[semantic] refused credential-shaped memory'); return false }   // secrets never become recallable memory (audit #37)
   const h = hashOf(t)
   const idx = loadIndex()
   if (idx.some(e => e.h === h)) return false

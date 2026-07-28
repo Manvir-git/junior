@@ -778,7 +778,7 @@ schedule('30 4,13 * * *', async () => {
 // ── Deep person-profile enrichment — nightly 2:40 IST ─────────────────────────
 // Distils each person's conversation history into a deep profile (facts, memories,
 // interests, expertise, open loops) so Junior actually KNOWS people for personal tasks.
-schedule('40 21 * * *', async () => {   // 21:10 UTC ≈ 02:40 IST
+schedule('40 2 * * *', async () => {   // 02:40 IST — node-cron uses LOCAL time; '40 21' ran at 21:40 IST prime-time (audit)
   try {
     const { enrichAllPeople } = await import('./observer/personEnricher.js')
     const r = await enrichAllPeople({ limit: 80 })

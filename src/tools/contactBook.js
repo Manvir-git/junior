@@ -27,6 +27,7 @@ export async function saveContact({ name, phone }) {
   const key = String(name).trim().toLowerCase().split(/\s+/)[0]
   await addMemory('people', key, 'phone', num)
   await addMemory('people', key, 'name', String(name).trim()).catch(() => {})
+  try { const { invalidateIndex } = await import('../memory/entityIndex.js'); invalidateIndex() } catch {}   // detectable immediately
   // best-effort real Contacts write — nice to have, never required
   let sys = ''
   try {

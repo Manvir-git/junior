@@ -22,7 +22,8 @@ const ACTION_KEYS = new Set([
   'check_emails', 'time_and_date', 'send_message',
 ])
 
-const ACTION_VALUE_RX = /\b(tomorrow|tonight|9am|remind me|open |play |send |search )/i
+// Anchored to the START (imperative-first) — mid-sentence mentions ('his shop opens at 9am') are fine facts (audit #5)
+const ACTION_VALUE_RX = /^(?:please\s+)?(remind me|open |play |send |search )|\b(tomorrow at \d|tonight at \d)/i
 
 // Episodic LOG vs durable FACT. Memory should hold stable facts ("prefers window seats", "sister is
 // Simran", "works at LPU") — NOT one-off events ("went to the gym today", "watched Asur last night",
@@ -65,7 +66,7 @@ export function canonKey(key) {
 // the user's decision. The sweep finding a lot = a write gate is leaking (behaviorMonitor flags it).
 export const KEY_SYNONYM_GROUPS = [
   ['dob', 'birthday_date', 'birthday', 'date_of_birth', 'birth_date'],
-  ['sleep_schedule', 'sleep_pattern', 'sleep_time', 'sleep_routine', 'sleeping_schedule'],
+  ['sleep_schedule', 'sleep_pattern', 'sleep_time', 'sleep_routine', 'sleeping_schedule', 'sleep_habit', 'sleep_habits'],
   ['favourite_food', 'loves_eating', 'go_to_meal', 'favourite_dish', 'favourite_meal'],
   ['favourite_music', 'music_taste', 'favourite_songs', 'favourite_genre'],
   ['hometown', 'home_village', 'home_town', 'native_place', 'native_village'],

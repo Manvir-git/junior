@@ -95,8 +95,29 @@ function learnedBonus(toolName, qWords) {
 // non-tool query (e.g. "why is the sky blue") gets few/no tools instead of random noise — while
 // still keeping a minimum few + the always-on core. If the embedder is down or there are few
 // tools, safe fallback. `rerank:true` runs a gated LLM rerank (#5) when the top is ambiguous.
+// ROUTER-INFORMED SHORTLISTING — the structural fix for "the 4B doesn't pick the right tool" (Manvir
+// 2026-07-28: memoryMap existed but 'how much do you know about me' wandered to research). The semantic
+// router's CONFIDENT capability (peekIntent — sync, cached, 0ms, no ollama) force-includes that
+// capability's tools in the shortlist, so tool choice stops depending on embedding luck. Reliability
+// from structure, not from trusting the small model. Add a capability here when its tool exists.
+const CAPABILITY_TOOLS = {
+  memory_recall: ['memoryMap', 'loadContext'],
+  people_query:  ['loadContext'],
+  health_query:  ['loadContext'],
+  reminder_set:  ['createReminder'],
+  music_play:    ['playMusic'],
+  habit_capture: ['trackHabitGoal'],
+}
+
 export async function selectTools(query, allTools, { topK = 8, relGap = 0.12, minKeep = 3, rerank = false, core = ['webSearch', 'searchKnowledge', 'loadContext'] } = {}) {
   if (allTools.length <= topK) return allTools
+  // capability boost from the router's decision cache (miss = no boost, embeddings decide as before)
+  let capTools = []
+  try {
+    const { peekIntent } = await import('./intentRouter.js')
+    const p = peekIntent(query)
+    if (p && CAPABILITY_TOOLS[p.capability]) capTools = CAPABILITY_TOOLS[p.capability]
+  } catch {}
   const qv = await embed(query)
   if (!qv.length) return allTools.slice(0, topK)   // embedder down → just cap
   const qWords = lexWords(query)
@@ -119,6 +140,15 @@ export async function selectTools(query, allTools, { topK = 8, relGap = 0.12, mi
     picked.add(s.name); out.push(s.t)
   }
   for (const t of allTools) { const n = t.function?.name; if (core.includes(n) && !picked.has(n)) { out.push(t); picked.add(n) } }
+  // router-capability tools ALWAYS make the shortlist (put first so the model sees them up top)
+  if (capTools.length) {
+    for (const name of [...capTools].reverse()) {
+      const t = allTools.find(x => x.function?.name === name)
+      if (t && !picked.has(name)) { out.unshift(t); picked.add(name) }
+      else if (t) { const i = out.indexOf(t); if (i > 0) { out.splice(i, 1); out.unshift(t) } }
+    }
+    console.log(`[toolSelector] router capability boost → ${capTools.join(', ')}`)
+  }
 
   // #5 Gated reranker: only when the candidate set is still ambiguous (several tools clustered near
   // the top → embeddings couldn't separate them). One cheap gemma call prunes to the truly relevant

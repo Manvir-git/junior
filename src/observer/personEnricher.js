@@ -111,10 +111,13 @@ Keep lists tight (max ~12 each), most important first. Merge with what's already
   const out = parseJSON(await callGemma(prompt), null)
   if (!out) return { ok: false, reason: 'distill failed' }
 
-  person.facts      = (out.facts || []).slice(0, 15)
-  person.interests  = (out.interests || []).slice(0, 12)
-  person.expertise  = (out.expertise || []).slice(0, 12)
-  person.memories   = (out.memories || []).slice(0, 15)
+  // Coerce + validate the model's output (audit #11: a non-array or a "no loops found" sentence was
+  // stored verbatim as data). Arrays only; strings only; junk/meta sentences dropped.
+  const strArr = (v, n) => (Array.isArray(v) ? v : []).filter(x => typeof x === 'string' && x.trim().length > 2 && !/^(none|n\/a|nothing|no \w+ (found|identified|available))/i.test(x.trim())).slice(0, n)
+  person.facts      = strArr(out.facts, 15)
+  person.interests  = strArr(out.interests, 12)
+  person.expertise  = strArr(out.expertise, 12)
+  person.memories   = (Array.isArray(out.memories) ? out.memories : []).filter(m => m && typeof m === 'object' && typeof m.note === 'string' && m.note.length > 3).slice(0, 15)
   // Deterministic staleness backstop (the model is told recent-only, but a 4B can't be trusted with
   // that alone): drop any loop that itself references a month/year older than ~45 days, and birth-stamp
   // survivors (openLoopsMeta) with the newest summary date so lifecycleSweep can age them out.
@@ -132,7 +135,10 @@ Keep lists tight (max ~12 each), most important first. Merge with what's already
     return false
   }
   const newestSummaryDate = summaries.map(s => s.startedAt || s.savedAt || '').filter(Boolean).sort().pop() || new Date().toISOString()
-  person.openLoops = (out.openLoops || []).filter(l => !referencesOldDate(l)).slice(0, 10)
+  const recentlyClosed = new Set((person.closedLoops || []).filter(c => (Date.now() - Date.parse(c.closedAt || 0)) / 86400000 < 45).map(c => String(c.loop).toLowerCase().trim()))
+  person.openLoops = (Array.isArray(out.openLoops) ? out.openLoops : []).filter(l => typeof l === 'string' && !referencesOldDate(l))
+    .filter(l => !recentlyClosed.has(String(l).toLowerCase().trim()))   // don't resurrect what the sweep just closed (audit #29)
+    .slice(0, 10)
   person.openLoopsMeta = Object.fromEntries(person.openLoops.map(l => [l, person.openLoopsMeta?.[l] || newestSummaryDate]))
   person.deep_summary = out.summary || person.deep_summary || ''
   person.enrichedAt = new Date().toISOString()

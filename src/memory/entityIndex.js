@@ -13,6 +13,7 @@
 import fs from 'fs'
 import path from 'path'
 import { homedir } from 'os'
+import { sanitizeForPrompt } from './promptSafety.js'
 
 const J = p => path.join(homedir(), '.junior', p)
 const read = (f, fb) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')) } catch { return fb } }
@@ -118,11 +119,11 @@ export function assembleEntity({ key, kind }) {
   const rich = read(J('memory/people.json'), {})[key]
   if (rich) {
     if (!rel) lines.push(rich.name || key)
-    if (rich.facts?.length) lines.push(`facts: ${rich.facts.slice(0, 3).map(f => String(f).slice(0, 90)).join('; ')}`)
+    if (rich.facts?.length) lines.push(`facts: ${rich.facts.slice(0, 3).map(f => sanitizeForPrompt(f, 90)).join('; ')}`)
     // only FRESH loops, quoted with age — the stale ones were lifecycled out, don't resurrect them here
     const loops = (rich.openLoops || []).filter(l => daysSince(rich.openLoopsMeta?.[l]) <= 21).slice(0, 2)
-    if (loops.length) lines.push(`open with them: ${loops.map(l => String(l).slice(0, 80)).join('; ')}`)
-    const ds = String(rich.deep_summary || '').split(/(?<=[.!?])\s/)[0].slice(0, 140)
+    if (loops.length) lines.push(`open with them: ${loops.map(l => sanitizeForPrompt(l, 80)).join('; ')}`)
+    const ds = sanitizeForPrompt(String(rich.deep_summary || '').split(/(?<=[.!?])\s/)[0], 140)
     if (ds) lines.push(ds)
   }
   // thin saved-contact store — a person "known by name only" often has a phone number here, so the

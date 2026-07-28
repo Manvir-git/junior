@@ -139,7 +139,7 @@ export function updatePattern(type, id, updates) {
     const promoted = { ...arr[idx] }
     patterns.forming = patterns.forming.filter(p => p.id !== id)
     const confirmedArr = patterns.confirmed ?? []
-    promoted.id = `p${confirmedArr.length + 1}`
+    promoted.id = `p${Date.now().toString(36)}`   // monotonic — length-based ids collided after array shrink (audit)
     promoted.promoted_from = id
     promoted.promoted_at = now()
     confirmedArr.push(promoted)

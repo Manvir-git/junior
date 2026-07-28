@@ -81,7 +81,7 @@ async function loadContext(categories = [], query = '') {
         || Object.keys(data).find(k => canonKey(k).startsWith(canonKey(keyName)))
       context[cat] = matchedKey ? data[matchedKey] : null
     } else {
-      if (!index[cat]) continue
+      if (!index[cat]) { context[cat] = `unknown category — available: ${Object.keys(index).join(', ')}`; continue }
       const filePath = path.join(MEMORY_FACTS_DIR, path.basename(index[cat].file))
       const data = await readMemoryFile(filePath)
       if (!query) {
@@ -99,7 +99,12 @@ function extractRelevant(memoryData, query) {
   if (!query || Object.keys(memoryData).length === 0) return memoryData
   const queryLower = query.toLowerCase()
   const keys = Object.keys(memoryData)
-  const directMatches = keys.filter(k => queryLower.includes(k.toLowerCase()))
+  // WORD-boundary match — substring matching made 'age' fire inside 'message', 'dob' inside 'adobe' (audit #54)
+  const qTokens = new Set(queryLower.split(/[^a-z0-9]+/).filter(Boolean))
+  const directMatches = keys.filter(k => {
+    const kt = k.toLowerCase().split('_').filter(Boolean)
+    return kt.every(t => qTokens.has(t)) || qTokens.has(k.toLowerCase())
+  })
   if (directMatches.length > 0) {
     return directMatches.reduce((acc, k) => { acc[k] = memoryData[k]; return acc }, {})
   }

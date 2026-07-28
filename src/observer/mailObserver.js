@@ -82,7 +82,7 @@ export async function runMailObservation() {
     const employed = realOffice.length > 0 || out.incomeSignals.length > 0
     writeFact('personal', 'employment_signal',
       employed
-        ? `Mail shows possible income/office signals: ${[...realOffice, ...out.incomeSignals].map(m => m.subject).slice(0, 3).join(' | ')} — ask the user, this may contradict "unemployed".`
+        ? `Mail shows possible income/office signals from: ${[...new Set([...realOffice, ...out.incomeSignals].map(m => String(m.from || m.sender || '').replace(/^.*@/, '') || 'unknown-sender'))].slice(0, 3).join(', ')} (${realOffice.length + out.incomeSignals.length} mails) — ask the user, this may contradict "unemployed".`
         : `Mail corroborates unemployed: no payroll/salary/offer-letter mails in 90 days, no income signals in the recent inbox (checked ${new Date().toISOString().slice(0, 10)}).`,
       { source: 'observed', confidence: 0.8, ttl_days: 30 })
     console.log(`[mailObs] ${recent.length} scanned — subs:${out.subscriptions.length} orders:${out.recentOrders.length} income:${out.incomeSignals.length + officeProbe.length} jobSearch:${out.jobSearch}`)

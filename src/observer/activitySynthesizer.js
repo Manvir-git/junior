@@ -421,8 +421,17 @@ Reply ONLY as JSON: ${replyFormat}`
 
 async function saveChatSummary(contact, app, summary, tone, rawContent) {
   try {
+    // Reject junk "contacts" before they pollute the people store (audit #4: screen-scrape artifacts,
+    // app names, and the user HIMSELF were being minted as people).
+    const cname = String(contact || '').trim()
+    const APP_NAMES = /^(whatsapp|instagram|imessage|messages|telegram|snapchat|status|broadcast|notifications?|settings|general)$/i
+    if (cname.length < 2 || APP_NAMES.test(cname) || /^[\d\s+()-]+$/.test(cname)) return
+    try {
+      const prof = JSON.parse(fs.readFileSync(path.join(homedir(), '.junior', 'profile.json'), 'utf8'))
+      if (prof?.name && cname.toLowerCase().includes(String(prof.name).toLowerCase().split(' ')[0])) return   // never mint the owner as a contact
+    } catch {}
     const people = JSON.parse(fs.readFileSync(MEMORY_FILES.PEOPLE, 'utf8'))
-    const key = contact.toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').slice(0, 20)
+    const key = cname.toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').slice(0, 20)
 
     if (!people[key]) people[key] = { name: contact, source: 'observed', first_seen: new Date().toISOString() }
 

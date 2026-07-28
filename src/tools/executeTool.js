@@ -792,7 +792,10 @@ async function dispatchTool(name, args, userId) {
 
     case 'deleteMemory': {
       // Whole-entry forgets are irreversible — confirm first. Single-field deletes stay instant.
-      if (!args.field) {
+      // Gate covers the bypasses too (audit #50): field:'value' IS a whole-entry delete downstream,
+      // and a self-key call (key='manvir', field=<real key>) unpacks to one inside deleteMemory.
+      const wholeEntry = !args.field || args.field === 'value' || /^(manvir|me|my|self|user)$/i.test(String(args.key || '').trim())
+      if (wholeEntry) {
         const { setPendingConfirm } = await import('./confirmAction.js')
         setPendingConfirm({ kind: 'deleteMemory', args, question: `I'll forget everything I have under "${args.key}" — that can't be undone. Sure?` })
         return `I'll forget everything I have under "${args.key}" — that can't be undone. Sure? (yes / no)`

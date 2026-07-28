@@ -33,7 +33,13 @@ export function resolvePersonKey(rawKey, people = {}) {
   const raw = String(rawKey || '').toLowerCase()
   if (!raw || isPhoneKey(raw)) return rawKey
   const aliases = loadAliases()
-  if (aliases[raw]) return aliases[raw]
+  if (aliases[raw]) {
+    // chase chains (a→b, b→c) to a fixpoint with a cycle guard; a dangling canonical (points at a key
+    // that no longer exists anywhere) is treated as invalid and re-resolved (audit #15)
+    let cur = aliases[raw]; const seen = new Set([raw])
+    while (aliases[cur] && !seen.has(cur)) { seen.add(cur); cur = aliases[cur] }
+    if (people[cur] || cur === aliases[raw]) return cur
+  }
   const keys = Object.keys(people)
   // 1) prefix: an existing key K where raw starts with K + "_" — but not across a relation-tag conflict.
   const prefixHit = keys
@@ -74,11 +80,11 @@ const mergeArr = (a, b) => {
 // which was one of the stale-loop resurrection paths (audit #8/#10).
 export function mergePersonInto(canonical = {}, source = {}) {
   const out = { ...canonical }
-  out.facts = mergeArr(canonical.facts, source.facts)
-  out.openLoops = mergeArr(canonical.openLoops, source.openLoops)
-  out.interests = mergeArr(canonical.interests, source.interests)
-  out.expertise = mergeArr(canonical.expertise, source.expertise)
-  out.memories = mergeArr(canonical.memories, source.memories)
+  out.facts = mergeArr(canonical.facts, source.facts).slice(0, 15)
+  out.openLoops = mergeArr(canonical.openLoops, source.openLoops).slice(0, 10)
+  out.interests = mergeArr(canonical.interests, source.interests).slice(0, 12)
+  out.expertise = mergeArr(canonical.expertise, source.expertise).slice(0, 12)
+  out.memories = mergeArr(canonical.memories, source.memories).slice(0, 15)
   out.openLoopsMeta = { ...(source.openLoopsMeta || {}), ...(canonical.openLoopsMeta || {}) }
   for (const l of out.openLoops) if (!out.openLoopsMeta[l]) out.openLoopsMeta[l] = new Date().toISOString()
   out.closedLoops = mergeArr(canonical.closedLoops, source.closedLoops).slice(-20)

@@ -2,6 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import { homedir } from 'os'
 import { fileURLToPath } from 'url'
+import { writeJsonAtomic } from '../utils/atomicWrite.js'
 
 const JUNIOR_DIR    = path.join(homedir(), '.junior')
 const EVENTS_FILE   = path.join(JUNIOR_DIR, 'mobile_events.jsonl')
@@ -279,7 +280,7 @@ function updateRoutineFromPings() {
       home: places[Object.keys(places).find(k => places[k].label === 'home')]?.name || null,
       last_updated: new Date().toISOString(),
     }
-    fs.writeFileSync(SCHEDULE_FILE, JSON.stringify(schedule, null, 2))
+    writeJsonAtomic(SCHEDULE_FILE, schedule)
   } catch {}
 }
 
@@ -303,7 +304,7 @@ function updateRoutineFromEvents() {
     if (!schedule.routine) schedule.routine = {}
     schedule.routine.typical = { ...schedule.routine.typical, ...typical }
     schedule.routine.last_updated = new Date().toISOString()
-    fs.writeFileSync(SCHEDULE_FILE, JSON.stringify(schedule, null, 2))
+    writeJsonAtomic(SCHEDULE_FILE, schedule)
   } catch {}
 }
 

@@ -12,6 +12,7 @@ import { resolveSleep } from '../utils/sleepResolver.js'
 import { knowledgeSummary } from '../memory/knowledgeIndex.js'
 import { getActiveHabitGoals, renderHabitGoals } from '../memory/habitGoals.js'
 import { activeProjects, renderProjects } from '../memory/projects.js'
+import { sanitizeForPrompt as _sanitizePP } from '../memory/promptSafety.js'
 import { getActivePersona, renderPersonaBlock, personaVoiceLine } from '../config/personas.js'
 import { getTopContacts as _getTopContactsUncached } from '../observer/contactRecency.js'
 import { kinshipGlossaryLine } from '../family/kinship.js'
@@ -59,10 +60,12 @@ function loadJuniorMemory() {
 }
 
 function loadRoutine() {
+  // Single source: the RUNTIME schedule store (routineObserver + mobileEvents both write here now).
+  // The old repo-relative copy is frozen/purged — reading it served a routine that contradicted
+  // reality (audit #1 routine split-brain) and leaked PII into git (audit #5).
   try {
-    const f = fileURLToPath(new URL('../memory/schedule.json', import.meta.url))
-    const s = JSON.parse(readFileSync(f, 'utf8'))
-    return s.routine || null
+    const s = JSON.parse(readFileSync(path.join(homedir(), '.junior', 'memory', 'facts', 'schedule.json'), 'utf8'))
+    return s.routine?.value || s.routine || null
   } catch { return null }
 }
 
@@ -248,16 +251,16 @@ function getRelationshipContext() {
       const rm = lookupRich(c.name)
       if (rm && (i < 3 || rm.pinned === true || rm.pinned === 'true')) {
         const ds = String(rm.deep_summary || '').split(/(?<=[.!?])\s/)[0].slice(0, 160)
-        if (ds) parts.push(`about them: ${ds}`)
+        if (ds) parts.push(`about them: ${_sanitizePP(ds)}`)
         // Date the loop from its birth stamp (lifecycleSweep) — a loop quoted WITH its age can't
         // masquerade as current; loops past the sweep's max age are simply not quoted.
         if (rm.openLoops?.[0]) {
           const loop = String(rm.openLoops[0])
           const born = rm.openLoopsMeta?.[loop]
           const ageDays = born ? Math.round((Date.now() - Date.parse(born)) / 86400000) : null
-          if (ageDays == null || ageDays <= 21) parts.push(`STILL OPEN with them${ageDays > 2 ? ` (from ~${ageDays}d ago)` : ''}: ${loop.slice(0, 120)}`)
+          if (ageDays == null || ageDays <= 21) parts.push(`STILL OPEN with them${ageDays > 2 ? ` (from ~${ageDays}d ago)` : ''}: ${_sanitizePP(loop.slice(0, 120))}`)
         }
-        if (Array.isArray(rm.interests) && rm.interests.length) parts.push(`cares about: ${rm.interests.slice(0, 2).map(x => String(x).slice(0, 55)).join('; ')}`)
+        if (Array.isArray(rm.interests) && rm.interests.length) parts.push(`cares about: ${rm.interests.slice(0, 2).map(x => _sanitizePP(String(x).slice(0, 55))).join('; ')}`)
       }
       return parts.join(', ')
     })

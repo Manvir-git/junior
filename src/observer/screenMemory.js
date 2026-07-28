@@ -28,8 +28,10 @@ const SCRUB_PATTERNS = [
   /\bAKIA[A-Z0-9]{16}\b/g,                                    // AWS
   /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g,                          // GitHub tokens
   /\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+/g, // JWTs
-  /\b(password|passwd|pwd)\s*[:=]\s*\S+/gi,
-  /\b(otp|code)\s*(?:is|:)?\s*\d{4,8}\b/gi,
+  /\b(password|passwd|pwd|passcode|pin)\s*(?:is|was|[:=])?\s*\S+/gi,
+  /\b(otp|code|verification|one[- ]?time)\b[^\n]{0,24}\b\d{4,8}\b/gi,   // word...digits either side
+  /\b\d{4,8}\b(?=[^\n]{0,24}\b(otp|code|verification|one[- ]?time|password|pin)\b)/gi,
+  /\b(cvv|cvc|security\s+code)\s*(?:is|[:=])?\s*\d{3,4}\b/gi,
 ]
 function scrub(text) {
   let t = String(text || '')

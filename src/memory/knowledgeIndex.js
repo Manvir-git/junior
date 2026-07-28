@@ -30,8 +30,15 @@ export function topicKey(s) {
 }
 
 // ── Persistence (atomic) ───────────────────────────────────────────────────────
+let _kCache = null, _kMtime = 0
 export function loadKnowledge() {
-  try { return JSON.parse(fs.readFileSync(STORE, 'utf8')) } catch { return {} }
+  // mtime-cached — this file is ~14MB and was JSON.parsed synchronously inside EVERY prompt build (audit #46)
+  try {
+    const m = fs.statSync(STORE).mtimeMs
+    if (_kCache && m === _kMtime) return _kCache
+    _kCache = JSON.parse(fs.readFileSync(STORE, 'utf8')); _kMtime = m
+    return _kCache
+  } catch { return _kCache || {} }
 }
 export function saveKnowledge(idx) {
   try {

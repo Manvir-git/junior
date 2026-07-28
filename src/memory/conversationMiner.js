@@ -79,13 +79,13 @@ export async function extractFactsFromConversation(texts) {
     .filter(t => t.length >= 8 && !IS_COMMAND.test(t) && !IS_QUESTION.test(t))
   if (!clean.length) return []
   const convo = clean.slice(-MAX_MSGS).map(t => `- ${t}`).join('\n')
-  let facts
+  let facts   // null = LLM failure (caller must NOT advance the watermark); [] = genuinely nothing
   try {
     facts = parseFacts(await callOllama([
       { role: 'system', content: EXTRACT_SYSTEM },
       { role: 'user', content: `Messages from Manvir:\n${convo}\n\nReturn the JSON array of durable facts.` },
     ]))
-  } catch { return [] }
+  } catch { return null }   // LLM failure ≠ "no facts" — caller must NOT advance the watermark (audit #6)
   const out = []
   for (const f of facts) {
     if (!f || !f.category || !f.key || f.value === undefined || f.value === null) continue
@@ -123,6 +123,7 @@ export async function mineConversationFacts({ force = false } = {}) {
   if (!batch.length) { writeState({ lastMinedTs: newestTs }); return { scanned: 0, written: 0 } }
 
   const facts = await extractFactsFromConversation(batch.map(m => m.text))
+  if (facts === null) { console.warn('[miner] extraction failed — watermark NOT advanced, will retry'); return { scanned: batch.length, failed: true } }
 
   let written = 0, skipped = 0
   for (const { category, key, value } of facts) {

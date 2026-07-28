@@ -26,7 +26,7 @@ function save(d) {
     writeJsonAtomic(FILE, d)   // unique tmp + .bak
   } catch (e) { console.error('[projects] save FAILED:', e.message) }   // never swallow a lost update silently
 }
-const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+const norm = s => String(s || '').toLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()   // unicode-aware — Punjabi/Hindi names must not collapse to '' and merge (audit #34)
 const now = () => new Date().toISOString()
 const daysSince = iso => { const t = Date.parse(iso || ''); return Number.isFinite(t) ? (Date.now() - t) / 86400000 : Infinity }
 const idFor = name => norm(name).split(' ').slice(0, 4).join('-') || 'project'
@@ -110,10 +110,17 @@ export function activeProjects() { return load().projects.filter(p => p.status =
 export function allProjects() { return load().projects }
 /// Active work that hasn't moved in STALE_DAYS — the list Junior should proactively ask "still on this?"
 export function staleProjects() { return activeProjects().filter(p => daysSince(p.lastTouched) >= STALE_DAYS) }
-/// Entity-index seed: which projects a given person is attached to.
+/// Entity-index seed: which projects a given person is attached to (alias-aware, audit #26).
 export function projectsForPerson(personKey) {
-  const k = norm(personKey).replace(/\s+/g, '_')
-  return load().projects.filter(p => (p.people || []).includes(k))
+  const keys = new Set([norm(personKey).replace(/\s+/g, '_')])
+  try {
+    const aliases = JSON.parse(fs.readFileSync(path.join(homedir(), '.junior', 'memory', 'person_aliases.json'), 'utf8'))
+    for (const [raw, canon] of Object.entries(aliases)) {
+      if (keys.has(norm(canon).replace(/\s+/g, '_'))) keys.add(norm(raw).replace(/\s+/g, '_'))
+      if (keys.has(norm(raw).replace(/\s+/g, '_'))) keys.add(norm(canon).replace(/\s+/g, '_'))
+    }
+  } catch {}
+  return load().projects.filter(p => (p.people || []).some(x => keys.has(x)))
 }
 
 // One-line-per-project rendering for the system prompt, so Junior is AWARE of in-flight work every turn
