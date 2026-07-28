@@ -16,6 +16,34 @@ import { MODELS, OLLAMA_URL } from '../constants.js'
 
 const SHADOW_LOG = path.join(homedir(), '.junior', 'intent_shadow.jsonl')
 
+// DECISION CACHE — memoize the router's own CONFIDENT judgments, keyed by the normalized command.
+// Why: gemma under concurrent load (agentLoop hammering the same ollama) sometimes blows the 8s budget
+// and returns nothing, so a "tell me about X" that should open the InfoDeck falls through to a plain
+// chat reply — and it's non-deterministic (seen: chat / explainer / chat for the same phrase). Caching
+// the first confident classification makes every repeat instant AND stable, immune to that timeout
+// flapping. It is NOT a regex gate — it stores the ROUTER'S decision, so the router stays the authority.
+const CACHE_FILE = path.join(homedir(), '.junior', 'intent_cache.json')
+const CACHE_TTL = 30 * 24 * 3600e3
+const CACHE_MAX = 600
+let _cache = null
+const normCmd = s => String(s).toLowerCase().trim().replace(/[?.!]+$/, '').replace(/\s+/g, ' ')
+function loadCache() { if (_cache) return _cache; try { _cache = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8')) } catch { _cache = {} } return _cache }
+function cacheGet(command) {
+  const e = loadCache()[normCmd(command)]
+  return (e && Date.now() - e.at < CACHE_TTL) ? e : null
+}
+function cachePut(command, r) {
+  try {
+    const c = loadCache()
+    c[normCmd(command)] = { capability: r.capability, confidence: r.confidence, params: r.params || {}, at: Date.now() }
+    const keys = Object.keys(c)
+    if (keys.length > CACHE_MAX) {   // evict oldest beyond the cap
+      keys.map(k => [k, c[k].at]).sort((a, b) => a[1] - b[1]).slice(0, keys.length - CACHE_MAX).forEach(([k]) => delete c[k])
+    }
+    fs.writeFileSync(CACHE_FILE, JSON.stringify(c))
+  } catch {}
+}
+
 // THE CAPABILITY REGISTRY — plain-language descriptions. Adding a capability = one entry here, not a
 // regex gate. Keep ids stable (the log/metrics key on them).
 export const CAPABILITIES = [
@@ -41,6 +69,7 @@ export const CAPABILITIES = [
   { id: 'memory_recall',    desc: 'Recall PAST conversations or what the user has been studying/reading: "what did we talk about", "what have I been learning".' },
   { id: 'people_query',     desc: 'Anything about a specific PERSON the user knows — facts, or a KINSHIP/relationship question ("what do you know about Karam", "how is Amrit related to me", "who is X to me"). Relationship questions in Hindi/Punjabi ("Amrit meri kii lagdi aa", "X kaun lagta hai mera") are this, not general_chat.' },
   { id: 'news',             desc: 'Get news/headlines on a topic or in general.' },
+  { id: 'explainer',        desc: 'Explain/introduce a TOPIC, place, thing, or concept the user wants to SEE laid out (a rich briefing with pictures), not just a one-line answer: "tell me about the Eiffel Tower", "what is quantum computing", "give me a rundown on the Renaissance". A person the user personally knows is people_query, not this.' },
   { id: 'research',         desc: 'Deep, multi-source research or planning: "research the best laptops under 80k", "compare X and Y", "plan a 3-day trip".' },
   { id: 'plan_task',        desc: 'A multi-step LOCAL/computer task — files, compute, run a command, chain actions: "write X to a file then show me", "make a QR code", "screenshot and save it".' },
   { id: 'reasoning_advice', desc: 'A judgment/recommendation needing reasoning about the user\'s real context: "should I go for a run now?", "what should I eat?", "is it a good time to head out?".' },
@@ -63,7 +92,18 @@ function resolveCapability(raw) {
   return byName ? byName.id : null
 }
 
-export async function classifyIntent(command, { context = '' } = {}) {
+// SYNCHRONOUS cache-only peek — no ollama, no await. Returns a prior CONFIDENT decision or null. Lets a
+// caller decide (before spinning up the expensive reply path) whether a repeat command already has a
+// known intent — e.g. to serve a warm larder card instantly without running the agent loop at all.
+export function peekIntent(command) {
+  const c = cacheGet(command)
+  return (c && c.confidence >= 0.7) ? { capability: c.capability, confidence: c.confidence, params: c.params || {}, cached: true } : null
+}
+
+export async function classifyIntent(command, { context = '', noCache = false } = {}) {
+  // A prior CONFIDENT classification of this exact phrasing wins instantly — no ollama round-trip, so
+  // it can't time out under load. (Context-sensitive callers pass noCache to force a fresh look.)
+  if (!noCache && !context) { const c = cacheGet(command); if (c) return { ...c, cached: true } }
   const menu = CAPABILITIES.map((c, i) => `${i + 1}. ${c.id} — ${c.desc}`).join('\n')
   const prompt = `You are Junior's intent router. Pick the ONE capability that should handle the user's command, from this fixed list:\n${menu}\n\nThe command may be in English, Hindi, Punjabi, or a mix — classify by MEANING, not surface words or language. Do not fall back to general_chat just because a command is in Hindi/Punjabi; translate it first, then match.\n\n${context ? `Recent context: ${context}\n\n` : ''}User command: "${command}"\n\nReply with ONLY JSON, no other text. "capability" MUST be the exact id text (e.g. "device_query"), NOT its number:\n{"capability":"<exact id from the list>","confidence":<0.0-1.0 how sure you are>,"params":{<a few key extracted values, e.g. site, title, person, amount>}}\nIf nothing fits, use "general_chat".`
   try {
@@ -75,7 +115,10 @@ export async function classifyIntent(command, { context = '' } = {}) {
     const txt = stripThought(((await r.json()).response || ''))
     const j = JSON.parse(txt.slice(txt.indexOf('{'), txt.lastIndexOf('}') + 1))
     const cap = resolveCapability(j.capability)
-    return { capability: cap || 'general_chat', confidence: typeof j.confidence === 'number' ? j.confidence : 0.5, params: j.params || {}, offMenu: cap ? null : j.capability }
+    const result = { capability: cap || 'general_chat', confidence: typeof j.confidence === 'number' ? j.confidence : 0.5, params: j.params || {}, offMenu: cap ? null : j.capability }
+    // Memoize only CONFIDENT, on-menu decisions — never cache a timeout/error or a low-confidence guess.
+    if (!context && cap && result.confidence >= 0.7) cachePut(command, result)
+    return result
   } catch (e) { return { capability: 'error', confidence: 0, params: {}, error: String(e?.message || e) } }
 }
 

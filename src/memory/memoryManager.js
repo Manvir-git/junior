@@ -1,6 +1,7 @@
 import fs from 'fs'
 import path from 'path'
 import { homedir } from 'os'
+import { writeJsonAtomic } from '../utils/atomicWrite.js'
 
 const JUNIOR_DIR   = path.join(homedir(), '.junior')
 const MEMORY_DIR   = path.join(JUNIOR_DIR, 'memory')
@@ -13,9 +14,7 @@ function now() {
 }
 
 function atomicWrite(filePath, data) {
-  const tmp = filePath + '.tmp'
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2))
-  fs.renameSync(tmp, filePath)
+  writeJsonAtomic(filePath, JSON.stringify(data, null, 2))
 }
 
 function getByDotPath(obj, dotPath) {

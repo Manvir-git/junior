@@ -21,12 +21,17 @@ fss.mkdirSync(CACHE, { recursive: true })
 
 const hdJobs = new Set()
 
-function pruneCache(keep = 5) {
+function pruneCache(keepBytes = 2 * 1024 ** 3) {
+  // Budget by SIZE, not count — one 4K tour can be 3GB+ on its own. Newest kept first.
   try {
     const files = fss.readdirSync(CACHE).filter(f => f.endsWith('.mp4'))
-      .map(f => ({ f, t: fss.statSync(path.join(CACHE, f)).mtimeMs }))
+      .map(f => { const s = fss.statSync(path.join(CACHE, f)); return { f, t: s.mtimeMs, size: s.size } })
       .sort((a, b) => b.t - a.t)
-    for (const { f } of files.slice(keep)) fss.unlinkSync(path.join(CACHE, f))
+    let used = 0
+    for (const { f, size } of files) {
+      used += size
+      if (used > keepBytes) fss.unlinkSync(path.join(CACHE, f))
+    }
   } catch {}
 }
 
@@ -37,6 +42,9 @@ function startHdDownload(pageUrl, id) {
   const out = path.join(CACHE, `${id}.tmp.mp4`)
   const args = ['-f', 'bv*[height<=1080][vcodec^=avc]+ba[ext=m4a]/b',
                 '--merge-output-format', 'mp4', '--ffmpeg-location', FFMPEG_DIR,
+                // moov up front: the Mac hot-swaps to this file over HTTP mid-playback — with the
+                // atom at the end AVFoundation must fetch the tail first before a frame renders.
+                '--postprocessor-args', 'Merger+ffmpeg_o:-movflags +faststart',
                 '--no-playlist', '-o', out, pageUrl]
   const child = spawn(YTDLP, args, { stdio: 'ignore' })
   child.on('exit', code => {
@@ -51,16 +59,17 @@ function startHdDownload(pageUrl, id) {
   })
 }
 
-export async function resolveVideo(query) {
+export async function resolveVideo(query, opts = {}) {
   if (!YTDLP) return null
   try {
     const { stdout } = await run(YTDLP,
-      ['--print', 'title', '--print', 'webpage_url', '--print', 'urls',
+      ['--print', 'title', '--print', 'webpage_url', '--print', 'duration', '--print', 'urls',
        '-f', 'b[height<=1080]/b', '--no-playlist', `ytsearch1:${query}`],
       { timeout: 30000 })
     const lines = stdout.trim().split('\n').filter(Boolean)
-    if (lines.length >= 3 && /^https?:/.test(lines[2])) {
-      const [title, page, stream] = lines
+    if (lines.length >= 4 && /^https?:/.test(lines[3])) {
+      const [title, page, durRaw, stream] = lines
+      const duration = Number(durRaw) || 0
       const id = crypto.createHash('sha1').update(page).digest('hex').slice(0, 12)
       const cached = path.join(CACHE, `${id}.mp4`)
       if (fss.existsSync(cached)) {
@@ -68,8 +77,12 @@ export async function resolveVideo(query) {
         return { stream: `http://127.0.0.1:4521/videofile/${id}.mp4`, hdUrl: null,
                  title, page, at: Date.now() }
       }
-      startHdDownload(page, id)
-      return { stream, hdUrl: `http://127.0.0.1:4521/videofile/${id}.mp4`,
+      // HD is worth a background download for normal videos — NOT for hour-long ambience
+      // (a single 4K walking tour merged to 3.1GB), and NOT for news-story clips (opts.hd=false):
+      // those are glanceable, so 360p keeps disk + fetch cheap.
+      const wantHd = opts.hd !== false && duration > 0 && duration <= 25 * 60
+      if (wantHd) startHdDownload(page, id)
+      return { stream, hdUrl: wantHd ? `http://127.0.0.1:4521/videofile/${id}.mp4` : null,
                title, page, at: Date.now() }
     }
   } catch (e) { console.warn('[videoPlay] resolve failed', e.message?.slice(0, 80)) }

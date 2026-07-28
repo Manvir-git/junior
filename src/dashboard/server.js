@@ -430,6 +430,9 @@ app.post('/api/memory/update', async (req, res) => {
     }
 
     const entry = writeFact(file, key, value, { source: 'dashboard' })
+    // Never claim success for a write the store deflected — the silent-swallow made the UI lie.
+    if (!entry) return res.status(500).json({ success: false, message: 'store unreadable — write refused' })
+    if (entry.deflected) return res.status(409).json({ success: false, message: `edit rejected (${entry.reason})`, entry })
     res.json({ success: true, entry })
   } catch (err) {
     res.status(500).json({ success: false, message: err.message })

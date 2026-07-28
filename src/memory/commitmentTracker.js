@@ -4,6 +4,7 @@ import os from 'os'
 import crypto from 'crypto'
 import { resolveDue } from './timeContext.js'
 import { MODELS } from '../constants.js'
+import { writeJsonAtomic } from '../utils/atomicWrite.js'
 
 const COMMITMENTS_FILE  = path.join(os.homedir(), '.junior', 'commitments.jsonl')
 const STATE_FILE        = path.join(os.homedir(), '.junior', 'commitment_state.json')
@@ -22,9 +23,7 @@ function loadState() {
 
 function saveState(state) {
   try {
-    const tmp = STATE_FILE + '.tmp'
-    fs.writeFileSync(tmp, JSON.stringify(state))
-    fs.renameSync(tmp, STATE_FILE)
+    writeJsonAtomic(STATE_FILE, JSON.stringify(state))
   } catch {}
 }
 

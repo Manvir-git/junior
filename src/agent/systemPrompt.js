@@ -11,6 +11,7 @@ import { fmtDuration } from '../utils/duration.js'
 import { resolveSleep } from '../utils/sleepResolver.js'
 import { knowledgeSummary } from '../memory/knowledgeIndex.js'
 import { getActiveHabitGoals, renderHabitGoals } from '../memory/habitGoals.js'
+import { activeProjects, renderProjects } from '../memory/projects.js'
 import { getActivePersona, renderPersonaBlock, personaVoiceLine } from '../config/personas.js'
 import { getTopContacts as _getTopContactsUncached } from '../observer/contactRecency.js'
 import { kinshipGlossaryLine } from '../family/kinship.js'
@@ -248,7 +249,14 @@ function getRelationshipContext() {
       if (rm && (i < 3 || rm.pinned === true || rm.pinned === 'true')) {
         const ds = String(rm.deep_summary || '').split(/(?<=[.!?])\s/)[0].slice(0, 160)
         if (ds) parts.push(`about them: ${ds}`)
-        if (rm.openLoops?.[0]) parts.push(`STILL OPEN with them: ${String(rm.openLoops[0]).slice(0, 120)}`)
+        // Date the loop from its birth stamp (lifecycleSweep) — a loop quoted WITH its age can't
+        // masquerade as current; loops past the sweep's max age are simply not quoted.
+        if (rm.openLoops?.[0]) {
+          const loop = String(rm.openLoops[0])
+          const born = rm.openLoopsMeta?.[loop]
+          const ageDays = born ? Math.round((Date.now() - Date.parse(born)) / 86400000) : null
+          if (ageDays == null || ageDays <= 21) parts.push(`STILL OPEN with them${ageDays > 2 ? ` (from ~${ageDays}d ago)` : ''}: ${loop.slice(0, 120)}`)
+        }
         if (Array.isArray(rm.interests) && rm.interests.length) parts.push(`cares about: ${rm.interests.slice(0, 2).map(x => String(x).slice(0, 55)).join('; ')}`)
       }
       return parts.join(', ')
@@ -685,12 +693,24 @@ ADAPT TO HIM, DON'T NANNY. His own behaviour is data: if he goes out at night, h
     } catch {}
     try {
       const ws = JSON.parse(readFileSync(path.join(JUNIOR_DIR, 'watch_state.json'), 'utf8'))
-      if (ws.active) lines.push(`RIGHT NOW he's ${Math.round((Date.now() - new Date(ws.since).getTime()) / 60000)}+ min into ${ws.platform}${ws.title ? ` — "${ws.title}"` : ''}. Don't pull him out of it.`)
+      // COARSE minutes (30-min buckets) — the exact per-minute counter sat in the KV-cache-STABLE
+      // prefix, so every turn while he watched re-prefilled the whole prompt (~10s, audit #27).
+      if (ws.active) {
+        const mins = Math.round((Date.now() - new Date(ws.since).getTime()) / 60000)
+        const coarse = mins < 30 ? 'a while' : mins < 60 ? 'over half an hour' : mins < 120 ? 'over an hour' : `${Math.floor(mins / 60)}+ hours`
+        lines.push(`RIGHT NOW he's ${coarse} into ${ws.platform}${ws.title ? ` — "${ws.title}"` : ''}. Don't pull him out of it.`)
+      }
     } catch {}
     // Habits he TOLD you he's working on — help him toward them, align your advice, never undermine them.
     try {
       const goals = getActiveHabitGoals()
       if (goals.length) lines.push(`He is actively working on (he asked you to help — support these, remind/adjust, never undercut): ${renderHabitGoals(goals).join(' · ')}`)
+    } catch {}
+    // Projects/goals in flight — the WORK he's on. A flagged (untouched) one means Junior should ASK if
+    // it's still live rather than assume; that lifecycle is what stops memory from quoting dead loops.
+    try {
+      const projs = activeProjects()
+      if (projs.length) lines.push(`Projects & goals in flight (track/reference these; if one is flagged untouched, ask whether it's still on, done, or dropped — don't assume): ${renderProjects(projs).join(' · ')}`)
     } catch {}
     const pat = m.patterns ?? {}
     const rhythm = []
@@ -822,7 +842,7 @@ ${_greetExamples}
     // one Today-So-Far branch; when that branch didn't fire, Junior claimed "no weather info"
     // while a 12-minute-old reading sat in state (real-command battery, 2026-07-17).
     try {
-      const wx = JSON.parse(readFileSync(join(homedir(), '.junior', 'weather_cache.json'), 'utf8'))
+      const wx = JSON.parse(readFileSync(path.join(homedir(), '.junior', 'weather_cache.json'), 'utf8'))   // was bare join() — ReferenceError silently killed this line since 07-17 (audit #26)
       if (wx?.temp_C != null && Date.now() - new Date(wx.fetchedAt).getTime() < 2 * 3600000) {
         parts.push(`Weather now: ${wx.temp_C}°C (feels ${wx.feelsLike_C ?? wx.temp_C}°C), ${wx.weatherDesc}${wx.uvIndex >= 7 ? `, UV high (${Math.round(wx.uvIndex)})` : ''}`)
       }

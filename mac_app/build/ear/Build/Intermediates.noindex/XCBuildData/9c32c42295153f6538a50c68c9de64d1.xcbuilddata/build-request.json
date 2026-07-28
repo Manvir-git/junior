@@ -1,0 +1,65 @@
+{
+  "buildCommand" : {
+    "command" : "build",
+    "skipDependencies" : false,
+    "style" : "buildOnly"
+  },
+  "configuredTargets" : [
+    {
+      "guid" : "2e62efb3dbdd2bc323469d2d3496a1b78795055a4c59af5a9071a9b9f1743cd8"
+    }
+  ],
+  "containerPath" : "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar.xcodeproj",
+  "continueBuildingAfterErrors" : false,
+  "dependencyScope" : "workspace",
+  "enableIndexBuildArena" : false,
+  "hideShellScriptEnvironment" : false,
+  "parameters" : {
+    "action" : "build",
+    "activeArchitecture" : "arm64",
+    "activeRunDestination" : {
+      "disableOnlyActiveArch" : false,
+      "hostTargetedPlatform" : null,
+      "platform" : "macosx",
+      "sdk" : "macosx26.5",
+      "sdkVariant" : "macos",
+      "supportedArchitectures" : [
+        "arm64e",
+        "arm64",
+        "x86_64"
+      ],
+      "targetArchitecture" : "arm64"
+    },
+    "arenaInfo" : {
+      "buildIntermediatesPath" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex",
+      "buildProductsPath" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Products",
+      "derivedDataPath" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear",
+      "indexDataStoreFolderPath" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Index.noindex/DataStore",
+      "indexEnableDataStore" : true,
+      "indexPCHPath" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Index.noindex/PrecompiledHeaders",
+      "pchPath" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/PrecompiledHeaders"
+    },
+    "configurationName" : "Debug",
+    "overrides" : {
+      "commandLine" : {
+        "table" : {
+
+        }
+      },
+      "synthesized" : {
+        "table" : {
+          "ACTION" : "build",
+          "ENABLE_PREVIEWS" : "NO",
+          "ENABLE_XOJIT_PREVIEWS" : "YES",
+          "ONLY_ACTIVE_ARCH" : "YES"
+        }
+      }
+    }
+  },
+  "schemeCommand" : "launch",
+  "showNonLoggedProgress" : true,
+  "useDryRun" : false,
+  "useImplicitDependencies" : true,
+  "useLegacyBuildLocations" : false,
+  "useParallelTargets" : true
+}

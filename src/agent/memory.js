@@ -3,7 +3,7 @@ import { readFileSync } from 'fs'
 import path from 'path'
 import { FILES, MEMORY_FILES, MEMORY_FACTS_DIR } from '../constants.js'
 import { getProtectedKeys } from '../memory/behavioral/schema.js'
-import { writeFact, validateFact, isProtectedKey, DEFAULT_TTL, canonKey, fuzzyMatchKey } from '../memory/factMemory.js'
+import { writeFact, validateFact, isProtectedKey, DEFAULT_TTL, canonKey, canonCategory, fuzzyMatchKey } from '../memory/factMemory.js'
 import { writeJsonAtomic } from '../utils/atomicWrite.js'
 import { MODELS } from '../constants.js'
 import { OLLAMA_URL } from '../constants.js'
@@ -126,8 +126,19 @@ async function addMemory(category, key, field, value) {
     return `Skipped — "${value}" looks like a command or transient note, not a durable fact.`
   }
   ;({ key, field } = unpackSelfKey(key, field))
+  // addMemory IS the explicit "remember this" tool — the one path that legitimately carries user-level
+  // trust. Flat facts route through writeFact so they get EVERY guard (closed categories, trust
+  // hierarchy, protected keys, blob protection, lock, atomic+backup) instead of bypassing them all.
+  if (field === 'value') {
+    const r = writeFact(category, key, value, { source: 'user' })
+    if (!r) return `NOT SAVED — the ${category} store is unreadable right now. Tell the user.`
+    if (r.deflected) return `NOT SAVED — "${key}" is protected (${r.reason}). Tell the user it wasn't changed.`
+    return `Saved ${canonCategory(category)}/${canonKey(key)} = "${String(value).slice(0, 80)}"`
+  }
+  const cat = canonCategory(category)                     // closed vocab on the blob path too
+  if (isProtectedKey(canonKey(field)) || isProtectedKey(canonKey(key))) return `NOT SAVED — "${key}.${field}" is a protected identity field.`
   const index = await readIndex()
-  const filePath = await ensureCategory(index, category)
+  const filePath = await ensureCategory(index, cat)
   const existing = await readMemoryFile(filePath)
   const existingKey = fuzzyMatchKey(Object.keys(existing), key) || canonKey(key)
 
@@ -138,8 +149,9 @@ async function addMemory(category, key, field, value) {
   const verb = existing[existingKey][field] !== undefined ? 'Updated' : 'Added'
   existing[existingKey][field] = value
   existing[existingKey].last_updated = nowIST()
+  if (!existing[existingKey].source) existing[existingKey].source = 'user'   // provenance stamp — trust guard needs it
   await writeMemoryFile(filePath, existing)
-  return `${verb} ${category}/${existingKey}.${field} = "${value}"`
+  return `${verb} ${cat}/${existingKey}.${field} = "${value}"`
 }
 
 async function updateMemory(category, key, field, value) {
@@ -181,6 +193,16 @@ async function deleteMemory(category, key, field = null) {
   }
   delete existing[existingKey]
   await writeMemoryFile(filePath, existing)
+  // CROSS-STORE FORGET (audit: fragmented forget = privacy bug) — deleting a PERSON from a facts file
+  // must also purge the rich people store, aliases, summaries, DM memory and semantic lines, or the
+  // person keeps being injected into every prompt from the stores this delete never touched.
+  if (category === 'people' || category === 'relationships') {
+    try {
+      const { forgetPersonEverywhere } = await import('../memory/forget.js')
+      const r = forgetPersonEverywhere(existingKey)
+      if (r.removedFrom?.length) return `Deleted ${category}/${existingKey} — and forgot them everywhere (${r.removedFrom.join(', ')})`
+    } catch (e) { console.warn('[memory] cross-store forget:', e.message) }
+  }
   return `Deleted ${category}/${existingKey} entirely`
 }
 
@@ -311,7 +333,10 @@ If no persistent fact, return exactly: []`,
       // c+d. writeFact with TTL
       try {
         const ttl_days = DEFAULT_TTL[fact.category] ?? 365
-        writeFact(fact.category, key, value, { source: 'user', ttl_days })
+        // source:'extracted' — this is a MODEL's guess from conversation, not the user's explicit word.
+        // Labeling it 'user' inverted the whole trust model (audit 2026-07-28): guesses outranked and
+        // overwrote genuinely user-stated facts. Provenance labels must tell the truth.
+        writeFact(fact.category, key, value, { source: 'extracted', confidence: 0.8, ttl_days })
         console.log(`[memory] saved ${fact.category}/${key}`)
         ops.push(`Saved ${fact.category}/${key} = "${String(value).slice(0, 60)}"`)
       } catch (err) {

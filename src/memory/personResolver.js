@@ -1,3 +1,4 @@
+import { writeJsonAtomic } from '../utils/atomicWrite.js'
 // personResolver.js — collapse the split-brain person keys. Junior's knowledge of a person was cut in
 // half: the CURATED key (e.g. "karam") holds the relation, while the SUMMARY-derived key ("karam_chd",
 // from the summary filename) holds the facts / openLoops / interests / deep_summary — and they were never
@@ -13,7 +14,7 @@ const PEOPLE = path.join(MEM, 'people.json')
 const ALIASES = path.join(MEM, 'person_aliases.json')
 
 function loadAliases() { try { return JSON.parse(fs.readFileSync(ALIASES, 'utf8')) } catch { return {} } }
-function saveAliases(a) { try { fs.writeFileSync(ALIASES, JSON.stringify(a, null, 2)) } catch {} }
+function saveAliases(a) { try { writeJsonAtomic(ALIASES, a) } catch {} }   // atomic — written from read paths in multiple processes
 const firstName = k => String(k || '').toLowerCase().split(/[_\s]/)[0]
 const phoneOf = e => e?.phone || e?.number || null
 
@@ -50,21 +51,37 @@ export function resolvePersonKey(rawKey, people = {}) {
   return rawKey
 }
 
+// Dedup key that works for OBJECT items too — String({}) is '[object Object]', which made every
+// memories object after the first "a duplicate" (audit #10: canonical people could never accumulate
+// more than their first memories). Objects key by their meaningful parts (date+note) or full JSON.
+const itemKey = x => {
+  if (x && typeof x === 'object') {
+    const parts = [x.date, x.note, x.value, x.text].filter(Boolean).join('|')
+    return (parts || JSON.stringify(x)).toLowerCase().trim()
+  }
+  return String(x).toLowerCase().trim()
+}
 const mergeArr = (a, b) => {
-  const seen = new Set((a || []).map(x => String(x).toLowerCase().trim()))
+  const seen = new Set((a || []).map(itemKey))
   const out = [...(a || [])]
-  for (const x of (b || [])) { const k = String(x).toLowerCase().trim(); if (k && !seen.has(k)) { seen.add(k); out.push(x) } }
+  for (const x of (b || [])) { const k = itemKey(x); if (k && !seen.has(k)) { seen.add(k); out.push(x) } }
   return out
 }
 
 // Fold a source (summary-keyed) entry's rich fields into the canonical entry. Keeps the canonical's
-// relation; unions the arrays; takes the richer deep_summary.
+// relation; unions the arrays; takes the richer deep_summary. Carries expertise, loop birth-stamps
+// (openLoopsMeta) and closedLoops — dropping the stamps re-aged every merged loop to "born today",
+// which was one of the stale-loop resurrection paths (audit #8/#10).
 export function mergePersonInto(canonical = {}, source = {}) {
   const out = { ...canonical }
   out.facts = mergeArr(canonical.facts, source.facts)
   out.openLoops = mergeArr(canonical.openLoops, source.openLoops)
   out.interests = mergeArr(canonical.interests, source.interests)
+  out.expertise = mergeArr(canonical.expertise, source.expertise)
   out.memories = mergeArr(canonical.memories, source.memories)
+  out.openLoopsMeta = { ...(source.openLoopsMeta || {}), ...(canonical.openLoopsMeta || {}) }
+  for (const l of out.openLoops) if (!out.openLoopsMeta[l]) out.openLoopsMeta[l] = new Date().toISOString()
+  out.closedLoops = mergeArr(canonical.closedLoops, source.closedLoops).slice(-20)
   out.relation = canonical.relation || source.relation || null
   out.name = canonical.name || source.name || null
   out.phone = phoneOf(canonical) || phoneOf(source) || null
@@ -89,7 +106,7 @@ export function reconcilePeople() {
     }
   }
   if (merged) {
-    try { fs.writeFileSync(PEOPLE + '.tmp', JSON.stringify(people, null, 2)); fs.renameSync(PEOPLE + '.tmp', PEOPLE) } catch {}
+    try { writeJsonAtomic(PEOPLE, JSON.stringify(people, null, 2)) } catch {}
   }
   return { merged, pairs }
 }

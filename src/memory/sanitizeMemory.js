@@ -13,7 +13,8 @@
 import fs from 'fs'
 import path from 'path'
 import { homedir } from 'os'
-import { isEpisodicLog } from './factMemory.js'
+import { isEpisodicLog, sourceTrust } from './factMemory.js'
+import { writeJsonAtomic } from '../utils/atomicWrite.js'
 
 const FACTS_DIR = path.join(homedir(), '.junior', 'memory', 'facts')
 
@@ -106,7 +107,11 @@ export function planSanitize(dir = FACTS_DIR) {
     for (const rawKey of Object.keys(data)) {
       const v = data[rawKey]
       if (v == null) { delete data[rawKey]; changes.push(`drop-null ${cat}.${rawKey}`); continue }
-      if (isExpired(v)) { delete data[rawKey]; changes.push(`expire ${cat}.${rawKey}`); continue }
+      // Explicit-user facts are NEVER heuristically deleted (audit medium: the episodic/garbage
+      // regexes were retroactively erasing facts the user literally asked Junior to remember).
+      const userStated = v && typeof v === 'object' && sourceTrust(v.source) >= 4
+      if (isExpired(v) && !userStated) { delete data[rawKey]; changes.push(`expire ${cat}.${rawKey}`); continue }
+      if (userStated) continue
       if (isGarbageFact(normalizeKey(rawKey), v)) { delete data[rawKey]; changes.push(`drop ${cat}.${rawKey}`); continue }
       if (TEST_KEY_RX.test(rawKey)) { delete data[rawKey]; changes.push(`drop-test ${cat}.${rawKey}`); continue }
       const vt = valueText(v)
@@ -157,11 +162,17 @@ function ruleCategory(key) {
 }
 
 // Apply the sanitised state to disk. Returns the change list.
+// Atomic + only-changed files (audit #20: the nightly pass rewrote EVERY category with a raw
+// writeFileSync — one crash mid-write and readFactFile's fallback wiped the category; and rewriting
+// unchanged files widened the corruption window for nothing).
 export function sanitizeMemory({ dir = FACTS_DIR, apply = true } = {}) {
   const { state, changes } = planSanitize(dir)
   if (apply && changes.length) {
+    // change strings look like "drop-null personal.some_key" / "move people.x→relationships"
+    const touched = new Set(changes.flatMap(c => [...String(c).matchAll(/(?:^|\s|→)([a-z_]+)\./g)].map(m => m[1])))
     for (const [cat, data] of Object.entries(state)) {
-      try { fs.writeFileSync(path.join(dir, cat + '.json'), JSON.stringify(data, null, 2)) } catch {}
+      if (touched.size && !touched.has(cat)) continue
+      try { writeJsonAtomic(path.join(dir, cat + '.json'), data) } catch {}
     }
   }
   return changes

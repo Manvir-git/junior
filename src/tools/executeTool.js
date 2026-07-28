@@ -312,6 +312,33 @@ async function dispatchTool(name, args, userId) {
       const { getActiveHabitGoals, renderHabitGoals } = await import('../memory/habitGoals.js')
       return { active: renderHabitGoals(getActiveHabitGoals()) }
     }
+
+    case 'memoryMap': {
+      const { buildMemoryMap, whereIsKnown } = await import('../memory/memoryMap.js')
+      if (args.query) { const w = await whereIsKnown(args.query); return { query: args.query, ...w } }
+      return { map: buildMemoryMap() }
+    }
+
+    case 'trackProject': {
+      const { trackProject } = await import('../memory/projects.js')
+      const p = trackProject(args)
+      return p ? { ok: true, tracked: p.name, kind: p.kind, status: p.status,
+        note: 'Tracking this as in-flight work — reference it, follow up, and mark it done/dropped when it resolves so it never goes stale.' }
+        : { ok: false, error: 'no project name' }
+    }
+    case 'listProjects': {
+      const { activeProjects, staleProjects, renderProjects } = await import('../memory/projects.js')
+      return { active: renderProjects(activeProjects()), stale: staleProjects().map(p => p.name) }
+    }
+    case 'updateProject': {
+      const { setProjectStatus, noteProjectUpdate, setNextAction } = await import('../memory/projects.js')
+      const which = args.name || args.id
+      let touched = false, res = {}
+      if (args.note) { res.noted = !!noteProjectUpdate(which, args.note); touched = true }
+      if (args.nextAction) { res.next = !!setNextAction(which, args.nextAction); touched = true }
+      if (args.status) { res.status = !!setProjectStatus(which, args.status); touched = true }
+      return touched ? { ok: true, ...res } : { ok: false, error: 'nothing to update' }
+    }
     case 'updateHabitGoal': {
       const { completeHabitGoal, dropHabitGoal, noteHabitProgress } = await import('../memory/habitGoals.js')
       const which = args.goal || args.domain || args.id
@@ -790,12 +817,27 @@ async function dispatchTool(name, args, userId) {
         if (identity) safe = mergeContextWithIdentity(identity, raw)
       } catch { safe = raw }
 
-      // Format as readable text so the LLM doesn't echo raw JSON
+      // Format as readable text so the LLM doesn't echo raw JSON. Entries WITHOUT a .value are person
+      // BLOBS (relation/dob/phone fields) — the old formatter JSON.stringify'd then dropped them, which
+      // made 88/92 relationships and every rich-people entry INVISIBLE to the model (audit #24). Blobs
+      // now flatten to their scalar fields: "asees: relation=niece, dob=…, lives_with_user=true".
       try {
+        const SKIP = new Set(['history', 'aliases', 'last_updated', 'expires_at', 'ttl_days', 'confidence', 'openLoopsMeta', 'closedLoops', 'face_samples'])
+        const scalar = v => (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean')
         const lines = []
         for (const [cat, val] of Object.entries(safe)) {
           if (!val || typeof val !== 'object') { lines.push(`${cat}: ${val}`); continue }
           for (const [k, v] of Object.entries(val)) {
+            if (v && typeof v === 'object' && v.value === undefined && v._identity === undefined) {
+              // blob → flatten scalar fields (and unwrap {value} field-entries)
+              const fields = Object.entries(v)
+                .filter(([fk]) => !SKIP.has(fk))
+                .map(([fk, fv]) => [fk, (fv && typeof fv === 'object' && fv.value !== undefined) ? fv.value : fv])
+                .filter(([, fv]) => scalar(fv) && String(fv).length < 120)
+                .slice(0, 8)
+              if (fields.length) lines.push(`${k}: ${fields.map(([fk, fv]) => `${fk}=${fv}`).join(', ')}`)
+              continue
+            }
             const text = typeof v === 'object' ? (v.value ?? v._identity ?? JSON.stringify(v)) : v
             if (text && !String(text).startsWith('{')) lines.push(`${k}: ${text}`)
           }

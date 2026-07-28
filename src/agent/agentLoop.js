@@ -1817,6 +1817,35 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
       if (ft) { rich.blocks.push({ type: 'focus', target: ft }); return 'Focused.' }
     }
 
+    // HANDS-FREE UI CONTROL: dismiss, walk the story/gallery, go deeper, open the link — the Swift
+    // verbs (dismiss/mediaStep/storyGo/goDeeper) already exist; these just emit the block. Kept
+    // deterministic and phrase-anchored so ordinary speech never trips them.
+    {
+      let m
+      // Dismiss the whole layer.
+      if (/^(?:junior[,: ]+)?(?:dismiss|go away|hide|close (?:that|this|it|everything|the card)|that'?s all|never ?mind|clear (?:that|this|the screen)|thank you,? that'?s (?:all|it))$/.test(vv)) {
+        rich.blocks.push({ type: 'ui', action: 'dismiss' }); return 'Dismissed.'
+      }
+      // Go deeper / open the current story.
+      if (/^(?:junior[,: ]+)?(?:go deeper|read (?:more|the (?:full )?(?:story|article))|open (?:it|the (?:link|story|article))|tell me more(?: about (?:this|that|it))?|full story)$/.test(vv)) {
+        rich.blocks.push({ type: 'ui', action: 'deeper' }); return 'Opening it.'
+      }
+      // Walk the story / gallery.
+      if (/^(?:junior[,: ]+)?(?:next(?: (?:one|story|image|picture|photo))?|go on|continue|skip)$/.test(vv)) {
+        rich.blocks.push({ type: 'ui', action: 'next' }); return 'Next.'
+      }
+      if (/^(?:junior[,: ]+)?(?:previous(?: (?:one|story|image)?)?|go back|back(?: one)?|last one)$/.test(vv)) {
+        rich.blocks.push({ type: 'ui', action: 'prev' }); return 'Back.'
+      }
+      if ((m = vv.match(/^(?:junior[,: ]+)?(?:go to |show me |number )(?:story |item |number )?(\d{1,2})$/))) {
+        rich.blocks.push({ type: 'ui', action: 'go', value: parseInt(m[1], 10) - 1 }); return 'There.'
+      }
+      // Flip images within the current story.
+      if (/^(?:junior[,: ]+)?(?:next|another) (?:image|picture|photo|pic)$/.test(vv)) {
+        rich.blocks.push({ type: 'ui', action: 'nextImage' }); return 'Next image.'
+      }
+    }
+
     const play = vv.match(/^(?:junior[,: ]+)?(?:play|show me|put on)(?: a| some| the)? (?:video|clip|trailer)s? (?:of |about |on |for )?(.{2,80})$/)
       || vv.match(/^(?:junior[,: ]+)?(?:play|show me|put on) (.{2,80}?) (?:video|clip|trailer)s?$/)
     if (play) {
@@ -3033,52 +3062,43 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
     ...normalizedHistory,
   ]
 
-  // auto-inject person context when a known person is mentioned
-  if (tier !== 'normal') {
+  // UNIFIED ENTITY PRE-FETCH — when the message mentions a known entity (person/project), assemble its
+  // cross-store card (relation + facts + FRESH loops + recency + linked projects) and inject it BEFORE
+  // the model reasons. Deterministic detection via entityIndex (built from the stores + person_aliases —
+  // replaced the old hardcoded-nickname map); the 4B never has to "remember to recall", and a known-but-
+  // empty entity injects an explicit "no stored details" line so it states the gap instead of inventing.
+  // GUEST-GATED (audit #28: entity cards leaked owner PII to guests) and live on ALL tiers — voice turns
+  // are exactly where "what did karam say" arrives, and detection+assembly is pure local fs (<5ms warm).
+  // Normal/voice tier injects only the top card to protect the lean prompt.
+  if (!_guestBlind) {
     try {
-      const { buildPersonNameMap } = await import('../messaging/summaryUtils.js')
-      const { getPersonSummaries, getOpenLoops, formatPersonContext } = await import('../messaging/summaryRetrieval.js')
-
-      // Build map: people.json names + file-based keys + hardcoded nicknames
-      const baseMap = buildPersonNameMap()
-      const NICKNAMES = {
-        'harry':      'harmander_bhaji',
-        'harmander':  'harmander_bhaji',
-        'bhaji':      'harmander_bhaji',
-        'karam':      'karam_chd',
-        'karam paji': 'karam_chd',
-      }
-      // Also map first segment of every summaries/people file
-      try {
-        const { readdirSync } = await import('fs')
-        const { join } = await import('path')
-        const { homedir } = await import('os')
-        const pDir = join(homedir(), '.junior', 'summaries', 'people')
-        for (const f of readdirSync(pDir).filter(f => f.endsWith('.jsonl'))) {
-          const key   = f.replace(/\.jsonl$/, '')
-          const first = key.split('_')[0]
-          baseMap[key]   = key
-          if (first && first.length > 2 && !baseMap[first]) baseMap[first] = key
-        }
-      } catch {}
-      const nameMap = { ...baseMap, ...NICKNAMES }
-
-      // Sort longest first to avoid partial matches ('har' before 'harmander')
-      const sorted  = Object.keys(nameMap).sort((a, b) => b.length - a.length)
-      const msgLower = effectiveMessage.toLowerCase()
-      let mentionedKey = null
-      for (const name of sorted) {
-        if (msgLower.includes(name)) { mentionedKey = nameMap[name]; break }
-      }
-      if (mentionedKey) {
-        const recentSummaries = getPersonSummaries(mentionedKey, 3)
-        const openLoops      = getOpenLoops(mentionedKey)
-        const personCtx      = formatPersonContext(recentSummaries, openLoops, 500)
-        if (personCtx) {
-          messages.push({ role: 'system', content: `[Relationship context]\n${personCtx}` })
+      const { entityCardsFor } = await import('../memory/entityIndex.js')
+      const cards = await entityCardsFor(effectiveMessage)
+      const take = tier === 'normal' ? cards.slice(0, 1) : cards
+      if (take.length) {
+        messages.push({ role: 'system', content: `[Known-entity context — from memory, treat as ground truth]\n${take.map(c => `• ${c.card}`).join('\n')}` })
+        // For the top mentioned PERSON, also attach recent conversation summaries (dialogue recency the
+        // index doesn't carry). Summaries may live under ANY of the person's keys — gather every alias
+        // file, merge, newest first (audit #13: picking the first alias injected the STALE file and
+        // ignored fresher canonical summaries).
+        const topPerson = take.find(c => c.kind === 'person')
+        if (topPerson && tier !== 'normal') {
+          const { getPersonSummaries, formatPersonContext } = await import('../messaging/summaryRetrieval.js')
+          let fileKeys = [topPerson.key]
+          try {
+            const { readFileSync } = await import('fs')
+            const { join } = await import('path')
+            const { homedir } = await import('os')
+            const aliases = JSON.parse(readFileSync(join(homedir(), '.junior', 'memory', 'person_aliases.json'), 'utf8'))
+            for (const [raw, canon] of Object.entries(aliases)) if (canon === topPerson.key) fileKeys.push(raw)
+          } catch {}
+          const merged = fileKeys.flatMap(k => { try { return getPersonSummaries(k, 3) || [] } catch { return [] } })
+            .sort((a, b) => String(b.startedAt || b.savedAt || '').localeCompare(String(a.startedAt || a.savedAt || ''))).slice(0, 3)
+          const personCtx = formatPersonContext(merged, [], 500)
+          if (personCtx) messages.push({ role: 'system', content: `[Recent conversations with them]\n${personCtx}` })
         }
       }
-    } catch {}
+    } catch (e) { console.warn('[entity-prefetch]', e.message) }
   }
 
   // inject file search results
@@ -3107,7 +3127,8 @@ async function agentLoopCore(userMessage, userId, { send, isVoice = false, signa
   // call searchKnowledge (which it often doesn't). Only injects above a relevance threshold.
   try {
     const { retrieveForContext } = await import('../rag/knowledge.js')
-    const kb = await retrieveForContext(effectiveMessage)
+    // guest-gated: the knowledge base is the owner's personal documents (audit #28's sibling leak)
+    const kb = _guestBlind ? null : await retrieveForContext(effectiveMessage)
     if (kb) {
       messages.push({ role: 'system', content: `[From the user's personal knowledge base — use this to answer if relevant]:\n${kb}` })
       console.log('[rag] auto-injected knowledge into context')

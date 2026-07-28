@@ -13,6 +13,7 @@ import fs from 'fs'
 import path from 'path'
 import { homedir } from 'os'
 import { addressBookEntries } from '../utils/addressBook.js'
+import { writeJsonAtomic, readJsonSafe } from '../utils/atomicWrite.js'
 import { originOf } from '../utils/phoneOrigin.js'
 
 const FACTS = path.join(homedir(), '.junior', 'memory', 'facts', 'relationships.json')
@@ -68,7 +69,7 @@ function looksLikeSomeoneElses(name, rel) {
 export function seedFamilyFromContacts() {
   const entries = addressBookEntries()
   let rels = {}
-  try { rels = JSON.parse(fs.readFileSync(FACTS, 'utf8')) } catch {}
+  rels = readJsonSafe(FACTS, {})   // corrupt → quarantined + .bak-restored, never silently 'empty'
 
   const seeded = [], skipped = []
   const seen = new Set()
@@ -98,7 +99,7 @@ export function seedFamilyFromContacts() {
   }
 
   fs.mkdirSync(path.dirname(FACTS), { recursive: true })
-  fs.writeFileSync(FACTS, JSON.stringify(rels, null, 2))
+  writeJsonAtomic(FACTS, rels)
   return { seeded, skippedConfirmed: skipped }
 }
 
@@ -106,7 +107,7 @@ export function seedFamilyFromContacts() {
 // needs_confirmation — after this the entry is stated as fact, never re-seeded over.
 export function confirmFamilyMember(key, { relation = null, livesWithUser = null, age = null, emergency = null } = {}) {
   let rels = {}
-  try { rels = JSON.parse(fs.readFileSync(FACTS, 'utf8')) } catch {}
+  rels = readJsonSafe(FACTS, {})   // corrupt → quarantined + .bak-restored, never silently 'empty'
   const k = keyOf(key)
   const entry = rels[k]
   if (!entry) return null
@@ -124,14 +125,14 @@ export function confirmFamilyMember(key, { relation = null, livesWithUser = null
       source: 'user', confirmed_by_user: true, last_updated: new Date().toISOString(),
     }
   }
-  fs.writeFileSync(FACTS, JSON.stringify(rels, null, 2))
+  writeJsonAtomic(FACTS, rels)
   return entry
 }
 
 // The user said "not family" — record the rejection so seeding never re-proposes this entry.
 export function rejectFamilyMember(key) {
   let rels = {}
-  try { rels = JSON.parse(fs.readFileSync(FACTS, 'utf8')) } catch {}
+  rels = readJsonSafe(FACTS, {})   // corrupt → quarantined + .bak-restored, never silently 'empty'
   const k = keyOf(key)
   const entry = rels[k]
   if (!entry) return null
@@ -139,14 +140,14 @@ export function rejectFamilyMember(key) {
   entry.confirmed_by_user = true                     // confirmed as NOT family — final
   entry.needs_confirmation = false
   entry.last_updated = new Date().toISOString()
-  fs.writeFileSync(FACTS, JSON.stringify(rels, null, 2))
+  writeJsonAtomic(FACTS, rels)
   return entry
 }
 
 // Top pending-confirmation entries with their KEYS (for decision cards, not just display strings).
 export function pendingFamily(limit = 2) {
   let rels = {}
-  try { rels = JSON.parse(fs.readFileSync(FACTS, 'utf8')) } catch {}
+  rels = readJsonSafe(FACTS, {})   // corrupt → quarantined + .bak-restored, never silently 'empty'
   return Object.entries(rels)
     .filter(([, r]) => r && typeof r === 'object' && r.needs_confirmation && r.displayName)
     .sort(([, a], [, b]) => (/father|mother|grand/i.test(b.relation) ? 1 : 0) - (/father|mother|grand/i.test(a.relation) ? 1 : 0))
@@ -159,7 +160,7 @@ export function pendingFamily(limit = 2) {
 // so the user is never flooded.
 export async function familyQuestions(limit = 10) {
   let rels = {}
-  try { rels = JSON.parse(fs.readFileSync(FACTS, 'utf8')) } catch {}
+  rels = readJsonSafe(FACTS, {})   // corrupt → quarantined + .bak-restored, never silently 'empty'
   let activeNames = []
   try {
     const { getTopContacts } = await import('../observer/contactRecency.js')

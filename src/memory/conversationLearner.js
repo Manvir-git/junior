@@ -29,10 +29,17 @@ export async function learnFromMessage(message, { source = 'user' } = {}) {
     return
   }
 
+  // Questions/commands are NOT facts about him — remembering "He said: fetch my birthday" made the
+  // recall for "birthday" return the QUESTION instead of the answer (audit #17, empirically broken).
+  const isQueryShaped = /^(what|what's|whats|who|when|where|why|how|is|are|do|does|did|can|could|will|would|should|tell me|show me|fetch|get|find|check|kya|kaun|kab|kahan|kyun|kaise|kitna|ki )\b/i.test(msg)
+    || /\?\s*$/.test(msg)
+
   // 1) Raw utterance → semantic memory (always findable later, whatever extraction decides)
   try {
-    const { remember } = await import('./semanticMemory.js')
-    await remember(`He said: ${msg}`, { kind: 'utterance' })
+    if (!isQueryShaped) {
+      const { remember } = await import('./semanticMemory.js')
+      await remember(`He said: ${msg}`, { kind: 'utterance' })
+    }
   } catch (e) { console.warn('[learner] semantic remember failed:', e.message) }
 
   // 2) Model decides what's durable vs already known
@@ -72,13 +79,15 @@ export async function learnFromMessage(message, { source = 'user' } = {}) {
     const out = JSON.parse(m[0])
     if (!Array.isArray(out.facts) || !out.facts.length) return
 
-    const { writeFact } = await import('./factMemory.js')
+    const { writeFact, validateFact } = await import('./factMemory.js')
     const { remember } = await import('./semanticMemory.js')
     for (const f of out.facts.slice(0, 4)) {
       if (!f.category || !f.key || !f.value) continue
+      if (!validateFact(f.key, f.value)) continue          // command artifacts/episodic logs never become facts
       const cat = String(f.category).toLowerCase()
       if (!['personal', 'people', 'preferences', 'relationships', 'schedule', 'goals'].includes(cat)) continue
-      writeFact(cat, String(f.key).slice(0, 40), String(f.value).slice(0, 200), { source: 'user', confidence: 0.9 })
+      // 'extracted', not 'user' — a gemma guess must never carry (or bypass) user-level trust.
+      writeFact(cat, String(f.key).slice(0, 40), String(f.value).slice(0, 200), { source: 'extracted', confidence: 0.9 })
       try { await remember(`${cat}.${f.key}: ${f.value}`, { kind: 'fact', source: 'learner' }) } catch {}
       console.log(`[learner] saved ${cat}.${f.key} = "${String(f.value).slice(0, 60)}"`)
     }

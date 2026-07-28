@@ -6,7 +6,7 @@ import { execFile, execFileSync } from 'child_process'
 import fss from 'fs'
 import os from 'os'
 import path from 'path'
-import { JUNIOR_DIR } from '../constants.js'
+import { JUNIOR_DIR, MODELS, OLLAMA_URL } from '../constants.js'
 
 const HOME = os.homedir()
 const PREFS_FILE = path.join(HOME, '.junior', 'ui_prefs.json')
@@ -662,16 +662,50 @@ export function joinWifi(name, password) {
 // ── NEWS: Google News RSS — deterministic fetch, 10-min cache, DISTINCT stories ──
 let _newsCache = { at: 0, topic: '', rows: [] }
 
+function stripHtml(s = '') {
+  return String(s)
+    // DECODE entities FIRST — Google News descriptions are entity-encoded HTML (&lt;a href&gt;…),
+    // so stripping tags before decoding left literal <a href="…"> URLs in the text (which Junior
+    // then read aloud as gibberish). Decode → strip real tags → collapse space.
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&').replace(/&#39;|&apos;/g, "'").replace(/&quot;/g, '"').replace(/&nbsp;/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/https?:\/\/\S+/g, ' ')          // belt-and-braces: never read a raw URL
+    .replace(/\s+/g, ' ').trim()
+}
+
 function parseRssItems(xml, cap = 12) {
   const rows = []
   for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
     const item = m[1]
     let title = item.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/)?.[1]?.trim() || ''
-    const link = item.match(/<link>([\s\S]*?)<\/link>/)?.[1]?.trim() || null
-    let source = item.match(/<source[^>]*>([\s\S]*?)<\/source>/)?.[1]?.trim() || null
+    let link = item.match(/<link>([\s\S]*?)<\/link>/)?.[1]?.trim() || null
+    // Bing wraps the real article in an apiclick tracker — decode `url=` to the real publisher, so
+    // the link opens the actual story AND og:description/og:image can be fetched from it.
+    if (link && /apiclick\.aspx/i.test(link)) {
+      const u = link.replace(/&amp;/g, '&').match(/[?&]url=([^&]+)/)
+      if (u) { try { link = decodeURIComponent(u[1]) } catch {} }
+    }
+    // <News:Source> (Bing) or <source> (Google) — the real outlet name (was NULL on every Bing row).
+    let source = item.match(/<(?:News:)?[Ss]ource[^>]*>([\s\S]*?)<\/(?:News:)?[Ss]ource>/)?.[1]?.trim() || null
+    // <News:Image> is the outlet's OWN editorial photo — guaranteed on-topic. Size it up (Bing's th
+    // proxy). Becomes images[0]; imageSearch adds variety for the strip.
+    const rawImg = item.match(/<News:Image>([\s\S]*?)<\/News:Image>/i)?.[1]?.trim()
+    const feedImage = rawImg ? rawImg.replace(/&amp;/g, '&') + '&w=1000&h=666&c=14' : null
+    const published = item.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1]?.trim() || null
+    // Google News <description> is an entity-encoded HTML <ol> of how OTHER outlets headline the same
+    // story — decode it, pull each <a> text: those are real, distinct angles = genuine content.
+    const descRaw = item.match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/)?.[1] || ''
+    const descDecoded = descRaw.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+    const related = []
+    for (const a of descDecoded.matchAll(/<a[^>]*>([\s\S]*?)<\/a>/g)) {
+      const t = stripHtml(a[1])
+      if (t.length > 15) related.push(t)
+    }
+    const desc = stripHtml(descRaw).slice(0, 400)
     title = title.replace(/&amp;/g, '&').replace(/&#39;|&apos;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
     if (source && title.endsWith(` - ${source}`)) title = title.slice(0, -(source.length + 3))
-    if (title.length > 8) rows.push({ title, source, url: link })
+    if (title.length > 8) rows.push({ title, source, url: link, published, desc, related, feedImage })
     if (rows.length >= cap) break
   }
   return rows
@@ -692,31 +726,54 @@ function dedupeNews(rows) {
   return kept
 }
 
-async function rssFetch(url) {
-  try { return parseRssItems(await (await fetch(url, { signal: AbortSignal.timeout(7000) })).text()) } catch { return [] }
+async function rssFetch(url, headers = {}) {
+  try { return parseRssItems(await (await fetch(url, { headers, signal: AbortSignal.timeout(7000) })).text()) } catch { return [] }
+}
+
+// Bing News RSS — the key win over Google News: every item carries a REAL summary in <description>
+// (Google News strips it and hides the article behind a redirect). This is what gives each story
+// actual content instead of just a headline.
+async function bingNews(q) {
+  return rssFetch(`https://www.bing.com/news/search?q=${encodeURIComponent(q)}&format=rss`,
+    { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15' })
+}
+
+// Bing is finicky: a bare category ("sports", "business") returns nothing, but "latest sports news"
+// / "<topic> today" do. ACCUMULATE across phrasings (each alone may be thin) until we have enough.
+// A real, fresh, non-live-blog story.
+const goodStory = r => !isJunkStory(r) && isFresh(r)
+
+async function bingNewsSmart(topic) {
+  const acc = []
+  for (const q of [topic, `latest ${topic} news`, `${topic} today`, `${topic} news`]) {
+    acc.push(...(await bingNews(q)).filter(goodStory))
+    if (dedupeNews(acc).length >= 8) break
+  }
+  return dedupeNews(acc)
 }
 
 export async function fetchNews(topic = '') {
   const t = topic.trim().toLowerCase()
   if (_newsCache.rows.length && _newsCache.topic === t && Date.now() - _newsCache.at < 10 * 60 * 1000) return _newsCache.rows
-  const CC = 'hl=en-IN&gl=IN&ceid=IN:en'
   let rows
   if (t) {
-    rows = dedupeNews(await rssFetch(`https://news.google.com/rss/search?q=${encodeURIComponent(t)}&${CC}`)).slice(0, 8)
+    // Topic → Bing (real summaries) with phrasing fallbacks, Google News last if Bing is dry.
+    rows = dedupeNews(await bingNewsSmart(t)).slice(0, 8)
+    if (!rows.length) rows = dedupeNews((await rssFetch(`https://news.google.com/rss/search?q=${encodeURIComponent(t)}&hl=en-IN&gl=IN&ceid=IN:en`)).filter(goodStory)).slice(0, 8)
   } else {
-    // Bare "news" must span the world, not one story ten ways: top stories + one pick per
-    // section (nation/tech/sports/business), deduped across the lot.
-    const [top, nation, tech, sports, biz] = await Promise.all([
-      rssFetch(`https://news.google.com/rss?${CC}`),
-      rssFetch(`https://news.google.com/rss/headlines/section/topic/NATION?${CC}`),
-      rssFetch(`https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?${CC}`),
-      rssFetch(`https://news.google.com/rss/headlines/section/topic/SPORTS?${CC}`),
-      rssFetch(`https://news.google.com/rss/headlines/section/topic/BUSINESS?${CC}`),
+    // Bare "news" spans the world: a section-diverse mix, each item with a real summary. (Phrasings
+    // chosen because they actually return results — bare "sports"/"business" return 0 from Bing.)
+    const [india, world, tech, sports, biz] = await Promise.all([
+      bingNews('india news today'), bingNews('world latest news'),
+      bingNews('latest technology news'), bingNews('latest sports news'), bingNews('latest business news'),
     ])
-    const mixed = [...top.slice(0, 4)]
-    for (const sec of [nation, tech, sports, biz]) mixed.push(...sec.slice(0, 2))
+    // Take the good ones per section (up to 3), round-robin so the deck stays section-diverse even
+    // after junk is filtered out.
+    const secs = [india, world, tech, sports, biz].map(s => s.filter(goodStory))
+    const mixed = []
+    for (let k = 0; k < 3; k++) for (const s of secs) if (s[k]) mixed.push(s[k])
     rows = dedupeNews(mixed).slice(0, 8)
-    if (!rows.length) rows = dedupeNews(top).slice(0, 8)
+    if (!rows.length) rows = dedupeNews((await rssFetch(`https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en`)).filter(goodStory)).slice(0, 8)
   }
   if (rows.length) _newsCache = { at: Date.now(), topic: t, rows }
   return rows
@@ -773,10 +830,485 @@ async function enrichNewsImages(rows, topN = 4, capMs = 3500) {
   return rows
 }
 
+// The article's own summary — og:description / meta description of the real page (the Google News
+// url redirects to it). General mechanism, no per-site anything. Empty on failure.
+// Google News RSS urls redirect through a consent wall whose og:description is a GENERIC blurb —
+// reject it (and anything that's obviously the aggregator, not the story).
+// Boilerplate that live-blog / section landing pages use as their description — never real reporting.
+const GENERIC_DESC = /aggregated from sources|comprehensive,?\s*up-?to-?date news|google news|read (all )?(the )?(latest|full)|latest news headline|breaking news updates|get all the|top stories from|news headline updates|photos and videos|catch all the|stay updated with|stay informed|in-?depth.{0,24}coverage|bringing you the latest|latest developments across|discover insights|major developments from|get the latest.{0,20}(news|updates)|your (one-?stop|go-?to)|track (the )?latest|round-?up of/i
+
+// A live-blog / aggregator LANDING page, not a discrete story — a title that's just "… Live Updates",
+// "… Live Highlights", "Track Latest …", "Updates on", "Top N … headlines". (Titles that carry a
+// SPECIFIC story after a colon are kept — those are real, just framed as a highlights entry.)
+const LIVEBLOG_RE = /\blive\s+(updates?|blog|coverage|highlights?|today)\b|\bupdates?\s+on\s*$|\bnews\s+live\b|\btrack\s+(the\s+)?latest\b|\btop\s+\d+\b.*\b(news|headlines?|stories)\b|round-?up|\bhighlights?\s*$/i
+function isLiveBlog(title = '') {
+  const t = String(title)
+  // A SPECIFIC story after a colon rescues it ("India News Highlights, DATE: Kapil Sibal announces
+  // Rs 1 crore fund") — but only if that part isn't itself live-blog/boilerplate ("…: Track Latest…").
+  const colon = t.indexOf(':')
+  if (colon > 0) {
+    const after = t.slice(colon + 1).trim()
+    if (after.length > 15 && !LIVEBLOG_RE.test(after) && !GENERIC_DESC.test(after)) return false
+  }
+  return LIVEBLOG_RE.test(t)
+}
+
+// A real STORY, not a section/aggregator/live-blog page. Real headlines run long and specific.
+function isJunkStory(r) {
+  const title = String(r?.title || '').trim()
+  const words = title.split(/\s+/).filter(Boolean)
+  if (words.length < 4 && !/\d/.test(title) && !/[:'"?!]/.test(title)) return true
+  if (/^(latest|top|breaking|world|global|india|technology|business|sports?)\s+(news|stories|updates|industry|headlines?)$/i.test(title)) return true
+  if (isLiveBlog(title)) return true
+  return false
+}
+
+// Fresh enough? Drop stories dated more than ~5 days ago (a Feb-2025 "live update" is not news).
+function isFresh(r) {
+  if (!r?.published) return true
+  const t = Date.parse(r.published)
+  return isNaN(t) || (Date.now() - t) < 5 * 24 * 3600 * 1000
+}
+
+// Cut a summary at a SENTENCE boundary so narration/display never stops mid-thought.
+function trimToSentence(s = '', max = 300) {
+  const t = String(s).trim()
+  if (t.length <= max) return t
+  const cut = t.slice(0, max)
+  const end = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('! '), cut.lastIndexOf('? '))
+  if (end > max * 0.45) return cut.slice(0, end + 1).trim()
+  const sp = cut.lastIndexOf(' ')
+  return (sp > 40 ? cut.slice(0, sp) : cut).trim() + '…'
+}
+// READ THE ACTUAL ARTICLE and summarize it: fetch the real publisher page and take its LEDE — the
+// opening paragraphs, where journalism puts the actual news (the "inverted pyramid"). That's the real
+// story summarized, not the feed's marketing blurb. og:description is the fallback.
+async function fetchStorySummary(url) {
+  if (!url) return ''
+  try {
+    const html = await (await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(5000),
+      headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15' } })).text()
+    const pick = re => html.match(re)?.[1]
+    const og = stripHtml(pick(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i)
+      || pick(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i)
+      || pick(/<meta[^>]+name=["']twitter:description["'][^>]+content=["']([^"']+)["']/i) || '')
+    // The article body — prefer a real <article>/articleBody/<main> scope so we skip nav & footers.
+    const scope = (html.match(/<article[\s\S]*?<\/article>/i)
+      || html.match(/itemprop=["']articleBody["'][\s\S]*?<\/(?:div|section|article)>/i)
+      || html.match(/<main[\s\S]*?<\/main>/i) || [html])[0]
+    const paras = []
+    for (const p of scope.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)) {
+      const t = stripHtml(p[1])
+      // real sentences only — skip nav/CTA/legal boilerplate
+      if (t.length > 60 && /[.!?]/.test(t) && !/subscribe|sign up|cookie|advertisement|newsletter|read more|follow us|all rights reserved|©|terms of|privacy policy/i.test(t)) {
+        paras.push(t)
+        if (paras.join(' ').length > 260) break
+      }
+    }
+    const lede = paras.join(' ').trim()
+    // The article's own opening beats the meta blurb when it's real; reject aggregator boilerplate.
+    let summary = (lede.length > 90 && !GENERIC_DESC.test(lede)) ? lede : og
+    if (!summary || GENERIC_DESC.test(summary)) summary = ''
+    return trimToSentence(summary, 340)
+  } catch { return '' }
+}
+
+// Build a real brief from how OTHER outlets headline the same story (Google bundles them). Distinct
+// framings = genuine extra content; near-duplicates of the headline are dropped. Empty only when
+// there's truly nothing to add.
+function briefFromRelated(related = [], ownTitle = '') {
+  const norm = s => String(s).toLowerCase().replace(/\s*[-–—]\s*[a-z0-9.& ]{2,24}$/i, '')
+    .replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim()
+  const own = norm(ownTitle)
+  const seen = new Set([own.slice(0, 40)]), out = []
+  for (const r of related) {
+    const clean = String(r).replace(/\s*[-–—]\s*[A-Z][A-Za-z0-9.& ]{2,24}$/, '').trim()   // drop trailing " - Outlet"
+    const k = norm(clean).slice(0, 40)
+    if (k.length < 12 || seen.has(k)) continue
+    // skip a framing that's basically the headline
+    if (own.includes(k.slice(0, 24)) || k.includes(own.slice(0, 24))) continue
+    seen.add(k); out.push(clean)
+    if (out.length >= 3) break
+  }
+  return out.length ? `Also being covered as — ${out.join('; ')}.` : ''
+}
+
+// STORY enrichment: give the top stories a face (MULTIPLE images) AND a body (real summary), in
+// parallel, hard-capped so news never feels slow. Images and the summary are independent races so a
+// slow article page never starves the pictures. images[] carries all; r.image stays = images[0].
+// One batched local-LLM call → a clean, neutral one-sentence summary per headline. Google News has
+// no usable article summaries (redirect wall), and the RSS description is a link list; grounding a
+// short sentence in the headline+source is the reliable way to get readable "what this is about"
+// text. One call for all stories, low temp, headline-grounded.
+async function llmSummaries(rows) {
+  if (!rows.length) return
+  try {
+    const { callLLM } = await import('../agent/callLLM.js')
+    const list = rows.map((r, i) => `${i + 1}. ${r.title}${r.source ? ` (${r.source})` : ''}`).join('\n')
+    const messages = [{ role: 'user', content:
+      `For each news headline, write ONE short neutral sentence (max 16 words) on what it's about. Grounded in the headline, no invented specifics. Reply ONLY as a numbered list, one line each.\n\n${list}` }]
+    const res = await Promise.race([
+      callLLM(messages, null, undefined, 0.2),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 11000)),
+    ])
+    const text = typeof res === 'string' ? res : (res?.content || res?.message?.content || '')
+    for (const l of String(text).split('\n')) {
+      const m = l.trim().match(/^(\d{1,2})[.)]\s*(.{15,})$/)
+      if (m) { const i = parseInt(m[1], 10) - 1; if (rows[i]) rows[i].summary = m[2].trim() }
+    }
+  } catch (e) { console.warn('[news] llm summaries:', e.message?.slice(0, 60)) }
+}
+
+async function enrichNewsStories(rows, topN = 6, capMs = 8000) {
+  // Idempotent: newsCard re-enriches on every cache hit. Skip rows enriched recently so a re-open
+  // never re-fires imageSearch + resolveVideo (and its yt-dlp/ffmpeg) again.
+  const need = rows.slice(0, topN).filter(r => !r._enriched || Date.now() - r._enriched > 9 * 60 * 1000)
+  if (!need.length) return rows
+  try {
+    const { imageSearch } = await import('../tools/webSearch.js')
+    const { resolveVideo } = await import('../tools/videoPlay.js')
+    await Promise.race([
+      Promise.allSettled([
+        ...need.map(async r => {
+          // The outlet's OWN editorial photo (feedImage) leads — guaranteed on-topic; imageSearch
+          // adds variety for the strip. (Was a keyword search only → occasional mismatched photo.)
+          const imgs = await imageSearch(`${r.title} ${r.source || ''}`.trim(), 4)
+          const found = (imgs || []).map(i => i.image || i.url).filter(Boolean)
+          const urls = [...(r.feedImage ? [r.feedImage] : []), ...found].filter((u, i, a) => a.indexOf(u) === i)
+          if (urls.length) { r.images = urls.slice(0, 4); r.image = urls[0] }
+          r._enriched = Date.now()
+        }),
+        // A clip for the top 2 stories — 360p only (hd:false) so news never triggers a heavy yt-dlp
+        // + ffmpeg HD merge. Plays in the same panel (the Mac tolerates the 360p stream for a clip).
+        ...need.slice(0, 2).map(async r => {
+          const v = await resolveVideo(r.title, { hd: false })
+          if (v?.stream) r.videoUrl = v.stream
+        }),
+        // READ THE ACTUAL ARTICLE for every top story and use its lede — the real news, in the
+        // outlet's own words — as the summary Junior speaks. (The feed blurb is only the fallback.)
+        ...need.map(async r => {
+          const article = await fetchStorySummary(r.url)
+          if (article && article.length > 70) r.articleSummary = article
+        }),
+      ]),
+      new Promise(res => setTimeout(res, capMs)),
+    ])
+  } catch {}
+  // The summary = the ACTUAL ARTICLE'S lede (read + summarized) → the feed blurb if it's real → other
+  // outlets' framing → empty (headline-led). Complete sentences, never a headline echo, never HTML.
+  for (const r of rows) {
+    if (!r.summary) {
+      if (r.articleSummary) { r.summary = r.articleSummary }
+      else {
+        let d = (r.desc || '').trim()
+        const titleWords = new Set(String(r.title).toLowerCase().split(/\W+/).filter(w => w.length > 3))
+        const novel = d.toLowerCase().split(/\W+/).filter(w => w.length > 3 && !titleWords.has(w))
+        const usable = d.length > 55 && novel.length >= 6 && !GENERIC_DESC.test(d) && !/^https?:|<a /i.test(d)
+        r.summary = usable ? trimToSentence(d) : briefFromRelated(r.related, r.title)
+      }
+    }
+    if (!r.images && r.image) r.images = [r.image]
+  }
+  return rows
+}
+
+// EXPLAINER → the universal InfoDeck for "tell me about X". Reads the real source (Wikipedia summary)
+// + images, so ANY topic gets the same rich narrated deck news uses. Same story shape → same Mac path.
+async function wikiSummary(topic) {
+  const get = t => fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(t)}`,
+    { headers: { 'User-Agent': 'Junior/1.0 (personal assistant)' }, signal: AbortSignal.timeout(5000) })
+    .then(r => r.ok ? r.json() : null).catch(() => null)
+  let w = await get(topic)
+  if (!w?.extract) {
+    // Resolve the real page via Wikipedia search (handles articles, aliases, casing).
+    const s = await fetch(`https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(topic)}&format=json&srlimit=1`,
+      { headers: { 'User-Agent': 'Junior/1.0' }, signal: AbortSignal.timeout(5000) }).then(r => r.json()).catch(() => null)
+    const hit = s?.query?.search?.[0]?.title
+    if (hit) w = await get(hit)
+  }
+  return w?.extract ? w : null
+}
+
+export async function explainerCard(cmd = '') {
+  let topic = String(cmd).replace(/^(?:junior[,: ]+)?(tell me about|who (?:is|was|are|were)|what (?:is|are|was) (?:a |an |the )?|explain(?: to me)?|give me (?:a |an )?(?:brief|rundown|overview|explainer)(?: (?:on|of|about))?)\s+/i, '')
+    .replace(/^(the|a|an)\s+/i, '').replace(/[?.!]+$/, '').trim()
+  if (topic.length < 2) return null
+  try {
+    const wiki = await wikiSummary(topic)
+    if (!wiki || !wiki.extract) return null
+    const item = {
+      title: wiki.title || topic,
+      summary: trimToSentence(stripHtml(wiki.extract), 340),
+      url: wiki.content_urls?.desktop?.page || '',
+      source: 'Wikipedia',
+      image: wiki.originalimage?.source || wiki.thumbnail?.source || null,
+    }
+    try {
+      const { imageSearch } = await import('../tools/webSearch.js')
+      const imgs = await Promise.race([imageSearch(topic, 4), new Promise(res => setTimeout(() => res([]), 4000))])
+      const urls = [...(item.image ? [item.image] : []), ...(imgs || []).map(i => i.image || i.url).filter(Boolean)]
+      if (urls.length) { item.images = [...new Set(urls)].slice(0, 4); item.image = item.images[0] }
+    } catch {}
+    return { kind: 'story', story: [item], actions: [{ label: 'Read more', command: `search ${topic}` }] }
+  } catch { return null }
+}
+
+// ── SHOPPING DECK: explore → RANKED OPTIONS in the narrated deck ────────────────
+// Renders specific ranked product picks as the SAME story deck as news/explainer — image left, price +
+// why right, browse by voice or arrows, best pick first. It's FAST and RELIABLE by design: live scraping
+// of Amazon/Flipkart is bot-blocked and slow (~50s), so the deck instead asks the model for real,
+// specific models (it reliably names "ASICS Gel-Contend 9", "adidas Adizero SL" etc. with reasons + an
+// approx price) and enriches each with a real image (imageSearch) + a shopping link. It's honest —
+// prices are "~approx"; the DEEP, live-priced, stop-before-pay checkout is the conversational buy loop,
+// reached from the deck's "Buy the <pick>" action (`buy <model>`). The larder caches it; the warmer
+// keeps recurring shopping topics warm — so a repeat ask is instant.
+function shortName(s, n = 42) { s = String(s || '').trim(); return s.length > n ? s.slice(0, n - 1).trim() + '…' : s }
+
+// Parse the budget INTENT from the query — "under X" is a ceiling, "around X" a target band, "between
+// X and Y" a range, "over X" a floor. So Junior honours "under 4000" (≤ below 4000) differently from
+// "around 4000" (~₹3200–4800), instead of leaving it to the model to guess.
+function parseBudget(q) {
+  // Expand shorthand FIRST so "4k" / "1.5 lakh" become real numbers before matching.
+  const s = String(q).toLowerCase().replace(/,/g, '')
+    .replace(/(\d+(?:\.\d+)?)\s*k\b/g, (_, n) => String(Math.round(parseFloat(n) * 1000)))
+    .replace(/(\d+(?:\.\d+)?)\s*(?:lakh|lac)\b/g, (_, n) => String(Math.round(parseFloat(n) * 100000)))
+  let m = s.match(/(?:between|from)\s*₹?\s*(\d{3,7})\s*(?:to|and|-|–|—)\s*₹?\s*(\d{3,7})/)
+  if (m) { const a = +m[1], b = +m[2]; return { min: Math.min(a, b), max: Math.max(a, b), kind: 'between' } }
+  m = s.match(/(?:around|about|approx\w*|roughly|near(?:ly)?|~|circa)\s*₹?\s*(\d{3,7})/)
+  if (m) { const t = +m[1]; return { min: Math.round(t * 0.8), max: Math.round(t * 1.2), target: t, kind: 'around' } }
+  m = s.match(/(?:under|below|less than|upto|up ?to|within|max(?:imum)?|budget(?: of)?)\s*₹?\s*(\d{3,7})/)
+  if (m) return { max: +m[1], kind: 'under' }
+  m = s.match(/(?:over|above|more than|min(?:imum)?|at ?least|starting(?: at)?)\s*₹?\s*(\d{3,7})/)
+  if (m) return { min: +m[1], kind: 'over' }
+  m = s.match(/(?:for|₹|rs\.?|inr)\s*(\d{3,7})\b/)
+  if (m) return { max: +m[1], kind: 'under' }   // bare "shoes for 4000" → treat as a ceiling
+  return null
+}
+function budgetPhrase(b) {
+  if (!b) return ''
+  if (b.kind === 'between') return `priced between ₹${b.min} and ₹${b.max}`
+  if (b.kind === 'around') return `priced AROUND ₹${b.target} (roughly ₹${b.min}–₹${b.max})`
+  if (b.kind === 'under') return `priced UNDER ₹${b.max}`
+  if (b.kind === 'over') return `priced OVER ₹${b.min}`
+  return ''
+}
+const inBudget = (n, b) => !b || !n || ((b.max == null || n <= b.max) && (b.min == null || n >= b.min))
+
+// Constraints beyond price that we can VERIFY against real scraped data: a rating floor and a review-count
+// floor. ("5-star" is aspirational — real top products sit ~4.3+, so we treat it as ≥4.3.) Everything
+// else a product cares about — storage bytes, grams, organic, pack size, water-resistance — is open-ended
+// ("constraints can be anything"), so the MODEL honours those when it names the products (it knows the
+// specs), and the buy loop's rankList verifies specs on the actual page before purchase.
+function parseConstraints(q) {
+  const s = String(q).toLowerCase()
+  const c = { budget: parseBudget(q) }
+  let m = s.match(/(\d(?:\.\d)?)\s*[-+]?\s*stars?\b/) || s.match(/\brating\s*(?:of|above|over|>=?|at least)?\s*(\d(?:\.\d)?)/) || s.match(/(\d(?:\.\d)?)\s*\+?\s*rating/)
+  if (m) { const r = parseFloat(m[1]); c.ratingMin = r >= 4.8 ? 4.3 : r }
+  else if (/\b(top|best|highly|well)[\s-]*rated\b/.test(s)) c.ratingMin = 4.3
+  m = s.match(/(\d{2,7})\s*\+?\s*(?:reviews?|ratings?)\b/)
+  if (m) c.reviewsMin = parseInt(m[1], 10)
+  else if (/\b(well|lots of|many|plenty of|thousands? of)\s+reviews?\b/.test(s)) c.reviewsMin = 100
+  return c
+}
+function constraintPhrase(c) {
+  const parts = []
+  const bp = budgetPhrase(c.budget); if (bp) parts.push(bp)
+  if (c.ratingMin) parts.push(`well-rated (${c.ratingMin}★ or higher)`)
+  if (c.reviewsMin) parts.push(`with at least ${c.reviewsMin} reviews`)
+  return parts.join(', ')
+}
+const toNum = v => { const n = Number(String(v ?? '').replace(/[^\d.]/g, '')); return Number.isFinite(n) && n > 0 ? n : null }
+
+// Ask the model for the best real, specific products for a query — ranked best-first, each with a
+// one-line why + an approximate current price. Constrained to a JSON array (like the intent router).
+async function shopPicks(query, constraints = null) {
+  const cp = constraints ? constraintPhrase(constraints) : ''
+  const prompt = `You are a shopping expert for India. List 6 real, specific, currently-available products for: "${query}".\nHONOUR EVERY CONSTRAINT in that request — price, size/weight (e.g. 200g), storage/specs (e.g. 500-byte / NTAG chip), quantity or pack size (e.g. a pack of 10), material (e.g. organic), water-resistance, and any quality bar. Pick ONLY products that genuinely meet ALL of them.${cp ? ` They must be ${cp}.` : ''}\nUse the EXACT real model name only (e.g. "Xiaomi Ultra Compact Hair Dryer", "NTAG215 NFC Tags pack of 10"). NEVER a placeholder, bracketed note, or "(specific model)" — if you don't know an exact model, pick a different real one you do know. Always give all 6.\nReply with ONLY a JSON array, no other text:\n[{"name":"<exact real model, no placeholders>","why":"<one concise line, note how it meets the key constraint>","price":"<approx e.g. ₹4,499>"}]`
+  try {
+    const r = await fetch(OLLAMA_URL + '/api/generate', { method: 'POST', body: JSON.stringify({ model: MODELS.GEMMA, prompt, stream: false, think: false, options: { temperature: 0.2, num_predict: 460 } }), signal: AbortSignal.timeout(18000) })
+    let txt = ((await r.json()).response || '').replace(/```json|```/g, '')
+    const arr = JSON.parse(txt.slice(txt.indexOf('['), txt.lastIndexOf(']') + 1))
+    const PLACEHOLDER = /\(?\b(specific|exact|model name|placeholder|e\.g\.|tbd|xyz|various|any\b)\b|\bmodel\)|<|>|\.\.\./i
+    return Array.isArray(arr)
+      ? arr.filter(p => p && p.name && String(p.name).length > 2 && !PLACEHOLDER.test(String(p.name))).slice(0, 6)
+      : []
+  } catch { return [] }
+}
+
+const shopQuery = (cmd) => String(cmd)
+  .replace(/^(?:junior[,: ]+)?(?:find|get|show(?: me)?|buy|order|compare|recommend|suggest|which|explore)\s+(?:me\s+)?(?:are\s+)?(?:the\s+)?(?:best\s+)?/i, '')
+  .replace(/\bfor me\b/i, '').replace(/[?.!]+$/, '').trim()
+
+// Find the REAL current deal for ONE specific product across sites: locate its real product page on
+// each site (web search + product-URL match), open the page and read the price. Returns the cheapest
+// real listing (the "deal") + always the real product link, even when a site blocks the price read.
+async function realDeal(name) {
+  // Search the CLEAN base name — a marketing tail or version suffix ("5.0", "v2") on a model name makes
+  // the search miss the actual product page, tanking the price-read rate.
+  const q = String(name).replace(/[|(].*$/, '').replace(/\s+(v?\d+(?:\.\d+)?)\s*$/i, '').replace(/\s+/g, ' ').trim().slice(0, 70)
+  if (q.length < 3) return { best: null, priced: [] }
+  const { webSearch, fetchProduct } = await import('../tools/webSearch.js')
+  const sites = ['flipkart.com', 'croma.com', 'amazon.in']   // flipkart/croma read cleanly; amazon gives the link
+  const readPrice = async url => {
+    try {
+      const pg = await Promise.race([fetchProduct(url, { timeout: 7000 }), new Promise(r => setTimeout(() => r(null), 7500))])
+      if (pg && pg.price) { const n = Number(String(pg.price).replace(/[^\d.]/g, '')) || null; if (n) return n }
+    } catch {}
+    return null
+  }
+  const hits = await Promise.all(sites.map(async site => {
+    try {
+      const rs = await Promise.race([webSearch(`${q} price site:${site}`, 5), new Promise(r => setTimeout(() => r([]), 6000))]) || []
+      const cands = rs.filter(h => h.url && (/\/(dp|gp|p|product|buy|item)\//i.test(h.url) || h.url.includes(site))).slice(0, 2)
+      if (!cands.length) return null
+      for (const prod of cands) {   // try up to 2 product URLs — first hit that yields a price wins
+        const n = await readPrice(prod.url)
+        if (n) return { site: site.split('.')[0], url: prod.url, price: `₹${n.toLocaleString('en-IN')}`, priceNum: n }
+      }
+      return { site: site.split('.')[0], url: cands[0].url, price: null, priceNum: null }   // link, no price
+    } catch { return null }
+  }))
+  const valid = hits.filter(Boolean)
+  const priced = valid.filter(h => h.priceNum).sort((a, b) => a.priceNum - b.priceNum)
+  return { best: priced[0] || valid[0] || null, priced }
+}
+
+// Accessory / knockoff / compatible-with listings — never the actual product, and usually much cheaper,
+// which is exactly why a naive "cheapest match" grabs them. Reject them outright.
+const ACCESSORY_RE = /\b(case|cover|pouch|tips|ear\s?tips|eartips|silicone|protector|protective|skin|sticker|cable|charger\s+only|replacement|strap|holder|stand|guard|compatible\s+(?:with|for)|cover\s+for|for\s+(?:boat|realme|oneplus|jbl|sony|noise|nike|adidas|puma|asics))\b/i
+// Does a scraped listing actually match the SPECIFIC model we searched for? (So "boAt Airdopes 132"
+// takes the real 132's price — not a velpron knockoff or a ₹179 case that merely contains "boat".)
+function titleMatches(title, name) {
+  const t = String(title).toLowerCase()
+  if (ACCESSORY_RE.test(t)) return false
+  const all = String(name).toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter(Boolean)
+  const modelTok = all.find(w => /\d/.test(w) && w.length >= 2)   // 132, vs104, t100, c500 — the distinctive id
+  if (modelTok && !t.includes(modelTok)) return false            // must carry the exact model number
+  const STOP = new Set(['the', 'for', 'men', 'women', 'with', 'and', 'running', 'shoes', 'shoe', 'buds', 'bud', 'wireless', 'earbuds', 'sports', 'sport', 'new'])
+  const sig = all.filter(w => w.length > 2 && !STOP.has(w))
+  if (!sig.length) return true
+  return sig.filter(w => t.includes(w)).length >= Math.min(2, sig.length)
+}
+const approxLow = (priceStr) => { const m = String(priceStr || '').replace(/,/g, '').match(/\d{3,7}/); return m ? parseInt(m[0], 10) : null }
+
+// DEEP, REAL pricing: for each quality pick, drive Junior's REAL browser to search that exact model on
+// Amazon + Flipkart and read its REAL current price + rating (the browser reads what plain fetches can't,
+// incl. Amazon). Picks run sequentially (both sites in parallel per pick) so at most two browsers are up
+// at once — bounded, real, no fakes. A price floor from the model's own estimate rejects accessories that
+// slipped the title filter; the cheapest surviving GENUINE match is the deal.
+async function deepPricePicks(picks, max = 5) {
+  const web = await import('../agent/webAgent.js')
+  const domains = ['amazon.in', 'flipkart.com']
+  const out = []
+  for (const pick of picks.slice(0, max)) {
+    try {
+      const floor = approxLow(pick.price)
+      const lo = floor ? floor * 0.45 : 0   // reject a "match" priced far below the model's own estimate
+      const lists = await Promise.all(domains.map(d =>
+        web.collectPlatformParallel(d, pick.name, pick.name).then(g => (g || []).map(x => ({ ...x, platform: d }))).catch(() => [])))
+      const cand = lists.flat().filter(x => x && x.priceNum && x.priceNum >= lo && titleMatches(x.title, pick.name))
+      cand.sort((a, b) => a.priceNum - b.priceNum)
+      out.push({ pick, best: cand[0] || null, priced: cand })
+    } catch { out.push({ pick, best: null, priced: [] }) }
+  }
+  return out
+}
+
+// THE SHOPPING DECK: quality picks × real deal. Getting BOTH great quality AND reliable live prices out
+// of a fast card turned out to be the real wall — a live CATEGORY scrape returns gamed ₹200 no-name junk
+// a small model can't tell from a real brand. So the deck does what Manvir asked: NAMES FIRST, THEN GOES
+// DEEP. (1) The model names the genuinely best specific products (reliable — real brands/models). (2) For
+// each pick, Junior's REAL browser searches that exact model on Amazon + Flipkart and reads its REAL
+// current price + rating — no approximations, no fake reviews (deepPricePicks). Result: real quality
+// products, real live prices, real ratings, best-price-across-sites. Slower (real web work), but real —
+// the larder caches it and the warmer pre-explores recurring asks, so repeats are instant. "Buy the top
+// pick" hands to the stop-before-pay purchase loop. Where a page can't be priced, the pick still shows
+// with a model estimate ("~") + a real search link, clearly distinguished from live prices.
+export async function shopCard(cmd = '') {
+  const query = shopQuery(cmd)
+  if (query.length < 2) return null
+  const cons = parseConstraints(cmd)   // budget + rating/review floors; the rest the model + buy loop enforce
+  const budget = cons.budget
+  try {
+    const picks = await shopPicks(query, cons)   // quality spine, told ALL constraints so it picks in-spec
+    if (!picks || picks.length < 2) return null
+    const { imageSearch } = await import('../tools/webSearch.js')
+    const cap = s => s ? s[0].toUpperCase() + s.slice(1) : ''
+    // DEEP: real-browser live prices + ratings for the top picks (both sites per pick, sequential → ≤2
+    // browsers). Capped at 4 so a slow site can't push past the ear's 90s timeout; the rest show as
+    // clearly-labeled model estimates. The warmer pre-explores recurring asks, so repeats are instant.
+    const deep = await deepPricePicks(picks, 4).catch(() => [])
+    const byName = new Map(deep.map(d => [d.pick.name, d]))
+    const items = await Promise.all(picks.slice(0, 6).map(async (p) => {
+      const d = byName.get(p.name)
+      let images = [], image = null
+      try { const im = await Promise.race([imageSearch(String(p.name), 2), new Promise(r => setTimeout(() => r([]), 4500))]); images = (im || []).map(x => x.image || x.url).filter(Boolean).slice(0, 3); image = images[0] || null } catch {}
+      let priceStr = '', siteName = '', url = '', real = false, ratingStr = '', priceNum = null, ratingNum = null, reviewsNum = null
+      if (d?.best) {
+        real = true; priceNum = d.best.priceNum; ratingNum = toNum(d.best.rating); reviewsNum = toNum(d.best.reviews)
+        priceStr = `₹${d.best.priceNum.toLocaleString('en-IN')}`
+        siteName = cap((d.best.platform || '').split('.')[0]); url = d.best.url || ''
+        ratingStr = d.best.rating ? `${d.best.rating}★${d.best.reviews ? ` (${d.best.reviews})` : ''}` : ''
+      } else {
+        priceStr = p.price ? `~${String(p.price).replace(/^~+/, '').trim()}` : ''
+        priceNum = approxLow(p.price)   // estimate → lenient budget check only
+        url = `https://www.google.com/search?q=${encodeURIComponent(String(p.name) + ' buy india')}`
+      }
+      // CONSTRAINT CHECK. Budget: real price exact, estimate lenient (low end). Rating/reviews: only a REAL
+      // scraped value counts as "meets" — a pick we couldn't price is UNVERIFIED for those, never claimed
+      // to pass. Violations are flagged + sunk, not hidden; unverified sit between met and violated.
+      const flags = []
+      let violated = false, unverified = false
+      if (budget && priceNum && !inBudget(priceNum, budget)) { violated = true; flags.push(budget.max ? `over ₹${budget.max.toLocaleString('en-IN')}` : 'off-budget') }
+      if (cons.ratingMin) {
+        if (ratingNum == null) { unverified = true; flags.push('rating unverified') }
+        else if (ratingNum < cons.ratingMin) { violated = true; flags.push(`${ratingNum}★ < ${cons.ratingMin}★`) }
+      }
+      if (cons.reviewsMin) {
+        if (reviewsNum == null) { if (!unverified) { unverified = true; flags.push('reviews unverified') } }
+        else if (reviewsNum < cons.reviewsMin) { violated = true; flags.push(`${reviewsNum} reviews < ${cons.reviewsMin}`) }
+      }
+      const deal = (d?.priced?.length || 0) > 1 ? `best of ${d.priced.length}` : ''
+      const head = [priceStr, ratingStr, deal, ...flags].filter(Boolean).join(' · ')
+      // BEST-among-the-right ranking key: verified real quality (rating × review-trust) wins; unverified/violated fall.
+      const quality = (ratingNum || 0) * (0.5 + 0.5 * Math.min(reviewsNum || 0, 1000) / 1000)
+      return {
+        story: {
+          title: shortName(p.name, 90),
+          summary: trimToSentence([head, stripHtml(p.why || '')].filter(Boolean).join(' — '), 260),
+          url, source: siteName, image, images,
+        },
+        real, violated, unverified, quality,
+      }
+    }))
+    const clean = items.filter(x => x.story.title)
+    if (clean.length < 2) return null
+    // TIERS: fully-satisfying (met all, real-verified) → unverified → violated. Within the top tier, rank by
+    // real QUALITY (the BEST, not just a right one). Nothing hidden — violated items still show, flagged.
+    const met = clean.filter(x => !x.violated && !x.unverified).sort((a, b) => b.quality - a.quality)
+    const unv = clean.filter(x => !x.violated && x.unverified)
+    const bad = clean.filter(x => x.violated)
+    const ranked = [...met, ...unv, ...bad]
+    const rec = ranked[0]
+    if (rec && !rec.story.source) rec.story.source = 'Top pick'
+    const recName = rec?.story.title || picks[0].name
+    const story = ranked.map(x => x.story)
+    console.log(`[shopCard] ${story.length} picks — ${met.length} meet all, ${unv.length} unverified, ${bad.length} off-constraint${budget ? ` · budget ${budget.kind}` : ''}${cons.ratingMin ? ` · ≥${cons.ratingMin}★` : ''}${cons.reviewsMin ? ` · ≥${cons.reviewsMin} rev` : ''} — top "${shortName(recName, 40)}"`)
+    return {
+      kind: 'story', story, shop: true, real: clean.some(x => x.real), recommended: recName,
+      constraints: constraintPhrase(cons) || undefined,
+      actions: [
+        { label: `Buy the ${shortName(recName, 30)}`, command: `buy ${recName}` },
+        { label: 'Deep-explore live', command: `find me the best ${query}` },
+      ],
+    }
+  } catch (e) { console.warn('[shopCard]', e.message); return null }
+}
+
 export async function newsCard(reply = '') {
   // Prefer the freshly fetched rows (they carry URLs; the text reply doesn't)
   if (_newsCache.rows.length && Date.now() - _newsCache.at < 10 * 60 * 1000) {
-    await enrichNewsImages(_newsCache.rows)
+    await enrichNewsStories(_newsCache.rows)
     return { kind: 'news', news: _newsCache.rows, actions: dynamicNewsActions(_newsCache.rows) }
   }
   const lines = String(reply).split('\n').map(l => l.trim()).filter(Boolean)
@@ -795,7 +1327,7 @@ export async function newsCard(reply = '') {
   }
   if (items.length < 2) return null
   const rows = items.slice(0, 10)
-  await enrichNewsImages(rows)
+  await enrichNewsStories(rows)
   return { kind: 'news', news: rows, actions: dynamicNewsActions(rows) }
 }
 
@@ -992,6 +1524,8 @@ export async function buildCard(category, cmd = '', reply = '', blocks = []) {
       case 'weather': return await weatherCard(cmd)
       case 'calls':   return await callsCard()
       case 'news':    return await newsCard(reply)
+      case 'explainer': return await explainerCard(cmd)
+      case 'shop':    return await shopCard(cmd)
       case 'compare': return compareCard(reply)
       default:        return compareCard(reply)   // any reply with a real table gets the table UI
     }

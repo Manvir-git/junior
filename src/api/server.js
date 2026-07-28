@@ -25,6 +25,7 @@ import rateLimit from 'express-rate-limit'
 import fs from 'fs/promises'
 import fss from 'fs'
 import path from 'path'
+import os from 'os'
 import { fileURLToPath } from 'url'
 import multer from 'multer'
 import { JUNIOR_DIR, FILES, MEMORY_FILES } from '../constants.js'
@@ -296,8 +297,24 @@ let lastBrainUse = 0
 
 // Deterministic message-KIND classifier — drives per-type formatting in the apps. Order matters:
 // most-specific first. Cheap regexes on the command+reply, never a model call.
-function classifyMsgKind(cmd = '', reply = '') {
+// The chat-log/HTTP text for a self-narrating deck (the overlay speaks the content; this is just the
+// bubble that accompanies it, so it stays short).
+function deckLeadReply(cat, card) {
+  if (cat === 'news') return 'Here’s the latest.'
+  if (cat === 'shop') return card?.recommended ? `Best pick: ${card.recommended}.` : 'Here are the best options I found.'
+  return card?.story?.[0]?.title ? `Here’s a rundown on ${card.story[0].title}.` : 'Here’s a rundown.'
+}
+
+function classifyMsgKind(cmd = '', reply = '', routerCap = null) {
   const c = String(cmd).toLowerCase(), r = String(reply).toLowerCase()
+  // The SEMANTIC ROUTER, when it's confident, owns intent → card kind (its whole point: retire regex
+  // gates). Only these content intents map to a card kind; device/system cards stay reply-shape-driven.
+  if (routerCap === 'explainer') return 'explainer'
+  if (routerCap === 'news') return 'news'
+  // SHOP → the ranked-options deck, but ONLY for explore/compare turns that reached the card builder.
+  // A committed "buy/order/find-best X" is intercepted upstream by the conversational purchase loop
+  // (which returns its own ack + pushes results async), so those never reach here — no double-run.
+  if (routerCap === 'shop') return 'shop'
   // FILE/FOLDER LISTING format FIRST — "X — N items:" header or numbered *name* rows each followed
   // by a /path line (findFile + folderListing output). Must beat the media/music regexes so a
   // Desktop full of screenshots still renders as a tappable file list, not a "media" bubble.
@@ -504,6 +521,7 @@ app.post('/command', auth, async (req, res) => {
   // audio (TV, a podcast) must not reach the agent. Only gate phone-sourced or mode-flagged input —
   // typed Mac/desktop commands are deliberate and pass straight through.
   let message_ = message.trim()
+  global._lastCmdAt = Date.now()   // activity stamp — the knowledge warmer only works when Junior is idle
   const isPhoneSource = /^iphone/i.test(String(sourceDevice || ''))
   const isVoiceSource = captureMode || isPhoneSource
   // Entity snapping (Siri's library trick): rewrite fuzzy-matched artist/song spans in the
@@ -699,6 +717,11 @@ app.post('/command', auth, async (req, res) => {
     // and the app renders them natively — buttons instead of typed "yes", cards instead of text walls.
     const rich = { blocks: [] }
 
+    // SEMANTIC ROUTER in PARALLEL with the reply (same as the voice path) — a confident router
+    // decision, not a regex, picks the content-card kind (news/explainer → the narrated InfoDeck).
+    const routerP = import('../agent/intentRouter.js')
+      .then(m => m.classifyIntent(message_)).catch(() => null)
+
     const reply = await agentLoop(message_, 'app', {
       send: (m) => { responses.push(String(m)); return Promise.resolve() },
       isVoice: conversational,   // conversational turns use the lean, classify-skipping spoken path
@@ -708,6 +731,8 @@ app.post('/command', auth, async (req, res) => {
       rich,
     })
     const finalReply = reply || responses.join('\n') || '✓'
+    const _router = await routerP
+    const routerCap = (_router && _router.confidence >= 0.7) ? _router.capability : null
 
     // Inline confirmations: if this turn staged something awaiting approval, attach the buttons.
     try {
@@ -747,7 +772,7 @@ app.post('/command', auth, async (req, res) => {
     if (rich.blocks.length) chatMeta.blocks = rich.blocks
     // KIND tag — deterministic message-type so the apps can render each kind with its own layout
     // (music row, file list, brief card…) instead of undifferentiated text walls (Manvir's ask).
-    chatMeta.category = classifyMsgKind(message_, finalReply)
+    chatMeta.category = classifyMsgKind(message_, finalReply, routerCap)
     // ACTIVE-FILE context: any files-reply remembers its paths, so "send it to X" / "open it" later
     // acts on THE file just discussed — no re-finding, no ambiguity.
     if (chatMeta.category === 'files') {
@@ -764,8 +789,19 @@ app.post('/command', auth, async (req, res) => {
     // Deterministic real-data builders; null → the reply renders as before. Rides in history +
     // SSE + HTTP response so live replies AND reloaded history draw the same card.
     try {
-      const { buildCard } = await import('./cards.js')
-      const card = await buildCard(chatMeta.category, message_, finalReply, rich.blocks)
+      // KNOWLEDGE LARDER first (news/explainer/research): a fresh pre-computed result serves
+      // instantly; a miss computes live and is stored for next time. See larder.js.
+      const { larderGet, larderPut, larderable } = await import('./larder.js')
+      let card = null
+      if (larderable(chatMeta.category)) {
+        const warm = larderGet(chatMeta.category, message_)
+        if (warm && warm.card) { card = warm.card; chatMeta.fromLarder = true }
+      }
+      if (!card) {
+        const { buildCard } = await import('./cards.js')
+        card = await buildCard(chatMeta.category, message_, finalReply, rich.blocks)
+        if (card && larderable(chatMeta.category)) larderPut(chatMeta.category, message_, { card, reply: finalReply })
+      }
       if (card) chatMeta.card = card
     } catch (e) { console.warn('[cards]', e.message) }
     // DOUBLE-SPEAK FIX at the EMISSION point: a handler may have deliver()'d this exact text during
@@ -2014,6 +2050,7 @@ app.post('/internal/command', async (req, res) => {
   if (!isTrulyLocal(req)) return res.status(403).json({ error: 'local only' })
   const message = String(req.body?.message || '').trim()
   if (!message) return res.json({ reply: '' })
+  global._lastCmdAt = Date.now()   // activity stamp — the knowledge warmer only works when Junior is idle
   // ECHO GUARD (2026-07-26): the Mac ear can hear JUNIOR'S OWN WORDS spoken by the PHONE sitting next
   // to it (notification read-alouds, spoken replies) — twice it took commands from them. The backend
   // knows exactly what it told any device to speak (recordSpoken via deliver/tts) — if this "command"
@@ -2033,6 +2070,50 @@ app.post('/internal/command', async (req, res) => {
     const agentLoop = await getAgentLoop()
     const responses = []
     const rich = { blocks: [] }
+    // Kick the SEMANTIC ROUTER (parallel + cached) — it decides the route. This is the router's first
+    // promotion out of shadow: a confident decision (not a regex) picks the content-card kind.
+    const routerP = import('../agent/intentRouter.js')
+      .then(m => m.classifyIntent(message)).catch(() => null)
+
+    // ── NARRATED-DECK FAST PATH ─────────────────────────────────────────────────────────────────
+    // A confident news/explainer/shop intent becomes a self-narrating DECK — the overlay speaks it, so
+    // agentLoop's reply would be DISCARDED. So skip agentLoop entirely and go straight to the card: a
+    // warm larder hit serves instantly; a miss builds it — and THIS is where the real shop web-explora-
+    // tion runs, alone, instead of stacked on top of a wasted ~40s agentLoop. The route comes from the
+    // 0ms router-cache peek, or a short bounded wait on the live router. If the card can't be built
+    // (larder miss + build fail, or a misroute), we fall through to the normal agentLoop path so the
+    // user still gets a real answer — never a dead end.
+    try {
+      const { peekIntent } = await import('../agent/intentRouter.js')
+      let earlyCap = null
+      const peek = peekIntent(message)
+      if (peek) earlyCap = peek.capability
+      else { const r = await Promise.race([routerP, new Promise(res => setTimeout(() => res(null), 2000))]); if (r && r.confidence >= 0.7) earlyCap = r.capability }
+      const earlyCat = earlyCap ? classifyMsgKind(message, '', earlyCap) : null
+      if (earlyCat === 'news' || earlyCat === 'explainer' || earlyCat === 'shop') {
+        const { larderGet, larderPut, larderable } = await import('./larder.js')
+        let card = null, fromLarder = false
+        const warm = larderable(earlyCat) ? larderGet(earlyCat, message) : null
+        if (warm && warm.card) { card = warm.card; fromLarder = true }
+        if (!card) {
+          const { buildCard } = await import('./cards.js')
+          card = await buildCard(earlyCat, message, '', [])
+          if (card && larderable(earlyCat)) larderPut(earlyCat, message, { card, reply: '' })
+        }
+        if (card && (card.news?.length || card.story?.length)) {
+          const replyText = (fromLarder && warm.reply) ? warm.reply : deckLeadReply(earlyCat, card)
+          try {
+            const { appendMessage } = await import('../dashboard/chatStore.js')
+            appendMessage('user', message, { source: 'voice', device: 'mac_ear' })
+            appendMessage('assistant', replyText, { source: 'voice', device: 'mac_ear', category: earlyCat, card, narrateInUI: true, fromLarder })
+          } catch {}
+          console.log(`[internal/command] deck fast-path → ${earlyCat}${fromLarder ? ' (warm)' : ' (cold)'}`)
+          return res.json({ reply: replyText, ttsPath: null, blocks: [], category: earlyCat, card, narrateInUI: true, fromLarder })
+        }
+        // card missing → fall through to the normal path below (a real spoken answer)
+      }
+    } catch (e) { console.warn('[internal/command] deck fast-path:', e.message) }
+
     const reply = await agentLoop(message, 'app', {
       send: (m) => { responses.push(String(m)); return Promise.resolve() },
       isVoice: true,
@@ -2041,31 +2122,44 @@ app.post('/internal/command', async (req, res) => {
       rich,
     })
     const replyText = String(reply || responses.join('\n') || '✓')
-    // Log EVERY voice turn into the app conversation (Manvir: "every voice command should be registered
-    // in convo so I know what Junior did + why — easy to debug"). Tagged source:'voice' so mic turns are
-    // identifiable — and if a false wake ever slips through, the bogus command shows up here as evidence.
-    // (chat log moved BELOW the card build so the assistant line can carry blocks + card — without
-    // them, "show me a picture of X" reached the presence layer as text-only and no carousel showed.)
-    // Synthesize the reply in JUNIOR'S OWN voice (Kokoro) → a WAV the ear plays through its echo-cancelling
-    // engine. Far better than the ear's fallback `say`. Best-effort; ear falls back to `say` if no path.
+    const router = await routerP
+    const routerCap = (router && router.confidence >= 0.7) ? router.capability : null
+    // STRUCTURED PAYLOAD for the presence overlay (+ app): kind tag + per-kind card. rich.blocks is
+    // already populated by the agent. Classified FIRST so TTS can defer to per-item UI narration.
+    let category = null, card = null, fromLarder = false
+    try {
+      category = classifyMsgKind(message, replyText, routerCap)
+      // KNOWLEDGE LARDER: for the expensive content kinds (news/explainer/research), a fresh
+      // pre-computed result is served INSTANTLY — no live fetch. The Warmer keeps the common ones
+      // fresh in the background, so most asks land warm. A miss computes live (cold) and is stored.
+      const { larderGet, larderPut, larderable } = await import('./larder.js')
+      if (larderable(category)) {
+        const warm = larderGet(category, message)
+        if (warm && warm.card) { card = warm.card; fromLarder = true }
+      }
+      if (!card) {
+        const { buildCard } = await import('./cards.js')
+        card = await buildCard(category, message, replyText, rich.blocks)
+        if (card && larderable(category)) larderPut(category, message, { card, reply: replyText })
+      }
+    } catch (e) { console.warn('[internal/command] card:', e.message) }
+    // NEWS / EXPLAINER render as a narrated STORY deck in the presence layer (image+text+link, synced
+    // to the visible one). The ear must NOT also speak — the UI owns the voice for these.
+    // Any narrated deck (news rows OR a generic story deck: explainer, shop, …) — the overlay owns the
+    // voice for these, so the ear stays silent. Shape-based, not a per-category list, so new deck kinds
+    // (shop, research) narrate automatically.
+    const narrateInUI = !!card?.news?.length || !!card?.story?.length
+    // Synthesize the reply in JUNIOR'S OWN voice (Kokoro) → a WAV the ear plays. Skipped for
+    // UI-narrated categories (the overlay speaks per item instead — one voice, not two).
     let ttsPath = null
     try {
       const { synthToFile, KOKORO_AVAILABLE } = await import('../tools/ttsServer.js')
-      if (req.body.kokoro === true && KOKORO_AVAILABLE && replyText && replyText !== '✓') {
+      if (!narrateInUI && req.body.kokoro === true && KOKORO_AVAILABLE && replyText && replyText !== '✓') {
         const p = path.join(JUNIOR_HOME, 'ear_reply.wav')
         await synthToFile(replyText.slice(0, 700), p)
         ttsPath = p
       }
     } catch (e) { console.warn('[internal/command] kokoro synth:', e.message) }
-    // STRUCTURED PAYLOAD for the presence overlay (+ app): kind tag + per-kind card. rich.blocks is
-    // already populated by the agent (e.g. showMedia pushes a media card). Purely additive — existing
-    // callers read only reply/ttsPath.
-    let category = null, card = null
-    try {
-      category = classifyMsgKind(message, replyText)
-      const { buildCard } = await import('./cards.js')
-      card = await buildCard(category, message, replyText, rich.blocks)
-    } catch (e) { console.warn('[internal/command] card:', e.message) }
     // Chat log — the assistant line CARRIES the riches (blocks/category/card), because chat is how
     // the presence layer and the apps consume turns: without them a voice "show me a picture of X"
     // arrived text-only and the carousel never showed.
@@ -2077,10 +2171,12 @@ app.post('/internal/command', async (req, res) => {
         if (rich.blocks.length) extras.blocks = rich.blocks
         if (category) extras.category = category
         if (card) extras.card = card
+        if (narrateInUI) extras.narrateInUI = true
+        if (fromLarder) extras.fromLarder = true
         appendMessage('assistant', replyText, { source: 'voice', device: 'mac_ear', ...extras })
       }
     } catch (e) { console.warn('[internal/command] chat log:', e.message) }
-    res.json({ reply: replyText, ttsPath, blocks: rich.blocks, category, card })
+    res.json({ reply: replyText, ttsPath, blocks: rich.blocks, category, card, narrateInUI, fromLarder })
   } catch (e) {
     console.warn('[internal/command]', e.message)
     res.status(500).json({ reply: `Error: ${e.message}` })
@@ -2688,6 +2784,7 @@ app.post('/internal/ui-event', async (req, res) => {
     const { pushUiEvent } = await import('../agent/uiEvents.js')
     const event = String(req.body?.event || '').trim()
     if (event) {
+      console.log(`[ui-event] ${event}${req.body?.detail ? ' ' + req.body.detail : ''}`)
       pushUiEvent(event, String(req.body?.detail || ''))
       if (event === 'video_closed' || event === 'video_ended') globalThis.__videoSessionAt = 0
       if (event === 'video_play_manual') globalThis.__videoSessionAt = Date.now()
@@ -2703,7 +2800,12 @@ app.get('/videofile/:name', (req, res) => {
   if (!/^[a-f0-9]{12}\.mp4$/.test(name)) return res.status(400).end()
   const fp = path.join(os.homedir(), '.junior', 'video_cache', name)
   if (!fss.existsSync(fp)) return res.status(404).end()
-  res.sendFile(fp)
+  // dotfiles:'allow' is MANDATORY — the path runs through `.junior`, and sendFile's default
+  // ('ignore') 404s any dot-segment. Without it the local HD file was never servable: the Mac's
+  // HD-swap HEAD always 404'd (video stuck at 360p) and the cached-file fast path was dead.
+  res.sendFile(fp, { dotfiles: 'allow' }, (err) => {
+    if (err && !res.headersSent) res.status(err.statusCode || 500).end()
+  })
 })
 
 // HD video streaming proxy: AVFoundation cannot negotiate with googlevideo directly (its probe
@@ -4998,6 +5100,7 @@ app.listen(PORT, () => {
   startRelayHeartbeat()
   drainRelayQueue()
   startTaskBrain()
+  import('./warmer.js').then(m => m.startWarmer()).catch(e => console.warn('[warmer] start:', e.message))
 
   // ORPHAN-BROWSER REAPER — a pm2 restart kills the process that held the shop browser's handle,
   // but the Chrome child survives: an about:blank window squatting on the screen for hours (found

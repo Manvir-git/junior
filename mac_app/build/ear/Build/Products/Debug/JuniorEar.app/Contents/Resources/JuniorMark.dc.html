@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+@keyframes jm-spin{to{transform:rotate(360deg)}}
+@keyframes jm-breathe{0%,100%{transform:scale(1)}50%{transform:scale(1.055)}}
+@keyframes jm-corepulse{0%,100%{transform:scale(1)}50%{transform:scale(1.34)}}
+@keyframes jm-shake{10%,90%{transform:translateX(-.7px)}30%,70%{transform:translateX(1.1px)}50%{transform:translateX(-1.1px)}}
+@keyframes jm-pop{0%{transform:scale(.72);opacity:.5}62%{transform:scale(1.1)}100%{transform:scale(1);opacity:1}}
+@keyframes jm-scan{0%{transform:translateY(-9px);opacity:0}18%{opacity:1}82%{opacity:1}100%{transform:translateY(9px);opacity:0}}
+@keyframes jm-bar-drift{0%,100%{transform:scaleY(.5)}50%{transform:scaleY(.72)}}
+@keyframes jm-bar-talk{0%,100%{transform:scaleY(.28)}50%{transform:scaleY(1)}}
+@keyframes jm-bar-wave{0%,100%{transform:scaleY(.3)}40%{transform:scaleY(.95)}}
+</style>
+</helmet>
+<div style="{{ rootStyle }}">
+  <div style="{{ glassStyle }}">
+    <div style="position:absolute;left:14%;right:14%;top:2.5%;height:9%;border-radius:50%;background:rgba(255,255,255,.42);filter:blur(2px);pointer-events:none"></div>
+    <div style="position:absolute;inset:0;border-radius:inherit;box-shadow:inset 0 1px 0 rgba(255,255,255,.30),inset 0 -1px 0 rgba(255,255,255,.07),inset 0 0 0 1px rgba(255,255,255,.13);pointer-events:none"></div>
+  </div>
+  <svg viewBox="0 0 48 48" style="{{ svgStyle }}">
+    <defs>
+      <linearGradient id="{{ gid }}" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" style="{{ stopA }}"></stop>
+        <stop offset="46%" style="{{ stopB }}"></stop>
+        <stop offset="100%" style="{{ stopC }}"></stop>
+      </linearGradient>
+    </defs>
+    <sc-if value="{{ isAperture }}" hint-placeholder-val="{{ true }}">
+      <g style="{{ spinStyle }}">
+        <circle cx="24" cy="24" r="17" style="{{ segStyle }}"></circle>
+      </g>
+      <circle cx="24" cy="24" r="11.4" style="{{ progStyle }}"></circle>
+      <circle cx="24" cy="24" r="4" style="{{ coreStyle }}"></circle>
+      <circle cx="24" cy="24" r="1.5" style="{{ pipStyle }}"></circle>
+    </sc-if>
+    <sc-if value="{{ isReticle }}" hint-placeholder-val="{{ false }}">
+      <g style="{{ bracketStyle }}">
+        <path d="M8 16.5V9.6a1.6 1.6 0 0 1 1.6-1.6h6.9" style="{{ armStyle }}"></path>
+        <path d="M40 16.5V9.6a1.6 1.6 0 0 0-1.6-1.6h-6.9" style="{{ armStyle }}"></path>
+        <path d="M8 31.5v6.9a1.6 1.6 0 0 0 1.6 1.6h6.9" style="{{ armStyle }}"></path>
+        <path d="M40 31.5v6.9a1.6 1.6 0 0 1-1.6 1.6h-6.9" style="{{ armStyle }}"></path>
+      </g>
+      <g style="{{ spinStyle }}">
+        <rect x="18.6" y="18.6" width="10.8" height="10.8" rx="1.4" style="{{ segStyle }}"></rect>
+      </g>
+      <circle cx="24" cy="24" r="3.1" style="{{ coreStyle }}"></circle>
+      <sc-if value="{{ scanning }}" hint-placeholder-val="{{ false }}">
+        <line x1="12" y1="24" x2="36" y2="24" style="{{ scanStyle }}"></line>
+      </sc-if>
+    </sc-if>
+    <sc-if value="{{ isSpine }}" hint-placeholder-val="{{ false }}">
+      <sc-for list="{{ bars }}" as="b" hint-placeholder-count="5">
+        <rect x="{{ b.x }}" y="7" width="{{ b.w }}" height="34" rx="{{ b.r }}" style="{{ b.style }}"></rect>
+      </sc-for>
+    </sc-if>
+    <sc-if value="{{ isOff }}" hint-placeholder-val="{{ false }}">
+      <line x1="13" y1="35" x2="35" y2="13" style="{{ slashStyle }}"></line>
+    </sc-if>
+  </svg>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props="{&quot;$preview&quot;:{&quot;width&quot;:180,&quot;height&quot;:180},&quot;variant&quot;:{&quot;editor&quot;:&quot;enum&quot;,&quot;options&quot;:[&quot;aperture&quot;,&quot;reticle&quot;,&quot;spine&quot;],&quot;default&quot;:&quot;aperture&quot;,&quot;tsType&quot;:&quot;string&quot;},&quot;state&quot;:{&quot;editor&quot;:&quot;enum&quot;,&quot;options&quot;:[&quot;idle&quot;,&quot;wake&quot;,&quot;listening&quot;,&quot;thinking&quot;,&quot;speaking&quot;,&quot;working&quot;,&quot;result&quot;,&quot;asking&quot;,&quot;error&quot;,&quot;muted&quot;,&quot;offline&quot;],&quot;default&quot;:&quot;idle&quot;,&quot;tsType&quot;:&quot;string&quot;},&quot;size&quot;:{&quot;editor&quot;:&quot;int&quot;,&quot;default&quot;:30,&quot;min&quot;:14,&quot;max&quot;:120,&quot;unit&quot;:&quot;px&quot;,&quot;tsType&quot;:&quot;number&quot;},&quot;motion&quot;:{&quot;editor&quot;:&quot;range&quot;,&quot;default&quot;:40,&quot;min&quot;:0,&quot;max&quot;:100,&quot;tsType&quot;:&quot;number&quot;},&quot;progress&quot;:{&quot;editor&quot;:&quot;float&quot;,&quot;default&quot;:0,&quot;min&quot;:0,&quot;max&quot;:1,&quot;step&quot;:0.05,&quot;tsType&quot;:&quot;number&quot;},&quot;live&quot;:{&quot;editor&quot;:&quot;boolean&quot;,&quot;default&quot;:false,&quot;tsType&quot;:&quot;boolean&quot;}}">
+// Junior's SCREEN mark. Deliberately not the in-app constellation: that mark is additive light and
+// additive light cannot exist on white. This one is hard-edged vector, so a single drop-shadow stack
+// gives every stroke a true dark rim (drop-shadow follows a crisp silhouette — the same trick fails on
+// a soft glow, whose silhouette is one blob). Result: one identical mark on paper, code and film, with
+// no plate, no lens, no per-surface branching.
+// Colour has to clear two extremes at once, so the accent is a MID-TONE and the mark is rendered as
+// metal rather than flat fill: a vertical light→deep ramp per shape. On paper the deep end carries the
+// contrast a pale gold never had; on dark the light end carries the luminance. One palette, no branching.
+const AC = { idle:'#f2bc41', wake:'#ffd05a', listening:'#ffd05a', thinking:'#f2bc41', speaking:'#ffd05a',
+  working:'#5cc8e8', result:'#4fd188', asking:'#f2e6c4', error:'#ff5c52', muted:'#a3a3af', offline:'#a3a3af' };
+const hex = (h) => [1,3,5].map(i => parseInt(h.slice(i, i+2), 16));
+const mix = (h, to, a) => '#' + hex(h).map((c,i) => Math.round(c + (to[i] - c) * a).toString(16).padStart(2,'0')).join('');
+const IVORY = [255,251,226], SOLAR = [199,124,18];
+// n = segment count, open = fraction of each step left as gap, spin = seconds/turn (neg = reverse)
+const S = {
+  idle:      { n:3, open:.30, spin:52,  core:3.2, w:1.5 },
+  wake:      { n:3, open:.50, spin:13,  core:4.5, w:1.9, pop:1 },
+  listening: { n:4, open:.54, spin:10,  core:4.6, w:2.0 },
+  thinking:  { n:6, open:.62, spin:2.1, core:2.8, w:1.7 },
+  speaking:  { n:4, open:.36, spin:17,  core:4.1, w:1.9, pulse:.62 },
+  working:   { n:2, open:.14, spin:34,  core:2.9, w:1.5 },
+  result:    { n:1, open:0,   spin:0,   core:4.6, w:2.0 },
+  asking:    { n:2, open:.44, spin:-24, core:3.4, w:1.7, pulse:1.5 },
+  error:     { n:4, open:.30, spin:0,   core:3.6, w:2.0 },
+  muted:     { n:1, open:.93, spin:0,   core:2.2, w:1.5 },
+  offline:   { n:9, open:.76, spin:0,   core:2.0, w:1.4 }
+};
+const C17 = 2 * Math.PI * 17, RECT_P = 4 * 10.8 + 2 * Math.PI * 1.4 - 8 * 1.4;
+
+class Component extends DCLogic {
+  componentDidMount(){ if (this.props.live) this.loop(); }
+  componentWillUnmount(){
+    cancelAnimationFrame(this.raf); clearTimeout(this.tick);
+    try { document.documentElement.style.removeProperty('--jm-level'); } catch(e) {}
+  }
+  // Only the mic envelope needs JS; everything else is transform-only keyframes. Published as a CSS
+  // var so the live mark reacts without a React re-render.
+  loop = () => {
+    const st = this.props.state;
+    const talk = st === 'listening' || st === 'wake' || st === 'speaking';
+    if (talk) {
+      const m = (this.props.motion ?? 40) / 100;
+      this.t = (this.t || 0) + .06 + m * .06;
+      const a = Math.sin(this.t) * .5 + Math.sin(this.t * 2.31) * .3 + Math.sin(this.t * 4.7) * .2;
+      const lv = Math.max(0, Math.min(1, (.5 + a * .5) * (.45 + m * .75)));
+      document.documentElement.style.setProperty('--jm-level', lv.toFixed(3));
+      this.raf = requestAnimationFrame(this.loop);
+    } else {
+      document.documentElement.style.setProperty('--jm-level', '0');
+      cancelAnimationFrame(this.raf);
+      this.tick = setTimeout(this.loop, 240);
+    }
+  };
+  // Two materials, no gradients in either. Liquid glass is a flat translucent tint over a live blur —
+  // the app behind it stays legible through the shell; solid is the system surface, fully opaque.
+  shell(px, solid){
+    const ins = (-px*.115).toFixed(1), r = (px*.34).toFixed(1), b = (px*.24).toFixed(0);
+    const base = `position:absolute;inset:${ins}px;border-radius:${r}px;pointer-events:none;`;
+    // No cast shadow anywhere on the glass: the lit bevel and the base hairline carry the edge. The mark
+    // never adapts — it keeps its own dark ground so the gold reads identically on paper, code and film.
+    if (solid) return base + `background:#0b0b11;box-shadow:inset 0 0 0 1px rgba(255,255,255,.10)`;
+    return base + `background:radial-gradient(130% 92% at 50% -14%,rgba(255,255,255,.10),rgba(255,255,255,0) 62%) padding-box,linear-gradient(0deg,rgba(20,19,28,.62),rgba(20,19,28,.62)) padding-box,linear-gradient(180deg,rgba(255,255,255,.42) 0%,rgba(255,255,255,.06) 34%,rgba(255,255,255,0) 74%) border-box;background-blend-mode:screen,normal,normal;border:1px solid transparent;backdrop-filter:blur(${b}px) saturate(1.35);-webkit-backdrop-filter:blur(${b}px) saturate(1.35);box-shadow:inset 0 -1px 0 rgba(0,0,0,.14)`;
+  }
+  renderVals(){
+    const p = this.props;
+    const st = S[p.state] ? p.state : 'idle';
+    const cfg = S[st], ac = AC[st], px = Number(p.size) || 30;
+    const v = p.variant || 'aperture';
+    const m = (p.motion ?? 40) / 100;
+    const prog = Math.max(0, Math.min(1, Number(p.progress) || 0));
+    const off = st === 'muted' || st === 'offline';
+    const dim = st === 'muted' ? .5 : st === 'offline' ? .42 : 1;
+    const live = !!p.live;
+    // Dual-polarity rim: two tight blacks for bright surfaces, one warm bloom for dark ones. Because the
+    // art is hard-edged, each stroke gets its own outline instead of the whole mark getting a halo.
+    const rim = `drop-shadow(0 0 3px ${ac}${st==='idle'?'59':'8c'}) drop-shadow(0 0 7px ${ac}40)`;
+    const spinDur = cfg.spin ? Math.abs(cfg.spin) / (.55 + m) : 0;
+    const breathe = st === 'idle' ? `,jm-breathe ${(7 - m * 2.4).toFixed(1)}s ease-in-out infinite` : '';
+    const perim = v === 'reticle' ? RECT_P : C17;
+    const step = perim / cfg.n, L = step * (1 - cfg.open);
+    const gid = `jm-${v}-${st}`, paint = `url(#${gid})`;
+    const stroke = `stroke:${paint};stroke-width:${cfg.w};fill:none;stroke-linecap:round`;
+    const lvScale = live ? 'scale(calc(1 + var(--jm-level,0) * .42))' : 'scale(1)';
+    const coreAnim = cfg.pulse ? `jm-corepulse ${cfg.pulse}s ease-in-out infinite`
+      : (st === 'listening' ? 'none' : (cfg.pop ? 'jm-pop .34s ease-out 1' : 'none'));
+
+    return {
+      gid,
+      stopA: `stop-color:${mix(ac, IVORY, .78)}`,
+      stopB: `stop-color:${ac}`,
+      stopC: `stop-color:${mix(ac, SOLAR, .62)}`,
+      isAperture: v === 'aperture', isReticle: v === 'reticle', isSpine: v === 'spine',
+      isOff: off, scanning: v === 'reticle' && (st === 'listening' || st === 'thinking' || st === 'working'),
+      rootStyle: `position:relative;flex:none;width:${px}px;height:${px}px;display:block;opacity:${dim};transition:opacity .45s ease;animation:${st === 'error' ? 'jm-shake .4s cubic-bezier(.36,.07,.19,.97) 1' : 'none'}`,
+      glassStyle: this.shell(px, p.shell === 'solid'),
+      _groundStyle: `position:absolute;left:50%;top:50%;width:${(px*.5).toFixed(1)}px;height:${(px*.5).toFixed(1)}px;margin:${(-px*.25).toFixed(1)}px 0 0 ${(-px*.25).toFixed(1)}px;border-radius:50%;background:rgba(7,6,12,.55);filter:blur(${(px*.115).toFixed(1)}px);pointer-events:none`,
+      svgStyle: `display:block;width:100%;height:100%;overflow:visible;filter:${rim}`,
+
+      spinStyle: `transform-origin:24px 24px;animation:${cfg.spin ? `jm-spin ${spinDur.toFixed(1)}s linear infinite${cfg.spin < 0 ? ' reverse' : ''}` : 'none'}${breathe}`,
+      segStyle: `${stroke};stroke-dasharray:${L.toFixed(2)} ${(step - L).toFixed(2)};transition:stroke-dasharray .42s cubic-bezier(.2,.8,.2,1),stroke .4s ease,stroke-width .3s ease`,
+      progStyle: st === 'working'
+        ? `stroke:${paint};stroke-width:2.4;fill:none;stroke-linecap:round;stroke-dasharray:${(prog * 71.6).toFixed(2)} 71.6;transform:rotate(-90deg);transform-origin:24px 24px;transition:stroke-dasharray .5s ease;opacity:.95`
+        : 'display:none',
+      coreStyle: `fill:${paint};stroke:none;transform-origin:24px 24px;transform:${st === 'listening' ? lvScale : 'scale(1)'};animation:${coreAnim};r:${cfg.core};transition:r .35s ease,fill .4s ease`,
+      pipStyle: st === 'result' || st === 'speaking' ? `fill:rgba(10,8,4,.55);stroke:none` : 'display:none',
+
+      bracketStyle: `transform-origin:24px 24px;transform:scale(${st === 'listening' || st === 'wake' ? 1.06 : st === 'thinking' ? .9 : st === 'result' ? 1 : .94});transition:transform .5s cubic-bezier(.2,.8,.2,1);animation:${breathe.slice(1) || 'none'}`,
+      armStyle: `${stroke};stroke-linejoin:round`,
+      scanStyle: `stroke:${paint};stroke-width:1.3;stroke-linecap:round;opacity:.8;animation:jm-scan ${(1.5 - m * .6).toFixed(2)}s ease-in-out infinite`,
+      slashStyle: `stroke:${paint};stroke-width:2;stroke-linecap:round;opacity:.9`,
+
+      bars: [0, 1, 2, 3, 4].map(i => {
+        const w = 2.8, gap = 3.6, x = 24 - (5 * w + 4 * gap) / 2 + i * (w + gap);
+        const mid = 1 - Math.abs(i - 2) / 2.6;               // centre bars are the tallest
+        const base = off ? .07 : st === 'result' ? .34 + mid * .5 : .2 + mid * .34;
+        const anim = off || st === 'result' ? 'none'
+          : st === 'listening' || st === 'speaking' ? `jm-bar-talk ${(.56 + i % 2 * .12) / (.5 + m)}s ease-in-out infinite`
+          : st === 'thinking' || st === 'working' ? `jm-bar-wave ${(1.15 / (.5 + m)).toFixed(2)}s ease-in-out infinite`
+          : `jm-bar-drift ${(4.6 - m * 1.4).toFixed(1)}s ease-in-out infinite`;
+        return { x: x.toFixed(2), w, r: (w / 2).toFixed(2),
+          style: `fill:${paint};transform-origin:24px 24px;transform:scaleY(${base.toFixed(3)}) ${live && (st === 'listening' || st === 'speaking') ? `scaleY(calc(.55 + var(--jm-level,0) * 1.1))` : ''};animation:${anim};animation-delay:${(i * .07).toFixed(2)}s;transition:transform .4s ease,fill .4s ease` };
+      })
+    };
+  }
+}
+</script>
+</body>
+</html>

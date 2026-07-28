@@ -1,3 +1,4 @@
+import { writeJsonAtomic } from '../utils/atomicWrite.js'
 /**
  * memorySynthesizer.js
  * Nightly job (2am IST) — reads all memory source files and writes one clean
@@ -27,9 +28,7 @@ function readJson(p) {
 }
 
 function writeJson(p, data) {
-  const tmp = p + '.tmp'
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2))
-  fs.renameSync(tmp, p)
+  writeJsonAtomic(p, JSON.stringify(data, null, 2))
 }
 
 // Extract a plain value from a memory fact — handles both raw values and {value:...} objects

@@ -48,3 +48,7 @@ src/memory/*.json
 /~
 m7out.txt
 .wwebjs_auth.dead-*
+# runtime memory files that leaked into the repo (now written to ~/.junior; audit 2026-07-28)
+src/memory/schedule.json
+src/memory/working.json
+src/memory/*.json

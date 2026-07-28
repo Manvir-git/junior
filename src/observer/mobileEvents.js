@@ -6,7 +6,9 @@ import { fileURLToPath } from 'url'
 const JUNIOR_DIR    = path.join(homedir(), '.junior')
 const EVENTS_FILE   = path.join(JUNIOR_DIR, 'mobile_events.jsonl')
 const PLACES_FILE   = path.join(JUNIOR_DIR, 'known_places.json')
-const SCHEDULE_FILE = fileURLToPath(new URL('../memory/schedule.json', import.meta.url))
+// Runtime PII (wake/sleep/location routine) belongs in ~/.junior, NEVER in the git-tracked repo —
+// the old repo-relative path was committing his daily routine to git (audit #5, privacy).
+const SCHEDULE_FILE = path.join(homedir(), '.junior', 'memory', 'facts', 'schedule.json')
 const DAYS = ['sunday','monday','tuesday','wednesday','thursday','friday','saturday']
 
 // ── Parse a [mobile] message from Telegram ────────────────────────────────────

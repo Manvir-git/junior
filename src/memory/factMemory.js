@@ -1,7 +1,7 @@
 import fs from 'fs'
 import path from 'path'
 import { homedir } from 'os'
-import { writeJsonAtomic } from '../utils/atomicWrite.js'
+import { writeJsonAtomic, readJsonSafe, withLockSync } from '../utils/atomicWrite.js'
 
 const FACTS_DIR  = path.join(homedir(), '.junior', 'memory', 'facts')
 const INDEX_FILE = path.join(FACTS_DIR, 'index.json')
@@ -97,8 +97,25 @@ export function fuzzyMatchKey(existingKeys, newKey) {
   return best
 }
 
-function readIndex() {
-  try { return JSON.parse(fs.readFileSync(INDEX_FILE, 'utf8')) } catch { return {} }
+// Safe read: a corrupt index is quarantined + restored from .bak — never silently treated as empty
+// (the auto-create path used to amplify one bad read into a wiped index).
+function readIndex() { return readJsonSafe(INDEX_FILE, {}) }
+
+// TRUST HIERARCHY — rank by ACTUAL provenance, prefix-matched. The 2026-07-28 audit confirmed the old
+// exact-string 'user' check was INVERTED in practice: LLM-extracted guesses were labeled 'user' (top
+// trust) while genuinely user-stated facts carried 'user_stated_2026-07-17' / 'dashboard' / 'manual'
+// and got no protection at all. Rule: an explicit human act (said it, typed it, approved it) outranks
+// anything a model extracted, which outranks anything passively observed/seeded.
+const TRUST_TIERS = [
+  { rank: 4, rx: /^(user($|_stated|_approved)|dashboard|manual)/ },            // explicit human
+  { rank: 2, rx: /^(extracted|conversation|learner|miner|mined|summary)/ },    // model-extracted
+  { rank: 1, rx: /^(observed|inferred|addressbook|seed|screen|activity|mail)/ }, // passive/seeded
+]
+export function sourceTrust(source) {
+  const s = String(source || '').toLowerCase()
+  if (!s) return 2                                       // legacy unlabeled: mid trust
+  for (const t of TRUST_TIERS) if (t.rx.test(s)) return t.rank
+  return 2
 }
 
 // CLOSED category vocabulary. gemma names categories freely ("food_prefs", "life", "misc_info")
@@ -145,8 +162,14 @@ function resolveFilePath(category) {
   return path.join(FACTS_DIR, `${category}.json`)
 }
 
+// Safe read: corrupt file → quarantined + auto-restored from the .bak writeJsonAtomic keeps.
+// A store that exists but can't be read (and has no backup) must never silently look "empty" —
+// the next write-back would erase it (the audit's #1 data-loss class).
 function readFactFile(filePath) {
-  try { return JSON.parse(fs.readFileSync(filePath, 'utf8')) } catch { return {} }
+  const marker = { __unreadable: true }
+  try { fs.accessSync(filePath) } catch { return {} }              // missing = genuinely empty
+  const out = readJsonSafe(filePath, marker)
+  return out === marker ? marker : out
 }
 
 // Atomic — a crash mid-write must never truncate a fact file: readFactFile's catch
@@ -172,9 +195,14 @@ export function writeFact(category, key, value, options = {}) {
     ttl_days:     ttl,
     expires_at:   addDays(now, ttl).toISOString(),
   }
+  const entryTrust = sourceTrust(entry.source)
 
   const filePath = resolveFilePath(cat)
+  // LOCKED read-modify-write: five pm2 processes write these files; without the lock two concurrent
+  // cycles silently drop one side's fact (audit-confirmed). Lock hold time is microseconds.
+  return withLockSync(filePath, () => {
   const data = readFactFile(filePath)
+  if (data && data.__unreadable) { console.error(`[memory] REFUSING write into unreadable store ${path.basename(filePath)}`); return null }
   // Merge into the existing key for this fact instead of minting a near-duplicate —
   // the extractor wrote favourite_fruit next to favourite_test_fruit ("test" dropped).
   // WRITE-TIME synonym resolution: "sleep_pattern" arriving while "sleep_schedule" exists merges
@@ -186,16 +214,52 @@ export function writeFact(category, key, value, options = {}) {
     if (grp) target = Object.keys(data).find(k => grp.includes(canonKey(k))) || grp[0]
   }
   if (!target) target = canonKey(key)
-  // TRUST GUARD — a USER-stated fact is never silently clobbered by a lower-trust source
-  // (mined conversation guess, observer inference). The newcomer lands in history instead,
-  // so nothing is lost but the truth stays on top. User→user updates overwrite normally.
+
+  // PROTECTED IDENTITY KEYS — auto-extraction must never touch these; only an explicit human act may.
+  // (Guard now lives IN writeFact, so no caller can forget it; prefix keys canonicalize first.)
+  if (isProtectedKey(canonKey(target)) && entryTrust < 4) {
+    console.warn(`[memory] blocked ${entry.source} write to protected key "${target}"`)
+    return { deflected: true, reason: 'protected-key', target }
+  }
+
+  // ENTITY-BLOB PROTECTION (audit finding #1, critical): people.json keys person BLOBS by bare name
+  // ('amrit' → 19 curated fields, no .value), while extractors emit personname_field keys
+  // ('amrit_employer'). The subset fuzzy-match maps one onto the other, and the old code REPLACED the
+  // whole blob with a single {value} entry — silent destruction of a curated profile. Now: a fact
+  // arriving at a blob attaches as a FIELD on the blob (amrit.employer = {…}), never replaces it.
+  const existingAtTarget = data[target]
+  const isBlob = existingAtTarget && typeof existingAtTarget === 'object' && existingAtTarget.value === undefined && !Array.isArray(existingAtTarget)
+  if (isBlob) {
+    const targetWords = new Set(canonKey(target).split('_'))
+    const field = canonKey(key).split('_').filter(w => !targetWords.has(w)).join('_') || 'note'
+    const prevField = existingAtTarget[field]
+    // Trust guards the EXISTING field's value — a NEW field on a curated blob is pure addition (there
+    // is no user statement to protect yet) and lands normally, with its own source stamped for future
+    // trust checks. Only an existing higher-trust field deflects a lower-trust overwrite to history.
+    const fieldTrust = (prevField && typeof prevField === 'object') ? sourceTrust(prevField.source || existingAtTarget.source) : (prevField !== undefined ? sourceTrust(existingAtTarget.source) : 0)
+    if (prevField !== undefined && fieldTrust > entryTrust) {
+      const holder = (prevField && typeof prevField === 'object') ? prevField : (existingAtTarget[field] = { value: prevField, source: existingAtTarget.source })
+      holder.history = [...(holder.history || []), { value, source: entry.source, ts: entry.last_updated }].slice(-3)
+    } else {
+      if (prevField !== undefined && typeof prevField === 'object' && String(prevField.value) !== String(value)) {
+        entry.history = [...(prevField.history || []), { value: prevField.value, source: prevField.source, ts: prevField.last_updated }].slice(-3)
+      }
+      existingAtTarget[field] = entry
+    }
+    writeFactFile(filePath, data)
+    return entry
+  }
+
+  // TRUST GUARD (hierarchy, prefix-matched — not the old exact-'user' check): a higher-trust fact is
+  // never silently clobbered by a lower-trust source. The newcomer lands in history instead, so
+  // nothing is lost but the truth stays on top. Equal/higher trust overwrites normally (with history).
   const existing = data[target]
-  if (existing && typeof existing === 'object' && existing.source === 'user' && entry.source !== 'user') {
+  if (existing && typeof existing === 'object' && sourceTrust(existing.source) > entryTrust) {
     existing.history = [...(existing.history || []), {
       value, source: entry.source, ts: entry.last_updated,
     }].slice(-3)
     writeFactFile(filePath, data)
-    return existing
+    return { ...existing, deflected: true, reason: 'lower-trust' }
   }
   // Overwriting? Keep the old value in history so a bad update is reversible.
   if (existing && typeof existing === 'object' && existing.value !== undefined && String(existing.value) !== String(value)) {
@@ -207,6 +271,7 @@ export function writeFact(category, key, value, options = {}) {
   data[target] = entry
   writeFactFile(filePath, data)
   return entry
+  })
 }
 
 // ── pruneExpiredFacts ─────────────────────────────────────────────────────────
@@ -222,16 +287,20 @@ export function pruneExpiredFacts() {
     if (!meta.file) continue
     const filePath = path.join(FACTS_DIR, path.basename(meta.file))
     const data = readFactFile(filePath)
-    let pruned = 0
+    let pruned = 0, refreshed = 0
 
     for (const key of Object.keys(data)) {
       const entry = data[key]
       if (entry?.expires_at && new Date(entry.expires_at) < now) {
+        // A fact the user EXPLICITLY stated never silently evaporates on a TTL — people don't expect
+        // "remember my blood group" to be forgotten in a year. Refresh it one TTL instead.
+        if (sourceTrust(entry.source) >= 4) { entry.expires_at = addDays(now, entry.ttl_days || 365).toISOString(); refreshed++; continue }
         delete data[key]
         pruned++
       }
     }
 
+    if (refreshed > 0 && pruned === 0) { try { writeFactFile(filePath, data) } catch {} }   // persist refreshes even with nothing pruned
     if (pruned > 0) {
       try {
         writeFactFile(filePath, data)

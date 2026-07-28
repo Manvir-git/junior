@@ -38,20 +38,42 @@ export const cos = (a, b) => {
 }
 
 // In-memory index, loaded once, appended on remember (file is the durable truth).
-let _index = null
+// Reload when the file grows — each pm2 process kept a FOREVER-cache, so memories written by one
+// process were invisible to the others until restart (audit low). Cheap mtime check per access.
+let _index = null, _loadedMtime = 0
 function loadIndex() {
-  if (_index) return _index
-  _index = []
+  let mtime = 0
+  try { mtime = fs.statSync(STORE).mtimeMs } catch {}
+  if (_index && mtime === _loadedMtime) return _index
+  _index = []; _loadedMtime = mtime
   try {
     for (const line of fs.readFileSync(STORE, 'utf8').split('\n')) {
       if (!line) continue
-      try { _index.push(JSON.parse(line)) } catch {}
+      try { _index.push(JSON.parse(line)) } catch {}   // torn/partial lines skipped, never fatal
     }
   } catch {}
   return _index
 }
 
 const hashOf = text => crypto.createHash('sha1').update(String(text).toLowerCase().trim()).digest('hex').slice(0, 16)
+
+// Growth bound (audit: ~1MB/day unbounded, sync-loaded on the hot path). Past the cap, compact by
+// dropping the OLDEST utterances first — facts are kept (they're the distilled truth; utterances are
+// the raw feed). Rewrites atomically via a unique temp.
+const MAX_ENTRIES = 20000
+function compactIfNeeded(idx) {
+  if (idx.length <= MAX_ENTRIES) return idx
+  const facts = idx.filter(e => e.kind === 'fact')
+  const rest = idx.filter(e => e.kind !== 'fact').sort((a, b) => String(a.ts).localeCompare(String(b.ts)))
+  const keep = [...rest.slice(rest.length - (MAX_ENTRIES - facts.length)), ...facts]
+    .sort((a, b) => String(a.ts).localeCompare(String(b.ts)))
+  const tmp = `${STORE}.${process.pid}.${Date.now()}.tmp`
+  fs.writeFileSync(tmp, keep.map(e => JSON.stringify(e)).join('\n') + '\n')
+  fs.renameSync(tmp, STORE)
+  console.log(`[semantic] compacted ${idx.length} → ${keep.length} entries (facts kept)`)
+  _index = keep; _loadedMtime = fs.statSync(STORE).mtimeMs
+  return keep
+}
 
 /// Remember one item. Idempotent by content hash. kind: 'fact' | 'utterance' | 'event'
 export async function remember(text, { kind = 'utterance', source = 'user' } = {}) {
@@ -65,10 +87,14 @@ export async function remember(text, { kind = 'utterance', source = 'user' } = {
   idx.push(entry)
   fs.mkdirSync(path.dirname(STORE), { recursive: true })
   fs.appendFileSync(STORE, JSON.stringify(entry) + '\n')
+  try { _loadedMtime = fs.statSync(STORE).mtimeMs } catch {}
+  compactIfNeeded(idx)
   return true
 }
 
 /// Top-k memories relevant to the query (cosine ≥ minSim). Fast: pure in-memory dot products.
+/// FACTS outrank raw utterances at equal similarity (audit #17: the question-echo "He said: fetch my
+/// birthday" outscored the actual birthday fact), and fresher entries win ties among utterances.
 export async function recall(query, { k = 4, minSim = 0.62 } = {}) {
   const idx = loadIndex()
   if (!idx.length) return []
@@ -76,7 +102,8 @@ export async function recall(query, { k = 4, minSim = 0.62 } = {}) {
   return idx
     .map(e => ({ text: e.text, kind: e.kind, ts: e.ts, sim: cos(qv, e.vec) }))
     .filter(e => e.sim >= minSim)
-    .sort((a, b) => b.sim - a.sim)
+    .map(e => ({ ...e, score: e.sim + (e.kind === 'fact' ? 0.06 : 0) }))
+    .sort((a, b) => b.score - a.score || String(b.ts).localeCompare(String(a.ts)))
     .slice(0, k)
 }
 

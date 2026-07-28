@@ -1,0 +1,70 @@
+<!doctype html><html><head><meta charset="utf-8">
+<title>Junior — UI settings</title>
+<style>
+  :root{ --bg:#0c0b12; --raised:#14131c; --ink:#f5f4f9; --muted:#878794; --hair:rgba(255,255,255,.09); --gold:#e4b45a; }
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);
+    font:13px -apple-system,BlinkMacSystemFont,'SF Pro Text',sans-serif;-webkit-font-smoothing:antialiased}
+  .wrap{padding:16px;display:flex;flex-direction:column;gap:15px}
+  h4{margin:0 0 8px;font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);font-weight:600}
+  .row{display:flex;gap:7px;flex-wrap:wrap}
+  button{appearance:none;border:1px solid var(--hair);background:var(--raised);color:var(--ink);
+    border-radius:9px;padding:8px 10px;font-size:12px;cursor:pointer;transition:.12s;flex:1;min-width:58px}
+  button:hover{border-color:rgba(228,180,90,.5)}
+  button.on{background:rgba(228,180,90,.16);border-color:rgba(228,180,90,.6);color:var(--gold)}
+  .slider{display:flex;align-items:center;gap:10px}
+  input[type=range]{flex:1;accent-color:var(--gold)}
+  .val{font:11px ui-monospace,Menlo,monospace;color:var(--gold);min-width:42px;text-align:right}
+  .hint{font-size:10.5px;color:var(--muted);line-height:1.4;margin-top:2px}
+</style></head>
+<body><div class="wrap">
+
+  <div><h4>Mark</h4><div class="row">
+    <button class="on" onclick="pick(this,'mark','constellation')">star</button>
+    <button onclick="pick(this,'mark','aperture')">aperture</button>
+    <button onclick="pick(this,'mark','reticle')">reticle</button>
+    <button onclick="pick(this,'mark','spine')">spine</button>
+  </div></div>
+
+  <div><h4>Orb plate</h4><div class="row">
+    <button class="on" onclick="pick(this,'boxed',false)">unboxed</button>
+    <button onclick="pick(this,'boxed',true)">boxed</button>
+  </div></div>
+
+  <div><h4>Orb size</h4><div class="slider">
+    <input type="range" min="50" max="200" value="100" oninput="slide('orbScale', this.value/100, this.value+'%', sz)">
+    <span id="sz" class="val">100%</span>
+  </div></div>
+
+  <div><h4>Containers (text)</h4><div class="row">
+    <button class="on" onclick="pickObj(this,{chrome:'open'})">unboxed</button>
+    <button onclick="pickObj(this,{chrome:'glass',mat:'glass'})">liquid glass</button>
+    <button onclick="pickObj(this,{chrome:'glass',mat:'solid'})">solid</button>
+  </div></div>
+
+  <div><h4>Details</h4><div class="row">
+    <button class="on" onclick="tog(this,'lens')">lens glow</button>
+    <button onclick="tog(this,'rings')">state ring</button>
+    <button class="on" onclick="tog(this,'dev')">dev chips</button>
+  </div></div>
+
+  <div><h4>Ink</h4><div class="row">
+    <button class="on" onclick="pick(this,'ink','auto')">auto</button>
+    <button onclick="pick(this,'ink','light')">light</button>
+    <button onclick="pick(this,'ink','dark')">dark</button>
+  </div></div>
+
+  <div><h4>Motion</h4><div class="slider">
+    <input type="range" min="0" max="100" value="40" oninput="slide('motion', +this.value, this.value, mo)">
+    <span id="mo" class="val">40</span>
+  </div></div>
+
+  <div class="hint">Live preview on the overlay. Flip through, and when one suits — tell me and I'll lock it in.</div>
+
+<script>
+  function send(o){ try{ window.webkit.messageHandlers.controls.postMessage('window.junior&&window.junior.appearance('+JSON.stringify(o)+')'); }catch(e){} }
+  function pick(btn,key,val){ var g=btn.parentElement; g.querySelectorAll('button').forEach(b=>b.classList.remove('on')); btn.classList.add('on'); var o={}; o[key]=val; send(o); }
+  function pickObj(btn,obj){ var g=btn.parentElement; g.querySelectorAll('button').forEach(b=>b.classList.remove('on')); btn.classList.add('on'); send(obj); }
+  function tog(btn,key){ var on=!btn.classList.contains('on'); btn.classList.toggle('on',on); var o={}; o[key]=on; send(o); }
+  function slide(key,val,label,el){ el.textContent=label; var o={}; o[key]=val; send(o); }
+</script>
+</div></body></html>

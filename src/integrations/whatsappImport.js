@@ -9,7 +9,7 @@ const AdmZip   = require('adm-zip')
 const JUNIOR_DIR      = path.join(homedir(), '.junior')
 const WHATSAPP_DIR    = path.join(homedir(), 'Downloads', 'whatsapp')
 const VOICE_SAMPLES   = path.join(JUNIOR_DIR, 'voice_samples')
-const REL_FILE        = path.join(__dirname_from_meta(), '../../src/memory/relationships.json')
+const REL_FILE        = path.join(JUNIOR_DIR, 'memory', 'facts', 'relationships.json')   // runtime store — repo copy purged (PII, audit 2026-07-28)
 const VOICE_PROFILE   = path.join(JUNIOR_DIR, 'memory', 'voice_profile.json')
 
 function __dirname_from_meta() {

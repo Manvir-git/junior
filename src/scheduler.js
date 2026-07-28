@@ -57,6 +57,31 @@ schedule('10 3 * * *', async () => {
   } catch (e) { console.warn('[scheduler] ledger finalise error:', e.message) }
 })
 
+// ── NIGHTLY MEMORY LIFECYCLE SWEEP (3:15am) — retire dead open loops (backdated to last real contact)
+// and turn stale projects into "still on this?" Decisions-Center asks. The staleness killer.
+schedule('15 3 * * *', async () => {
+  try {
+    const { runLifecycleSweep } = await import('./memory/lifecycleSweep.js')
+    await runLifecycleSweep()
+  } catch (e) { console.warn('[scheduler] lifecycle sweep error:', e.message) }
+})
+
+// ── NIGHTLY MEMORY BATTERY (3:05am) — the 41-check regression suite from the 2026-07-28 audit runs in
+// a sandbox ($HOME override, real stores untouched). A red run means a memory-integrity fix regressed —
+// logged loudly so the behavior monitor / supervisor surfaces it.
+schedule('5 3 * * *', async () => {
+  try {
+    const { execFile } = await import('child_process')
+    const { fileURLToPath } = await import('url')
+    const script = fileURLToPath(new URL('../scripts/memory_battery.mjs', import.meta.url))
+    execFile('node', [script], { timeout: 120000 }, (err, stdout) => {
+      const tail = String(stdout || '').trim().split('\n').pop() || ''
+      if (err) console.error(`[scheduler] MEMORY BATTERY RED: ${tail} — a memory-integrity guard regressed`)
+      else console.log(`[scheduler] memory battery: ${tail}`)
+    })
+  } catch (e) { console.warn('[scheduler] memory battery error:', e.message) }
+})
+
 // ── NIGHTLY HABIT ADHERENCE (3:25am) — check the habits Manvir declared (habitGoals) against his REAL
 // data (sleep vs his target, steps, etc.) and log a progress note, so coaching is grounded in truth.
 schedule('25 3 * * *', async () => {

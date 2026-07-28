@@ -1,0 +1,319 @@
+{
+  "" : {
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorEar-primary.dia",
+    "emit-module-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorEar-primary-emit-module.d",
+    "emit-module-diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorEar-primary-emit-module.dia",
+    "pch" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorEar-primary-Bridging-header.pch",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorEar-primary.swiftdeps"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/AppDelegate.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/AppDelegate.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/AppDelegate.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/AppDelegate.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/AppDelegate.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/AppDelegate.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/AppDelegate.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/AppDelegate.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/AppDelegate~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/Ear.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Ear.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Ear.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Ear.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Ear.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Ear.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Ear.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Ear.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Ear~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/JuniorOverlay.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorOverlay.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorOverlay.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorOverlay.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorOverlay.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorOverlay.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorOverlay.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorOverlay.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorOverlay~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/MacWakeDetector.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/MacWakeDetector.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/MacWakeDetector.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/MacWakeDetector.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/MacWakeDetector.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/MacWakeDetector.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/MacWakeDetector.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/MacWakeDetector.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/MacWakeDetector~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/PresenceOverlay.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceOverlay.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceOverlay.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceOverlay.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceOverlay.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceOverlay.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceOverlay.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceOverlay.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceOverlay~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/PushToTalkHotKey.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PushToTalkHotKey.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PushToTalkHotKey.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PushToTalkHotKey.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PushToTalkHotKey.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PushToTalkHotKey.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PushToTalkHotKey.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PushToTalkHotKey.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PushToTalkHotKey~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/SpeexAEC.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SpeexAEC.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SpeexAEC.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SpeexAEC.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SpeexAEC.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SpeexAEC.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SpeexAEC.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SpeexAEC.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SpeexAEC~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/SystemAudioTap.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SystemAudioTap.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SystemAudioTap.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SystemAudioTap.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SystemAudioTap.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SystemAudioTap.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SystemAudioTap.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SystemAudioTap.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SystemAudioTap~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/VoicePrint.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/VoicePrint.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/VoicePrint.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/VoicePrint.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/VoicePrint.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/VoicePrint.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/VoicePrint.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/VoicePrint.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/VoicePrint~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/main.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/main.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/main.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/main.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/main.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/main.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/main.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/main.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/main~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/presence/BackdropProbe.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/BackdropProbe.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/BackdropProbe.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/BackdropProbe.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/BackdropProbe.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/BackdropProbe.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/BackdropProbe.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/BackdropProbe.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/BackdropProbe~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/presence/CapturedSheetView.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/CapturedSheetView.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/CapturedSheetView.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/CapturedSheetView.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/CapturedSheetView.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/CapturedSheetView.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/CapturedSheetView.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/CapturedSheetView.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/CapturedSheetView~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/presence/JuniorAPI.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorAPI.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorAPI.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorAPI.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorAPI.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorAPI.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorAPI.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorAPI.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorAPI~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/presence/LayerColumn.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/LayerColumn.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/LayerColumn.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/LayerColumn.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/LayerColumn.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/LayerColumn.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/LayerColumn.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/LayerColumn.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/LayerColumn~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/presence/OrbRenderer.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbRenderer.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbRenderer.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbRenderer.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbRenderer.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbRenderer.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbRenderer.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbRenderer.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbRenderer~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/presence/OrbView.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbView.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbView.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbView.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbView.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbView.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbView.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbView.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbView~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/presence/Panels.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Panels.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Panels.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Panels.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Panels.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Panels.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Panels.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Panels.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Panels~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/presence/PresenceController.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceController.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceController.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceController.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceController.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceController.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceController.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceController.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceController~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/presence/PresenceSheet.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceSheet.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceSheet.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceSheet.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceSheet.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceSheet.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceSheet.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceSheet.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceSheet~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/presence/PresenceState.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceState.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceState.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceState.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceState.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceState.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceState.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceState.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/PresenceState~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/presence/SheetView.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SheetView.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SheetView.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SheetView.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SheetView.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SheetView.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SheetView.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SheetView.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/SheetView~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/presence/Surfaces.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Surfaces.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Surfaces.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Surfaces.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Surfaces.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Surfaces.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Surfaces.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Surfaces.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Surfaces~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/DerivedSources/CoreMLGenerated/JuniorWake/JuniorWake.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWake.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWake.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWake.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWake.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWake.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWake.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWake.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWake~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/DerivedSources/CoreMLGenerated/JuniorWakeCA/JuniorWakeCA.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCA.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCA.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCA.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCA.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCA.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCA.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCA.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCA~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/DerivedSources/CoreMLGenerated/JuniorWakeCB/JuniorWakeCB.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCB.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCB.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCB.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCB.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCB.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCB.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCB.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeCB~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/DerivedSources/CoreMLGenerated/JuniorWakeV10/JuniorWakeV10.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV10.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV10.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV10.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV10.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV10.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV10.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV10.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV10~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/DerivedSources/CoreMLGenerated/JuniorWakeV11/JuniorWakeV11.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV11.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV11.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV11.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV11.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV11.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV11.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV11.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV11~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/DerivedSources/CoreMLGenerated/JuniorWakeV7/JuniorWakeV7.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV7.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV7.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV7.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV7.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV7.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV7.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV7.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV7~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/DerivedSources/CoreMLGenerated/JuniorWakeV8/JuniorWakeV8.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV8.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV8.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV8.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV8.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV8.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV8.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV8.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV8~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/DerivedSources/CoreMLGenerated/JuniorWakeV9/JuniorWakeV9.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV9.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV9.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV9.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV9.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV9.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV9.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV9.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorWakeV9~partial.swiftmodule"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/DerivedSources/GeneratedAssetSymbols.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/GeneratedAssetSymbols.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/GeneratedAssetSymbols.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/GeneratedAssetSymbols.dia",
+    "index-unit-output-path" : "/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/GeneratedAssetSymbols.o",
+    "llvm-bc" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/GeneratedAssetSymbols.bc",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/GeneratedAssetSymbols.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/GeneratedAssetSymbols.swiftdeps",
+    "swiftmodule" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/GeneratedAssetSymbols~partial.swiftmodule"
+  }
+}

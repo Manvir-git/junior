@@ -265,6 +265,14 @@ final class Ear {
     // the playback duration. While that lock exists (checked in the 0.2s endpointer tick), any wake IS
     // Junior hearing its own voice → reject. Field: "junior spoke proactively and ducked itself".
     private let backendAudioLock = NSTemporaryDirectory() + "junior_audio.lock"
+    // The presence overlay (a separate process) touches this while it narrates the story deck, so the
+    // ear can treat that narration like its own speech and not false-wake on it. Fresh = narrating now.
+    private let overlaySpeakLock = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".junior/ui_speaking.lock").path
+    private var overlayNarrating: Bool {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: overlaySpeakLock),
+              let m = a[.modificationDate] as? Date else { return false }
+        return Date().timeIntervalSince(m) < 12
+    }
     private var lastBackendSpeechAt = Date.distantPast
     // CLEAN-TAKE mode: wake → duck → the fresh transcript IS the command.
     private var awaitingCommand = false
@@ -584,6 +592,10 @@ final class Ear {
         // voice, that's why sentences don't complete"). Ignore it — no self-interrupt. Real barge-in
         // uses the hold key (never gated). AEC3 should cancel Junior's TTS, but residual still fired v10.
         if isSpeaking { return }
+        // The PRESENCE OVERLAY is narrating (news story deck) through the speakers on a DIFFERENT
+        // process, so `isSpeaking` is false here — the ear would otherwise hear that narration and
+        // false-wake, cutting the story mid-sentence and jumping to the next. Same guard, cross-process.
+        if overlayNarrating { return }
         // Wake word can be disabled (menu) → push-to-talk only. Say WHY a wake was dropped — a silently
         // swallowed wake looks like "command not firing" (exactly the field bug this line came from).
         guard wakeWordEnabled else {
@@ -820,6 +832,10 @@ final class Ear {
         }
     }
     private func acceptWake(_ conf: Double, manual: Bool = false) {
+        // The presence overlay is narrating (its AVSpeech plays through a system output that VPIO's
+        // echo-canceller does NOT cover, so the mic hears it clean) — never auto-accept a wake then.
+        // The hold key (manual) is always allowed: that's a deliberate human action, not the bleed.
+        if !manual, overlayNarrating { log("👂 wake ignored — overlay is narrating (own voice)"); return }
         // ISOLATION via the reference gates DISABLED by default — on this Mac the process tap drops to
         // zero constantly (macOS-26 bug) so the reference is unreliable, AND the spike gate rejects the
         // user when he's quieter than the music (his exact case). Commands not firing is worse than a
@@ -1167,6 +1183,7 @@ final class Ear {
             var blocks: [[String: Any]] = []
             var card: [String: Any]?
             var category: String?
+            var narrateInUI = false
             if let d = data, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
                 if let r = j["reply"] as? String {
                     if r.isEmpty {
@@ -1182,11 +1199,15 @@ final class Ear {
                 blocks   = (j["blocks"] as? [[String: Any]]) ?? []
                 card     = j["card"] as? [String: Any]
                 category = j["category"] as? String
+                narrateInUI = (j["narrateInUI"] as? Bool) ?? false
             } else if let e = err { reply = "Error: \(e.localizedDescription)" }
             self.log("👂 ← \(reply)")
             DispatchQueue.main.async { self.onResult?(reply, blocks, card, category) }   // structured → overlay
             DispatchQueue.main.async {
                 if self.suppressSpeech() { return }   // whisper mode: show the reply, stay silent
+                // narrateInUI (e.g. news): the presence overlay speaks it story-by-story, so the ear
+                // stays quiet — otherwise the whole headline list plays OVER the per-story narration.
+                if narrateInUI { self.log("👂 (narrateInUI — overlay speaks; ear silent)"); return }
                 if self.useKokoro, let p = ttsPath { self.playWav(URL(fileURLWithPath: p)) } else { self.speak(reply) }
             }
         }.resume()

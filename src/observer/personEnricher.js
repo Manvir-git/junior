@@ -17,6 +17,7 @@ import http from 'http'
 import { join } from 'path'
 import { homedir } from 'os'
 import { MODELS } from '../constants.js'
+import { writeJsonAtomic } from '../utils/atomicWrite.js'
 import { OLLAMA_URL } from '../constants.js'
 
 const JUNIOR = join(homedir(), '.junior')
@@ -35,17 +36,36 @@ function callGemma(prompt, json = true) {
 }
 function parseJSON(raw, fb) { try { const m = raw.match(/\{[\s\S]*\}/); return m ? JSON.parse(m[0]) : fb } catch { return fb } }
 function readPeople() { try { return JSON.parse(fs.readFileSync(PEOPLE_FILE, 'utf8')) } catch { return {} } }
-function writePeople(p) { const t = PEOPLE_FILE + '.tmp'; fs.writeFileSync(t, JSON.stringify(p, null, 2)); fs.renameSync(t, PEOPLE_FILE) }
+function writePeople(p) { writeJsonAtomic(PEOPLE_FILE, p) }   // unique tmp + .bak — fixed '.tmp' raced with the sweep/resolver (audit #15/#22)
 
 function loadSummaries(personKey) {
+  // A person's summaries may live under ALIAS keys (e.g. profile 'karam', file 'karam_chd.jsonl' —
+  // person_aliases maps rawKey→canonical). Without resolving aliases, the canonical person looks like
+  // they have "no summaries" and can never be re-enriched — one face of the fragmentation problem.
+  const keys = new Set([personKey])
   try {
-    return fs.readFileSync(join(SUMMARIES_DIR, `${personKey}.jsonl`), 'utf8')
-      .trim().split('\n').map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
-  } catch { return [] }
+    const aliases = JSON.parse(fs.readFileSync(join(homedir(), '.junior', 'memory', 'person_aliases.json'), 'utf8'))
+    for (const [raw, canonical] of Object.entries(aliases)) if (canonical === personKey) keys.add(raw)
+  } catch {}
+  const rows = []
+  for (const k of keys) {
+    try {
+      rows.push(...fs.readFileSync(join(SUMMARIES_DIR, `${k}.jsonl`), 'utf8')
+        .trim().split('\n').map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean))
+    } catch {}
+  }
+  return rows.sort((a, b) => String(a.startedAt || a.savedAt || '').localeCompare(String(b.startedAt || b.savedAt || '')))
 }
 
 // Distil all of one person's conversations into a deep profile (merged with what's known).
+// Always enriches the CANONICAL person: a raw alias key (karam_chd) resolves to its canonical (karam)
+// FIRST — the nightly pass used to enrich raw filename keys, so canonical people were never enriched
+// and every deleted alias entry was recreated each night (audit #6).
 export async function enrichPerson(personKey) {
+  try {
+    const aliases = JSON.parse(fs.readFileSync(join(homedir(), '.junior', 'memory', 'person_aliases.json'), 'utf8'))
+    if (aliases[personKey]) personKey = aliases[personKey]
+  } catch {}
   const summaries = loadSummaries(personKey)
   if (summaries.length < 1) return { ok: false, reason: 'no summaries' }
 
@@ -59,9 +79,12 @@ export async function enrichPerson(personKey) {
     return `[${date}] topic: ${s.topic || '?'}. ${facts}${s.relationshipSignal ? ` (signal: ${s.relationshipSignal})` : ''}`
   }).join('\n')
 
+  // NOTE: openLoops deliberately NOT in `existing` — the "merge, don't lose this" instruction was
+  // making the model resurrect months-dead loops forever ("still waiting on your OA" from January).
+  // Facts/memories are durable and merge; LOOPS must re-earn their place from recent evidence each run.
   const existing = {
     facts: person.facts || [], interests: person.interests || [], expertise: person.expertise || [],
-    openLoops: person.openLoops || [], memories: person.memories || [],
+    memories: person.memories || [],
   }
 
   const prompt = `You are Junior, building a DEEP profile of a person Manvir knows, from their real conversation history.
@@ -80,7 +103,7 @@ Distil EVERYTHING durable and useful into a deep profile. Be specific and concre
  "interests": ["what they care about / topics they engage on"],
  "expertise": ["what they're knowledgeable about / give advice on"],
  "memories": [{"date":"YYYY-MM-DD","note":"a notable specific moment or thing they did/said"}],
- "openLoops": ["pending/unresolved things — a promise, a plan, a question awaiting follow-up"],
+ "openLoops": ["STRICT RECENCY RULE — only pending things evidenced in conversations dated within the last 30 days of ${new Date().toISOString().slice(0, 10)} (today). Anything pending months ago and not mentioned since is presumed resolved — do NOT include it. Empty list is the correct answer if nothing recent is pending."],
  "summary": "3-4 sentence rich portrait of who they are to Manvir"
 }
 Keep lists tight (max ~12 each), most important first. Merge with what's already known; deduplicate.`
@@ -92,23 +115,63 @@ Keep lists tight (max ~12 each), most important first. Merge with what's already
   person.interests  = (out.interests || []).slice(0, 12)
   person.expertise  = (out.expertise || []).slice(0, 12)
   person.memories   = (out.memories || []).slice(0, 15)
-  person.openLoops  = (out.openLoops || []).slice(0, 10)
+  // Deterministic staleness backstop (the model is told recent-only, but a 4B can't be trusted with
+  // that alone): drop any loop that itself references a month/year older than ~45 days, and birth-stamp
+  // survivors (openLoopsMeta) with the newest summary date so lifecycleSweep can age them out.
+  const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december']
+  const referencesOldDate = (text) => {
+    const t = String(text).toLowerCase()
+    // "January 2026" style
+    let m = t.match(/\b(january|february|march|april|may|june|july|august|september|october|november|december)\s+(\d{4})\b/)
+    if (m) { const ref = new Date(Number(m[2]), MONTHS.indexOf(m[1]), 15); if ((Date.now() - ref.getTime()) / 86400000 > 45) return true }
+    // ISO "2026-01-14" style (gemma echoes summary dates verbatim — audit #8 found these slipping through)
+    m = t.match(/\b(\d{4})-(\d{2})-(\d{2})\b/)
+    if (m) { const ref = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])); if (Number.isFinite(ref.getTime()) && (Date.now() - ref.getTime()) / 86400000 > 45) return true }
+    // junk meta-statements gemma emits when there are NO loops ("no open loops found", "nothing pending")
+    if (/\b(no\s+(open\s+)?loops?|nothing\s+(is\s+)?pending|none\s+(found|identified|at this time))\b/.test(t)) return true
+    return false
+  }
+  const newestSummaryDate = summaries.map(s => s.startedAt || s.savedAt || '').filter(Boolean).sort().pop() || new Date().toISOString()
+  person.openLoops = (out.openLoops || []).filter(l => !referencesOldDate(l)).slice(0, 10)
+  person.openLoopsMeta = Object.fromEntries(person.openLoops.map(l => [l, person.openLoopsMeta?.[l] || newestSummaryDate]))
   person.deep_summary = out.summary || person.deep_summary || ''
   person.enrichedAt = new Date().toISOString()
   person.enriched_from_conversations = summaries.length
 
-  people[personKey] = person
-  writePeople(people)
+  // RE-READ before write: the gemma call above holds this function open for up to 150s — writing the
+  // stale whole-store snapshot back would silently revert every concurrent write from other processes
+  // (audit #21: the sweep's closures were being reverted nightly). Fresh read + single-key merge
+  // shrinks the lost-update window from minutes to microseconds.
+  const fresh = readPeople()
+  fresh[personKey] = person
+  writePeople(fresh)
   return { ok: true, key: personKey, facts: person.facts.length, memories: person.memories.length }
 }
 
 // Enrich everyone who has conversation history. Returns counts. Run nightly or on-demand.
+// Fixed (audit #6/#7): resolve every filename through the alias map to its CANONICAL person and dedupe
+// (karam_chd + karam = one enrichment), skip obvious non-people (phone-number keys, status/broadcast),
+// and order by summary-file freshness so the most-active people always enrich first — with the freshness
+// sort, the `limit` window ROTATES with real activity instead of permanently starving the same 41 tail
+// keys (alphabetical order starved several family members to zero facts forever).
 export async function enrichAllPeople({ limit = 100, onProgress = () => {} } = {}) {
   let files = []
   try { files = fs.readdirSync(SUMMARIES_DIR).filter(f => f.endsWith('.jsonl') && !f.startsWith('_')) } catch {}
+  let aliases = {}
+  try { aliases = JSON.parse(fs.readFileSync(join(homedir(), '.junior', 'memory', 'person_aliases.json'), 'utf8')) } catch {}
+  const isNonPerson = k => /^\+?\d[\d_]*$/.test(k) || /(^|_)(status|broadcast|group|updates?|noreply|otp)(_|$)/.test(k)
+  const candidates = new Map()   // canonical key → newest summary mtime
+  for (const f of files) {
+    const raw = f.replace('.jsonl', '')
+    if (isNonPerson(raw)) continue
+    const canonical = aliases[raw] || raw
+    let mtime = 0
+    try { mtime = fs.statSync(join(SUMMARIES_DIR, f)).mtimeMs } catch {}
+    if (!candidates.has(canonical) || mtime > candidates.get(canonical)) candidates.set(canonical, mtime)
+  }
+  const ordered = [...candidates.entries()].sort((a, b) => b[1] - a[1]).map(([k]) => k)
   const results = []
-  for (const f of files.slice(0, limit)) {
-    const key = f.replace('.jsonl', '')
+  for (const key of ordered.slice(0, limit)) {
     try { const r = await enrichPerson(key); if (r.ok) { results.push(r); onProgress('enriched', r) } } catch {}
   }
   return { enriched: results.length, people: results.map(r => r.key) }

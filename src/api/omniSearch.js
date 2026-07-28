@@ -6,7 +6,7 @@
 import fs from 'fs'
 import path from 'path'
 import os from 'os'
-import { MEMORY_SRC, FILES } from '../constants.js'
+import { MEMORY_FACTS_DIR, FILES } from '../constants.js'
 
 const HOME = os.homedir()
 
@@ -46,10 +46,10 @@ function whenLabel(ts) {
 function searchMemory(terms) {
   const hits = []
   let dirs = []
-  try { dirs = fs.readdirSync(MEMORY_SRC).filter(f => f.endsWith('.json')) } catch {}
+  try { dirs = fs.readdirSync(MEMORY_FACTS_DIR).filter(f => f.endsWith('.json')) } catch {}
   for (const f of dirs) {
     let obj
-    try { obj = JSON.parse(fs.readFileSync(path.join(MEMORY_SRC, f), 'utf8')) } catch { continue }
+    try { obj = JSON.parse(fs.readFileSync(path.join(MEMORY_FACTS_DIR, f), 'utf8')) } catch { continue }
     const cat = f.replace('.json', '')
     const walk = (node, keyPath) => {
       if (node == null) return

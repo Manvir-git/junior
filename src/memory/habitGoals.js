@@ -1,3 +1,4 @@
+import { writeJsonAtomic } from '../utils/atomicWrite.js'
 // habitGoals.js — the self-improvement intents Manvir declares in his OWN words ("I wanna fix my sleep
 // schedule", "change my food habits", "keep my room clean", "wake up earlier", "go gym daily").
 //
@@ -20,8 +21,7 @@ function load() { try { return JSON.parse(fs.readFileSync(FILE, 'utf8')) } catch
 function save(d) {
   try {
     fs.mkdirSync(path.dirname(FILE), { recursive: true })
-    fs.writeFileSync(FILE + '.tmp', JSON.stringify(d, null, 2))
-    fs.renameSync(FILE + '.tmp', FILE)
+    writeJsonAtomic(FILE, d)
   } catch {}
 }
 const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()

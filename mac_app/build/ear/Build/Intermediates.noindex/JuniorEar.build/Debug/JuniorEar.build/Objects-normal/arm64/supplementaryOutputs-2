@@ -1,0 +1,23 @@
+{
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/Ear.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Ear.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Ear.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Ear.dia",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Ear.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/Ear.swiftdeps"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/JuniorOverlay.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorOverlay.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorOverlay.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorOverlay.dia",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorOverlay.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorOverlay.swiftdeps"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/presence/JuniorAPI.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorAPI.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorAPI.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorAPI.dia",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorAPI.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/JuniorAPI.swiftdeps"
+  }
+}

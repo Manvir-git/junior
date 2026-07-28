@@ -506,7 +506,15 @@ export async function collectPlatformParallel(domain, query, goal) {
   const attempt = async (headless) => {
     let browser
     try {
-      browser = await chromium.launch({ headless, args: ['--disable-blink-features=AutomationControlled'] })
+      // collectPlatformParallel is the BROWSE/collect helper (not the visible purchase — that's a separate
+      // launchBrowser session Manvir watches). Sites like Amazon block HEADLESS, so we retry HEADFUL — but
+      // a real window popping up and surfing hijacks the screen (worse when the warmer does it on idle). So
+      // the headful retry launches OFF-SCREEN: still a real, non-headless browser the sites accept, just
+      // not covering the user's work. The page renders in the fixed context viewport, so automation is
+      // unaffected by the window position.
+      const args = ['--disable-blink-features=AutomationControlled']
+      if (!headless) args.push('--window-position=-2400,-2400', '--window-size=1366,900')
+      browser = await chromium.launch({ headless, args })
       const ctx = await browser.newContext({ viewport: { width: 1366, height: 900 }, locale: 'en-IN', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36' })
       const page = await ctx.newPage()
       const term = coreQuery(goal) || query, c = parseConstraints(goal)

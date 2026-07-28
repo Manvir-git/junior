@@ -152,6 +152,63 @@ export const tools = [
   {
     type: 'function',
     function: {
+      name: 'memoryMap',
+      description: 'Junior\'s map of its OWN memory — what it knows, how much, how fresh, per store. Use when Manvir asks "what do you know?", "what do you remember about me?", "how much have you learned?", or to CHECK whether something is known before claiming/denying knowledge (pass query to see which stores mention it — an explicit "not known" answer beats guessing).',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Optional: a specific thing/person/topic to locate in memory ("do I know X?")' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'trackProject',
+      description: 'Call this the MOMENT Manvir mentions a PROJECT or GOAL he is working on or planning — e.g. "I\'m building the shop deck", "I\'ve got an Amazon OA next week", "I\'m learning Rust", "shipping Junior v2", "applying to internships". Remembers it as in-flight WORK so Junior tracks it, references it, and follows up. Distinct from a habit (that\'s trackHabitGoal) — this is a concrete piece of work/goal with a next step. Capture the people involved so Junior links them.',
+      parameters: {
+        type: 'object',
+        properties: {
+          name:       { type: 'string', description: 'Short name of the project/goal, e.g. "shop deck", "Amazon OA prep", "learn Rust"' },
+          kind:       { type: 'string', enum: ['project', 'goal'], description: 'project = building/shipping something; goal = an outcome to reach' },
+          why:        { type: 'string', description: 'Optional: why it matters / the aim' },
+          nextAction: { type: 'string', description: 'Optional: the concrete next step if known' },
+          people:     { type: 'array', items: { type: 'string' }, description: 'Optional: people involved (names/keys), e.g. ["karam"]' },
+          resolveWhen:{ type: 'string', description: 'Optional: what would mark it done, e.g. "OA submitted", "deck shipped"' },
+        },
+        required: ['name'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'listProjects',
+      description: 'List the projects/goals Manvir has in flight. Use when he asks "what am I working on", "what are my projects", or before advising so you align. Also surfaces STALE ones (untouched a while) so you can ask if they\'re still on.',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'updateProject',
+      description: 'Update a project/goal Manvir is working on: log a concrete update (note), set the next step (nextAction), mark it done (status:"done") or dropped (status:"dropped") or blocked (status:"blocked"). Closing it is important — it\'s what stops Junior from quoting stale, already-finished work later. Match by name.',
+      parameters: {
+        type: 'object',
+        properties: {
+          name:       { type: 'string', description: 'Which project (name or key)' },
+          status:     { type: 'string', enum: ['active', 'blocked', 'done', 'dropped'], description: 'New lifecycle status' },
+          note:       { type: 'string', description: 'A progress update, e.g. "submitted the OA", "deck shipped to prod"' },
+          nextAction: { type: 'string', description: 'The next concrete step' },
+        },
+        required: ['name'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'updateHabitGoal',
       description: 'Update a habit Manvir is working on: mark it done (status:"done") when he\'s got it, drop it (status:"dropped") if he abandons it, or log progress (note). Match by goal text or domain.',
       parameters: {

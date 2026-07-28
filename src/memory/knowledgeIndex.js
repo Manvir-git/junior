@@ -1,3 +1,4 @@
+import { writeJsonAtomic } from '../utils/atomicWrite.js'
 // knowledgeIndex.js — the durable model of WHAT MANVIR HAS STUDIED / KNOWS, per topic.
 //
 // This is the artifact behind Manvir's core complaint: "if Junior researches based on my tabs, he
@@ -35,9 +36,7 @@ export function loadKnowledge() {
 export function saveKnowledge(idx) {
   try {
     fs.mkdirSync(path.dirname(STORE), { recursive: true })
-    const tmp = STORE + '.tmp'
-    fs.writeFileSync(tmp, JSON.stringify(idx, null, 2))
-    fs.renameSync(tmp, STORE)
+    writeJsonAtomic(STORE, JSON.stringify(idx, null, 2))
   } catch {}
 }
 

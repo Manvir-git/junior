@@ -1,0 +1,23 @@
+{
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/MacWakeDetector.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/MacWakeDetector.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/MacWakeDetector.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/MacWakeDetector.dia",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/MacWakeDetector.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/MacWakeDetector.swiftdeps"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/presence/LayerColumn.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/LayerColumn.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/LayerColumn.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/LayerColumn.dia",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/LayerColumn.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/LayerColumn.swiftdeps"
+  },
+  "/Users/manvirsingh/Documents/junior/mac_app/JuniorEar/presence/OrbRenderer.swift" : {
+    "const-values" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbRenderer.swiftconstvalues",
+    "dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbRenderer.d",
+    "diagnostics" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbRenderer.dia",
+    "object" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbRenderer.o",
+    "swift-dependencies" : "/Users/manvirsingh/Documents/junior/mac_app/build/ear/Build/Intermediates.noindex/JuniorEar.build/Debug/JuniorEar.build/Objects-normal/arm64/OrbRenderer.swiftdeps"
+  }
+}
